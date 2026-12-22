@@ -51,19 +51,29 @@ shares.
 
 | | one card | three cards |
 |---|---|---|
-| all-reduce of 2048 floats | | 8.9 us (one kernel; 22 us as two) |
-| one token's weights (4.74 GiB: all dense matrices, 8 experts a layer, head) | 17.58 ms (290 GB/s) | 8.61 ms (591 GB/s), **2.04x** |
-| the same as a tokens-per-second ceiling | 56.9 tok/s | **116.1 tok/s** |
-| attention of all 10 attention layers at 256,000 positions, fp16 KV | 20.06 ms (layers on their own cards, in turn) | **8.61 ms** (each card a third of the positions) |
+| all-reduce of 2048 floats | | 9.0 us (one kernel; 22 us as two) |
+| one token's weights (4.74 GiB: all dense matrices, 8 experts a layer, head) | 17.29 ms (295 GB/s) | 8.16 ms (624 GB/s), **2.12x** |
+| the same as a tokens-per-second ceiling | 57.8 tok/s | **122.5 tok/s** |
+| of which GEMVs alone / all-reduces alone | | 7.27 / 0.78 ms (before the split GEMV below) |
+| attention of all 10 attention layers at 256,000 positions, fp16 KV | 20.07 ms (layers on their own cards, in turn) | **8.72 ms** (each card a third of the positions) |
 
 **Qwen3.8-Flash-Next-UD-Q6_K_XL** (48 layers, width 2560, 512 experts top 10, Q6_K experts):
 
 | | one card | three cards |
 |---|---|---|
-| all-reduce of 2560 floats | | 11.9 us |
-| one token's weights (6.46 GiB) | 28.22 ms (246 GB/s) | 15.18 ms (457 GB/s), 1.86x |
-| the same as a tokens-per-second ceiling | 35.4 tok/s | 65.9 tok/s |
-| attention of all 12 attention layers at 256,000 positions, fp16 KV | 35.63 ms | 15.22 ms |
+| all-reduce of 2560 floats | | 10.8 us |
+| one token's weights (6.46 GiB) | 27.35 ms (254 GB/s) | 13.29 ms (522 GB/s), **2.06x** |
+| the same as a tokens-per-second ceiling | 36.6 tok/s | 75.2 tok/s |
+| attention of all 12 attention layers at 256,000 positions, fp16 KV | 35.65 ms | 15.26 ms |
+
+Kernel work that got here (each step checked against the CPU, and timed): more rows a warp (input loaded once per
+block for up to 64 rows); a one-kernel all-reduce (22 to 9 us); a split-over-columns GEMV for matrices with few row
+blocks or 4096+ columns, whose last block adds the parts in a fixed order (Swift's 8192-wide `hc_*_down_inject`
+7.7 to 5.1 us, Qwen3.8's 10240-wide `hc_*_inject` 6.5 to 2.4 us; the token 8.66 to 8.17 ms and 15.5 to 13.3 ms);
+Q6_K re-laid into aligned arrays and its 6-bit values converted four a word through the exact float bias of 2^23
+(the experts 190 to 244 GB/s). Tried and dropped: one warp doing an expert's gate and up together (slower: half the
+reads in flight); the float-bias conversion in Q8_0 (slightly slower); folding SiLU and the expert sum into other
+kernels (no change; kept, as it is fewer kernels).
 
 Attention kernel: the first version (one full warp reduction per head) read the 256K cache at 218 GB/s (8 heads per KV
 head) and 119 GB/s (12); the lean one (two head groups, reduce-scatter of the scores) reads it at 259 and 174 GB/s.
@@ -77,11 +87,17 @@ being a fourth member of each layer's FFN all-reduce. `autumn-engine hybrid <mod
 
 | routed experts a token on the CPU (of 320) | one token's weights, cards and CPU at once | vs Strata's 38 tok/s |
 |---|---|---|
-| 0 | 8.61 ms, 116 tok/s | 3.1x |
-| 16 (5%) | 9.79 ms, 102 tok/s | 2.7x |
-| 32 (10%, the short-context plan if every expert were equally likely) | 11.02 ms, 91 tok/s | 2.4x |
-| 48 (15%) | 11.97 ms, 84 tok/s | 2.2x |
-| 86 (27%, the 256K plan, same assumption) | 14.80 ms, 68 tok/s | 1.8x |
+| 0 | 8.15 ms, 123 tok/s | 3.2x |
+| 16 (5%) | 9.52 ms, 105 tok/s | 2.8x |
+| 32 (10%, the short-context plan if every expert were equally likely) | 10.48 to 10.79 ms, 93 to 95 tok/s | 2.4x |
+| 48 (15%) | 11.42 ms, 88 tok/s | 2.3x |
+| 86 (27%, the 256K plan, same assumption) | 14.49 ms, 69 tok/s | 1.8x |
+
+Qwen3.8-Flash-Next's experts do not fit: 79% of a token's 480 routed experts would come from RAM at 256K (about
+2 GB a token). The CPU reads them at 52 to 59 GB/s (34 to 38 ms alone), and the whole token's weights, cards and CPU
+together, take 43.5 ms (23 tok/s); with 15% or 10% from RAM it would be 16.1 or 14.6 ms. On this PC that model is
+bound by RAM bandwidth whatever the engine. (Its Q6_K layers are stood in for by a Q8_0 layer's experts on the CPU,
+which are larger, so this errs slow.) No Strata figure for this model was measured.
 
 How the CPU side was tuned (the same runs, other settings): 14 to 32 threads were much worse (16 experts: 12.7 to
 15 ms; 86: 15 to 31 ms, very noisy), because every layer waits on a barrier of all the pool's threads; 2 to 4
@@ -92,13 +108,13 @@ all-reduce. The CPU alone reads the experts at 55 to 60 GB/s in one batch.
 
 What these say, and what they do not:
 
-- **Against Strata's 38 tok/s.** The weight reads of a Swift Q8 token, cards and CPU together, take 9.8 to 14.8 ms
-  depending on how many routed experts miss the cards (5% to 27%): 68 to 102 tok/s, 1.8 to 2.7 times Strata. At a
-  short context, where the plan keeps 90% of the experts on the cards, it is 91 tok/s (2.4x) even if every expert is
-  equally likely to be chosen. These are ceilings for the weight reads alone: the layer math (not written) and
-  sampling add time on top, while Strata's 38 tok/s is a whole token with its Loop adapter on. So no end-to-end 2x
-  can be claimed from this, only that the weight reads leave room for it.
-- At 256,000 positions, plain full attention over the fp16 cache costs 8.6 ms a token (Swift) and 15.2 ms (Qwen3.8)
+- **Against Strata's 38 tok/s.** The weight reads of a Swift Q8 token, cards and CPU together, take 9.5 to 14.5 ms
+  depending on how many routed experts miss the cards (5% to 27%): 69 to 105 tok/s, 1.8 to 2.8 times Strata. At a
+  short context, where the plan keeps 90% of the experts on the cards, it is 93 to 95 tok/s (2.4x) even if every
+  expert is equally likely to be chosen. These are ceilings for the weight reads alone: the layer math (not written)
+  and sampling add time on top, while Strata's 38 tok/s is a whole token with its Loop adapter on. So no end-to-end
+  2x can be claimed from this, only that the weight reads leave room for it.
+- At 256,000 positions, plain full attention over the fp16 cache costs 8.7 ms a token (Swift) and 15.3 ms (Qwen3.8)
   split over the cards. The real model's full-attention layers keep a compressed cache (ratio 4) and attend only to
   the indexer's top 2048 positions, so its long-context cost is far lower than this test of plain attention; that
   path is not written.

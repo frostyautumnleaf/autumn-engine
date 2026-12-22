@@ -907,7 +907,7 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
             std::vector<float> x(n), h((size_t) k * ff), yd((size_t) k * n), y(n);
             const int T = pool_threads(*pool);
             int e = 0;
-            double t_wait = 0, t_work = 0, t_mark = now_ms();
+            double t_wait = 0, t_work = 0, t_read = 0, t_exp = 0, t_mark = now_ms();
             for (int tok = 0; tok < tokens; ++tok)
                 for (int l = 0; l < layers; ++l) {
                     const int em = e + 1;
@@ -916,6 +916,8 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                     double t_in = now_ms();
                     if (tok >= 2) t_wait += t_in - t_mark;
                     for (int i = 0; i < n; ++i) { float v = 0.f; for (int c = 0; c < cards; ++c) v += sh->slot[c][em & 1][i]; x[i] = v; }
+                    const double t_x = now_ms();
+                    if (tok >= 2) t_read += t_x - t_in;
                     const LayerW& L = lw[l];
                     const int cnt = (int) L.ids.size();
                     if (cnt > 0) {
@@ -936,6 +938,8 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                             }
                         });
                     }
+                    const double t_e = now_ms();
+                    if (tok >= 2) t_exp += t_e - t_x;
                     for (int i = 0; i < n; ++i) { float v = 0.f; for (int j = 0; j < cnt; ++j) v += yd[(size_t) j * n + i]; y[i] = v / k; }
                     float* dst = sh->slot[cards][(em + 1) & 1];
                     std::memcpy(dst, y.data(), (size_t) n * 4);
@@ -946,8 +950,9 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                     if (tok >= 2) t_work += t_mark - t_in;
                 }
             if (std::getenv("AE_CPU_TRACE"))
-                std::printf("  CPU member, a token: %.2f ms waiting for the cards' mixer all-reduce, %.2f ms reading it, running its experts, publishing\n",
-                            t_wait / (tokens - 2), t_work / (tokens - 2));
+                std::printf("  CPU member, a token: %.2f ms waiting for the cards' mixer all-reduce, %.2f ms its own (reading the sum %.2f, experts %.2f, "
+                            "publishing %.2f)\n", t_wait / (tokens - 2), t_work / (tokens - 2), t_read / (tokens - 2), t_exp / (tokens - 2),
+                            (t_work - t_read - t_exp) / (tokens - 2));
         });
     }
     run(); run();
