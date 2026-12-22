@@ -1039,8 +1039,8 @@ struct Pool {
     explicit Pool(int threads) : n(threads) {
         for (int t = 1; t < n; ++t)
             th.emplace_back([this, t]() {
-                // alternate the two sockets (cores 0-15 and 16-31), so both memory controllers serve the experts
-                if (!std::getenv("AE_PIN_ONE_SOCKET")) pin_core(t % 2 ? 16 + (t + 1) / 2 : 2 + t / 2);
+                // socket 0's cores (0-15) by default: measured faster than alternating the sockets (AE_PIN_BOTH_SOCKETS=1)
+                if (std::getenv("AE_PIN_BOTH_SOCKETS")) pin_core(t % 2 ? 16 + (t + 1) / 2 : 2 + t / 2);
                 else pin_core(2 + t);
                 int seen = 0;
                 for (;;) {
@@ -1168,7 +1168,8 @@ static int bench(const Model& m, double ctx) {
             counts.clear();
             for (const char* q = e; *q;) { counts.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
         }
-        const int threads = std::getenv("AE_CPU_THREADS") ? std::atoi(std::getenv("AE_CPU_THREADS")) : 32;
+        const int threads = std::getenv("AE_CPU_THREADS") ? std::atoi(std::getenv("AE_CPU_THREADS")) : 12;
+        pin_core(0);
         Pool pool(threads);
         for (int cnt : counts) {
             double t = token_pass(m, cards, 10, nullptr, cnt, &pool);
@@ -1202,7 +1203,7 @@ int main(int argc, char** argv) {
             counts.clear();
             for (const char* q = e; *q;) { counts.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
         }
-        const int threads = std::getenv("AE_CPU_THREADS") ? std::atoi(std::getenv("AE_CPU_THREADS")) : 28;
+        const int threads = std::getenv("AE_CPU_THREADS") ? std::atoi(std::getenv("AE_CPU_THREADS")) : 12;
         pin_core(0);
         Pool pool(threads);
         for (int cnt : counts) {

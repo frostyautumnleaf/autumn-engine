@@ -24,7 +24,7 @@ whole token.
 | Placement plan for 3 cards at a given context, fp16 KV | done |
 | Qwen4 layer math (and so text generation): hyper-connections (4 streams), gated DeltaNet recurrence, compressed-KV attention with the lightning indexer, per-layer n-gram embeddings, router + shared-expert gate, MTP head | **not written** |
 | Tokenizer, sampling, server | **not written** |
-| Routed experts that do not fit on the cards, on the CPU: AVX2 Q8_0 kernel (float activations), pinned spinning thread pool, the CPU a 4th member of each layer's FFN all-reduce, at the same time as the cards | done and measured, agrees with the reference; **too slow alongside the cards** (see below); Q8_0 only, so not for Qwen3.8's Q6_K experts |
+| Routed experts that do not fit on the cards, on the CPU: AVX2 Q8_0 kernel (float activations), pinned spinning thread pool, the CPU a 4th member of each layer's FFN all-reduce, at the same time as the cards | done and measured (bench), agrees with the reference; Q8_0 only, so not yet for Qwen3.8's Q6_K experts |
 | Choosing which experts live on the cards (by how often they are routed) | **not written** |
 
 ## Reference speed
@@ -71,29 +71,33 @@ Head groups of 2 or 8 (Swift) and 3 or 12 (Qwen3.8) were slower; `AE_ATT=1` and 
 
 **Routed experts that do not fit on the cards** (Swift Q8). The plan leaves 10% of the experts in RAM at a short
 context and 27% at 256,000 positions (the KV cache takes their room); Qwen3.8-Flash-Next's 102 GiB of experts fit only
-27% even at a short context. These run on the CPU (2 x Xeon E5-2697A v4, AVX2). `autumn-engine hybrid <model>`:
+27% even at a short context. These run on the CPU (2 x Xeon E5-2697A v4, AVX2) at the same time as the cards, the CPU
+being a fourth member of each layer's FFN all-reduce. `autumn-engine hybrid <model>`, 12 threads pinned to socket 0
+(the default; measured best):
 
-| routed experts a token on the CPU (of 320) | CPU alone, layer by layer | one token's weights, cards and CPU at once |
+| routed experts a token on the CPU (of 320) | one token's weights, cards and CPU at once | vs Strata's 38 tok/s |
 |---|---|---|
-| 0 | | 8.47 ms, 118 tok/s |
-| 16 (5%) | 2.00 ms | 12.71 to 12.97 ms, 77 to 79 tok/s |
-| 48 (15%) | 7.80 ms | 15.3 to 17.9 ms, 56 to 65 tok/s |
-| 86 (27%, the 256K plan with no hot-expert advantage) | 4.8 to 5.2 ms in one batch (55 to 60 GB/s), 5.5 to 6.3 ms layer by layer | 15.2 to 31.5 ms (very noisy) |
+| 0 | 8.61 ms, 116 tok/s | 3.1x |
+| 16 (5%) | 9.79 ms, 102 tok/s | 2.7x |
+| 32 (10%, the short-context plan if every expert were equally likely) | 11.02 ms, 91 tok/s | 2.4x |
+| 48 (15%) | 11.97 ms, 84 tok/s | 2.2x |
+| 86 (27%, the 256K plan, same assumption) | 14.80 ms, 68 tok/s | 1.8x |
 
-The CPU member is on the critical path: a layer's CPU experts can only start once the layer's input exists, and the
-cards' FFN part of a layer takes about 0.1 ms. Worse, the same CPU work runs two to three times slower while the cards
-are running than alone (16 experts: 5.9 ms against 2.0 ms). Backing off the cards' polling of the CPU's flag (0, 1000,
-5000 ns) changed nothing; pinning the pool to one socket or to both did not settle it. Not solved.
+How the CPU side was tuned (the same runs, other settings): 14 to 32 threads were much worse (16 experts: 12.7 to
+15 ms; 86: 15 to 31 ms, very noisy), because every layer waits on a barrier of all the pool's threads; 2 to 4
+threads were too few (86: 20 to 33 ms); alternating the two sockets was worse than socket 0 alone (16: 10.5 ms
+against 9.8); backing off the cards' polling of the CPU's flag changed nothing. The CPU member is on the critical
+path: a layer's CPU experts can only start once the layer's input exists, and they must finish before its FFN
+all-reduce. The CPU alone reads the experts at 55 to 60 GB/s in one batch.
 
 What these say, and what they do not:
 
-- **Against Strata's 38 tok/s.** With every routed expert on a card, the weights of a Swift Q8 token are read in
-  8.5 ms across the three cards: 116 to 118 tok/s, about 3 times Strata, and 2.04 times the same reads on one card
-  at a time. With 5% of the experts on the CPU it is 77 to 79 tok/s, about 2 times Strata; with 15% it is 56 to 65.
-  All of these are ceilings for the weight reads alone: the layer math (not written) and sampling add time on top,
-  while Strata's 38 tok/s is a whole token with its Loop adapter on. So no claim of a 2x end-to-end speed-up can be
-  made from this; the 2x is reached by the weight reads only while at most about 5% of the routed experts miss the
-  cards.
+- **Against Strata's 38 tok/s.** The weight reads of a Swift Q8 token, cards and CPU together, take 9.8 to 14.8 ms
+  depending on how many routed experts miss the cards (5% to 27%): 68 to 102 tok/s, 1.8 to 2.7 times Strata. At a
+  short context, where the plan keeps 90% of the experts on the cards, it is 91 tok/s (2.4x) even if every expert is
+  equally likely to be chosen. These are ceilings for the weight reads alone: the layer math (not written) and
+  sampling add time on top, while Strata's 38 tok/s is a whole token with its Loop adapter on. So no end-to-end 2x
+  can be claimed from this, only that the weight reads leave room for it.
 - At 256,000 positions, plain full attention over the fp16 cache costs 8.6 ms a token (Swift) and 15.2 ms (Qwen3.8)
   split over the cards. The real model's full-attention layers keep a compressed cache (ratio 4) and attend only to
   the indexer's top 2048 positions, so its long-context cost is far lower than this test of plain attention; that
@@ -112,7 +116,7 @@ What these say, and what they do not:
     ./autumn-engine check   <model.gguf>   # every kernel against the CPU on the model's own weights
     ./autumn-engine attn    <model.gguf> 256000   # attention alone at that many positions
     ./autumn-engine bench   <model.gguf> 256000
-    ./autumn-engine hybrid  <model.gguf>          # cards and CPU at once; AE_CPU_EXPERTS=86,48,16 AE_CPU_THREADS=14
+    ./autumn-engine hybrid  <model.gguf>          # cards and CPU at once; AE_CPU_EXPERTS=86,48,16 AE_CPU_THREADS=12
 
 Give the first shard of a split model; the others are found by name.
 
