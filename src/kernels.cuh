@@ -13,7 +13,10 @@
 
 namespace ae {
 
-constexpr int GEMV_WARPS = 8;   // rows per block
+#ifndef GEMV_WARPS_N
+#define GEMV_WARPS_N 8
+#endif
+constexpr int GEMV_WARPS = GEMV_WARPS_N;   // warps (rows, times rows-per-warp) per block
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll

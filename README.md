@@ -75,7 +75,7 @@ blocks or 4096+ columns, whose last block adds the parts in a fixed order (Swift
 Q6_K re-laid into aligned arrays and its 6-bit values converted four a word through the exact float bias of 2^23
 (the experts 190 to 244 GB/s). Tried and dropped: one warp doing an expert's gate and up together (slower: half the
 reads in flight); the float-bias conversion in Q8_0 (slightly slower); folding SiLU and the expert sum into other
-kernels (no change; kept, as it is fewer kernels). Last: matrices that read the same input in the model (an expert's gate and up, the shared expert's gate and up, attention K and V) as one launch, the upper half of the grid taking the second matrix: Swift 8.22 to 7.99 ms, Qwen3.8 13.20 to 12.90 ms (`AE_NO_PAIR=1` turns it off).
+kernels (no change; kept, as it is fewer kernels). Last: matrices that read the same input in the model (an expert's gate and up, the shared expert's gate and up, attention K and V) as one launch, the upper half of the grid taking the second matrix: Swift 8.22 to 7.99 ms, Qwen3.8 13.20 to 12.90 ms (`AE_NO_PAIR=1` turns it off). Blocks of 4 or 16 warps instead of 8 were slower on both models (Swift 8.17 / 8.05 against 8.00 ms; build with `-DGEMV_WARPS_N=n` to try others). What is left on the cards: the GEMVs alone take 6.65 ms of Swift's token (the bytes at 336 GB/s would be 5.05), the all-reduces alone 0.73 ms, and waiting for the slowest card at each all-reduce about 0.5 ms.
 
 Attention kernel: the first version (one full warp reduction per head) read the 256K cache at 218 GB/s (8 heads per KV
 head) and 119 GB/s (12); the lean one (two head groups, reduce-scatter of the scores) reads it at 259 and 174 GB/s,
