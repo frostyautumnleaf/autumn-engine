@@ -84,22 +84,25 @@ Head groups of 2 or 8 (Swift) and 3 or 12 (Qwen3.8) were slower; `AE_ATT=1` and 
 **Routed experts that do not fit on the cards** (Swift Q8). The plan leaves 10% of the experts in RAM at a short
 context and 27% at 256,000 positions (the KV cache takes their room); Qwen3.8-Flash-Next's 102 GiB of experts fit only
 27% even at a short context. These run on the CPU (2 x Xeon E5-2697A v4, AVX2) at the same time as the cards, the CPU
-being a fourth member of each layer's FFN all-reduce. `autumn-engine hybrid <model>`, 12 threads pinned to socket 0
-(the default; measured best):
+being a fourth member of each layer's FFN all-reduce. `autumn-engine hybrid <model>`, by default 10 threads on
+socket 1 with every CPU expert copied into socket 1's memory (the copies give bit-identical results to reading the
+file in place: `AE_CPU_VERIFY=1`, 0 of 176,128 outputs differ). Two runs each:
 
-| routed experts a token on the CPU (of 320) | one token's weights, cards and CPU at once | vs Strata's 38 tok/s |
-|---|---|---|
-| 0 | 8.15 ms, 123 tok/s | 3.2x |
-| 16 (5%) | 9.52 ms, 105 tok/s | 2.8x |
-| 32 (10%, the short-context plan if every expert were equally likely) | 10.48 to 10.79 ms, 93 to 95 tok/s | 2.4x |
-| 48 (15%) | 11.42 ms, 88 tok/s | 2.3x |
-| 86 (27%, the 256K plan, same assumption) | 14.49 ms, 69 tok/s | 1.8x |
+| routed experts a token on the CPU (of 320) | one token's weights, cards and CPU at once | vs Strata's 38 tok/s | before (12 threads on socket 0, file read in place) |
+|---|---|---|---|
+| 0 | 8.04 ms, 124 tok/s | 3.3x | 8.15 ms |
+| 16 (5%) | 8.61 to 8.70 ms, 115 tok/s | 3.0x | 9.4 to 9.5 ms |
+| 32 (10%, the short-context plan if every expert were equally likely) | 9.26 to 9.47 ms, 106 to 108 tok/s | 2.8x | 10.3 to 10.9 ms |
+| 48 (15%) | 9.91 to 10.26 ms, 97 to 101 tok/s | 2.6x | 11.3 to 12.1 ms |
+| 86 (27%, the 256K plan, same assumption) | 11.58 to 11.72 ms, 85 to 86 tok/s | 2.3x | 14.5 ms |
 
 Qwen3.8-Flash-Next's experts do not fit: 79% of a token's 480 routed experts would come from RAM at 256K (about
-2 GB a token). The CPU reads them at 52 to 59 GB/s (34 to 38 ms alone), and the whole token's weights, cards and CPU
-together, take 43.5 ms (23 tok/s); with 15% or 10% from RAM it would be 16.1 or 14.6 ms. On this PC that model is
-bound by RAM bandwidth whatever the engine. (Its Q6_K layers are stood in for by a Q8_0 layer's experts on the CPU,
-which are larger, so this errs slow.) No Strata figure for this model was measured.
+2 GB a token). There one socket is not enough: with one pool on socket 1 the whole token, cards and CPU together,
+takes 44 to 45 ms (22 tok/s); with each expert's rows split over both sockets' memory and a pool on each
+(`AE_NUMA=1`, 20 to 24 threads) it takes 27.1 to 27.5 ms (**36 to 37 tok/s**; 12 threads: 32.4, 16: 28.9, 26:
+33.5). With 15% or 10% from RAM (one socket) it is 15.6 or 14.3 ms. On this PC that model is bound by RAM bandwidth
+whatever the engine. (Its Q6_K layers are stood in for by a Q8_0 layer's experts on the CPU, which are larger, so
+this errs slow.) No Strata figure for this model was measured.
 
 How the CPU side was tuned (the same runs, other settings): 14 to 32 threads were much worse (16 experts: 12.7 to 15
 ms; 86: 15 to 31 ms, very noisy), because every layer waits on a barrier of all the pool's threads; 2 to 4 threads
@@ -110,15 +113,15 @@ experts run at about 22 GB/s layer by layer, against 55 to 60 GB/s for the same 
 The pool on socket 1 instead of socket 0 did better (32 experts: 10.05 against 10.55 ms; 86: 12.27 against 14.72), so
 where the file's pages sit matters; copying half of every expert's rows into each socket's memory and running a pool
 on each (`AE_NUMA=1`) was worse at 5 to 15% (10.97 and 13.46 ms for 16 and 32 experts), the per-layer barriers
-doubling, and better only at 27% (13.40 ms). The CPU member is on the critical path: a layer's CPU experts can only
+doubling, and better only at 27% (13.40 ms). One pool on socket 1 with whole copies of its experts in socket 1's memory (the default now) was best of all: one set of barriers, every read local. The CPU member is on the critical path: a layer's CPU experts can only
 start once the layer's input exists, and they must finish before its FFN all-reduce. The CPU alone reads the experts
-at 55 to 60 GB/s in one batch.
+at 55 to 60 GB/s in one batch. (The `bench` command's hybrid lines still use the older in-place pool.)
 
 What these say, and what they do not:
 
-- **Against Strata's 38 tok/s.** The weight reads of a Swift Q8 token, cards and CPU together, take 9.5 to 14.5 ms
-  depending on how many routed experts miss the cards (5% to 27%): 69 to 105 tok/s, 1.8 to 2.8 times Strata. At a
-  short context, where the plan keeps 90% of the experts on the cards, it is 93 to 95 tok/s (2.4x) even if every
+- **Against Strata's 38 tok/s.** The weight reads of a Swift Q8 token, cards and CPU together, take 8.6 to 11.7 ms
+  depending on how many routed experts miss the cards (5% to 27%): 85 to 116 tok/s, 2.3 to 3.0 times Strata. At a
+  short context, where the plan keeps 90% of the experts on the cards, it is about 107 tok/s (2.8x) even if every
   expert is equally likely to be chosen. These are ceilings for the weight reads alone: the layer math (not written)
   and sampling add time on top, while Strata's 38 tok/s is a whole token with its Loop adapter on. So no end-to-end
   2x can be claimed from this, only that the weight reads leave room for it.
@@ -141,7 +144,8 @@ What these say, and what they do not:
     ./autumn-engine attn    <model.gguf> 256000   # attention alone at that many positions
     ./autumn-engine prof    <model.gguf>          # every matrix of two layers at its one-third slice: us and GB/s
     ./autumn-engine bench   <model.gguf> 256000
-    ./autumn-engine hybrid  <model.gguf>          # cards and CPU at once; AE_CPU_EXPERTS=86,48,16 AE_CPU_THREADS=12
+    ./autumn-engine hybrid  <model.gguf>          # cards and CPU at once; AE_CPU_EXPERTS=86,48,16 AE_CPU_THREADS=10
+                                                  # AE_IN_PLACE=1 (read the file on socket 0), AE_NUMA=1, AE_CPU_TRACE=1
 
 Give the first shard of a split model; the others are found by name.
 

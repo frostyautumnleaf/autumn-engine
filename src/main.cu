@@ -829,7 +829,8 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
     bytes += (double) (tg.nbytes + tu.nbytes + td.nbytes) / E * k * layers;
     std::mt19937 rng(11);
     const bool numa = sp0 && sp1;
-    const bool cpu = cpu_per_token > 0 && (pool || numa) && cards > 1;
+    const bool local = sp0 && !sp1;   // one pool, every CPU expert copied whole into its socket's memory
+    const bool cpu = cpu_per_token > 0 && (pool || sp0) && cards > 1;
     std::vector<int> cpu_cnt(layers, 0);
     if (cpu) for (int l = 0; l < layers; ++l) cpu_cnt[l] = (int) ((int64_t) cpu_per_token * (l + 1) / layers - (int64_t) cpu_per_token * l / layers);
     for (int l = 0; l < layers; ++l) {
@@ -913,38 +914,43 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
         // NUMA: half of every CPU expert's rows copied into memory on socket 0, half on socket 1 (first touched by a
         // thread pinned there), so each socket's pool reads only its own memory
         const size_t rg = lw[0].g->row_bytes(), rd = lw[0].d->row_bytes();
-        const size_t per_expert = 2 * (size_t) (ff / 2) * rg + (size_t) (n / 2) * rd;
+        const int parts = local ? 1 : 2;   // a socket holds 1/parts of every expert's rows
+        const size_t per_expert = 2 * (size_t) (ff / parts) * rg + (size_t) (n / parts) * rd;
         std::vector<std::vector<size_t>> off(layers);
         size_t total = 0;
         for (int l = 0; l < layers; ++l) for (size_t j = 0; j < lw[l].ids.size(); ++j) { off[l].push_back(total); total += per_expert; }
         uint8_t* sock_buf[2] = {nullptr, nullptr};
-        if (numa && total > 0) {
-            for (int sk = 0; sk < 2; ++sk) {
+        if ((numa || local) && total > 0) {
+            for (int sk = 0; sk < parts; ++sk) {
                 std::thread([&, sk]() {
-                    pin_core(sk ? 31 : 1);
+                    // first touch from the socket that will read it: socket 1 for the second part, or for a local pool moved there
+                    static const int pb = std::getenv("AE_PIN_BASE") ? std::atoi(std::getenv("AE_PIN_BASE")) : 0;
+                    pin_core(sk || (local && pb >= 14) ? 31 : 1);
                     uint8_t* b = (uint8_t*) std::aligned_alloc(4096, (total + 4095) / 4096 * 4096);
                     std::memset(b, 0, total);
                     for (int l = 0; l < layers; ++l)
                         for (size_t j = 0; j < lw[l].ids.size(); ++j) {
                             const int e = lw[l].ids[j];
                             uint8_t* dst = b + off[l][j];
-                            const int64_t g0 = (int64_t) e * ff + (int64_t) sk * (ff / 2);
-                            std::memcpy(dst, lw[l].g->data + g0 * rg, (size_t) (ff / 2) * rg);
-                            std::memcpy(dst + (size_t) (ff / 2) * rg, lw[l].u->data + g0 * rg, (size_t) (ff / 2) * rg);
-                            const int64_t d0 = (int64_t) e * n + (int64_t) sk * (n / 2);
-                            std::memcpy(dst + 2 * (size_t) (ff / 2) * rg, lw[l].d->data + d0 * rd, (size_t) (n / 2) * rd);
+                            const int64_t g0 = (int64_t) e * ff + (int64_t) sk * (ff / parts);
+                            std::memcpy(dst, lw[l].g->data + g0 * rg, (size_t) (ff / parts) * rg);
+                            std::memcpy(dst + (size_t) (ff / parts) * rg, lw[l].u->data + g0 * rg, (size_t) (ff / parts) * rg);
+                            const int64_t d0 = (int64_t) e * n + (int64_t) sk * (n / parts);
+                            std::memcpy(dst + 2 * (size_t) (ff / parts) * rg, lw[l].d->data + d0 * rd, (size_t) (n / parts) * rd);
                         }
                     sock_buf[sk] = b;
                     numa_bufs.push_back(b);
                 }).join();
             }
         }
-        cpu_main = std::thread([&, lw, tokens, off, rg, rd, sock_buf]() {
+        cpu_main = std::thread([&, lw, tokens, off, rg, rd, sock_buf, parts]() {
             pin_core((std::getenv("AE_PIN_BASE") ? std::atoi(std::getenv("AE_PIN_BASE")) : 0) + 2);
             std::vector<float> x(n), h((size_t) k * ff), yd((size_t) k * n), y(n);
             const int T = pool ? pool_threads(*pool) : 1;
             int e = 0;
             double t_wait = 0, t_work = 0, t_read = 0, t_exp = 0, t_mark = now_ms();
+            const bool verify = std::getenv("AE_CPU_VERIFY") != nullptr;
+            long verify_bad = 0, verify_n = 0;
             for (int tok = 0; tok < tokens; ++tok)
                 for (int l = 0; l < layers; ++l) {
                     const int em = e + 1;
@@ -957,8 +963,8 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                     if (tok >= 2) t_read += t_x - t_in;
                     const LayerW& L = lw[l];
                     const int cnt = (int) L.ids.size();
-                    if (cnt > 0 && numa) {
-                        const int hf = ff / 2, hn = n / 2;
+                    if (cnt > 0 && (numa || local)) {
+                        const int hf = ff / parts, hn = n / parts;
                         auto gu = [&](int sk) {
                             return [&, sk](int t) {
                                 const int T2 = sock_threads(sk ? *sp1 : *sp0);
@@ -983,8 +989,13 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                                 }
                             };
                         };
-                        sock_start(*sp0, gu(0)); sock_start(*sp1, gu(1)); sock_wait(*sp0); sock_wait(*sp1);
-                        sock_start(*sp0, dn(0)); sock_start(*sp1, dn(1)); sock_wait(*sp0); sock_wait(*sp1);
+                        if (local) {
+                            sock_start(*sp0, gu(0)); sock_wait(*sp0);
+                            sock_start(*sp0, dn(0)); sock_wait(*sp0);
+                        } else {
+                            sock_start(*sp0, gu(0)); sock_start(*sp1, gu(1)); sock_wait(*sp0); sock_wait(*sp1);
+                            sock_start(*sp0, dn(0)); sock_start(*sp1, dn(1)); sock_wait(*sp0); sock_wait(*sp1);
+                        }
                     } else if (cnt > 0) {
                         pool_run(*pool, [&](int t) {
                             const int64_t total = (int64_t) cnt * ff;
@@ -1005,6 +1016,24 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                     }
                     const double t_e = now_ms();
                     if (tok >= 2) t_exp += t_e - t_x;
+                    // AE_CPU_VERIFY=1: the first token's experts from the copies, against the same experts read in place
+                    if (verify && tok == 0 && cnt > 0 && (numa || local)) {
+                        std::vector<float> hr(ff);
+                        for (int j = 0; j < cnt; ++j) {
+                            for (int r = 0; r < ff; ++r) {
+                                const int64_t row = (int64_t) L.ids[j] * ff + r;
+                                float g = dot_q8_row(L.g->data + row * L.g->row_bytes(), x.data(), n);
+                                float u = dot_q8_row(L.u->data + row * L.u->row_bytes(), x.data(), n);
+                                hr[r] = g / (1.f + std::exp(-g)) * u;
+                            }
+                            for (int r = 0; r < n; ++r) {
+                                const int64_t row = (int64_t) L.ids[j] * n + r;
+                                const float ref = dot_q8_row(L.d->data + row * L.d->row_bytes(), hr.data(), ff);
+                                if (ref != yd[(size_t) j * n + r]) ++verify_bad;
+                                ++verify_n;
+                            }
+                        }
+                    }
                     for (int i = 0; i < n; ++i) { float v = 0.f; for (int j = 0; j < cnt; ++j) v += yd[(size_t) j * n + i]; y[i] = v / k; }
                     float* dst = sh->slot[cards][(em + 1) & 1];
                     std::memcpy(dst, y.data(), (size_t) n * 4);
@@ -1014,6 +1043,7 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                     t_mark = now_ms();
                     if (tok >= 2) t_work += t_mark - t_in;
                 }
+            if (verify) std::printf("  CPU experts from the copies against in place: %ld of %ld outputs differ\n", verify_bad, verify_n);
             if (std::getenv("AE_CPU_TRACE"))
                 std::printf("  CPU member, a token: %.2f ms waiting for the cards' mixer all-reduce, %.2f ms its own (reading the sum %.2f, experts %.2f, "
                             "publishing %.2f)\n", t_wait / (tokens - 2), t_work / (tokens - 2), t_read / (tokens - 2), t_exp / (tokens - 2),
@@ -1486,24 +1516,36 @@ int main(int argc, char** argv) {
             counts.clear();
             for (const char* q = e; *q;) { counts.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
         }
-        const int threads = std::getenv("AE_CPU_THREADS") ? std::atoi(std::getenv("AE_CPU_THREADS")) : 12;
+        // 10 threads: measured best with the socket-1 copies (6 to 14 tried; 12 was best reading in place on socket 0)
+        const int threads = std::getenv("AE_CPU_THREADS") ? std::atoi(std::getenv("AE_CPU_THREADS")) : 10;
         // AE_NUMA=1: one pool a socket, each half the threads, each expert's rows half in each socket's memory (measured
         // slower for 5-15% of the experts on the CPU, the per-layer barriers doubling; faster only at 27%)
         const bool numa = std::getenv("AE_NUMA") != nullptr;
         pin_core(0);
-        Pool pool(numa ? 1 : threads);
+        Pool pool(numa || !std::getenv("AE_IN_PLACE") ? 1 : threads);
         std::vector<int> c0, c1;
         for (int i = 0; i < threads / 2; ++i) { c0.push_back(3 + i); c1.push_back(17 + i); }
         std::unique_ptr<SockPool> s0, s1;
+        // default: one pool on socket 1 (cores 17+, the CPU member on 16), every CPU expert copied whole into socket 1's
+        // memory (measured best: 32 experts 10.2 ms against 10.3-10.9 in place on socket 0; 86: 11.7 against 14.5).
+        // AE_IN_PLACE=1: the pool on socket 0 reading the mapped file in place.
+        const bool local = !numa && !std::getenv("AE_IN_PLACE");
+        if (local) setenv("AE_PIN_BASE", "14", 0);
         if (numa) { s0 = std::make_unique<SockPool>(c0); s1 = std::make_unique<SockPool>(c1); }
+        if (local) {
+            const int base = std::getenv("AE_PIN_BASE") ? std::atoi(std::getenv("AE_PIN_BASE")) : 0;
+            std::vector<int> cl;
+            for (int i = 0; i < threads; ++i) cl.push_back(base + 3 + i);
+            s0 = std::make_unique<SockPool>(cl);
+        }
         for (int cnt : counts) {
-            if (cnt > 0 && !numa) {
+            if (cnt > 0 && !numa && !local) {
                 double alone = cpu_experts(m, cnt, pool, true, layers, nullptr);
                 std::printf("%d experts on the CPU alone, layer by layer (no cards running): %.2f ms\n", cnt, alone);
             }
             double t = token_pass(m, cards, 10, nullptr, cnt, &pool, s0.get(), s1.get());
             std::printf("%d of %d routed experts (%.0f%%) on the CPU (%d threads%s): %.2f ms, %.1f tok/s\n", cnt, a.n_used * layers,
-                        100.0 * cnt / (a.n_used * layers), threads, numa ? ", half a socket, each expert split over both" : ", socket 0", t, 1000.0 / t);
+                        100.0 * cnt / (a.n_used * layers), threads, numa ? ", half a socket, each expert split over both" : local ? ", socket 1, experts copied into its memory" : ", socket 0, in place", t, 1000.0 / t);
         }
         return 0;
     }
