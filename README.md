@@ -1,7 +1,7 @@
 # autumn-engine
 
 A custom C++/CUDA decode engine core for the Qwen4 family (`qwen4exp` GGUF models), built for one PC only: three
-RTX 3060 12 GB cards (sm_86, 360 GB/s each, no P2P between GeForce cards), 64 cores, 184 GB RAM.
+RTX 3060 12 GB cards (sm_86, 360 GB/s each, no P2P between GeForce cards), 2 x 16-core Xeon E5-2697A v4, 184 GB RAM.
 
 ## Status: an engine core, not yet a text generator
 
@@ -19,7 +19,8 @@ whole token.
 | Batched expert GEMV (one launch for a layer's chosen experts) | done, checked on real expert weights |
 | fp16 KV cache, decode attention (GQA, head dim 256, split-K over chunks) | done, agrees with the CPU (worst error 4e-8) |
 | Attention split over the three cards by position, partials combined in-graph | done, agrees with the CPU (worst error 2e-8) |
-| All-reduce across the cards without P2P: mapped pinned host memory, one kernel inside CUDA graphs | done, 8.9 us (2048 floats) / 11.9 us (2560); every card gets the same bits |
+| All-reduce across the cards without P2P: mapped pinned host memory, one kernel inside CUDA graphs | done, 9.0 us (2048 floats) / 10.8 us (2560); every card gets the same bits |
+| Split-over-columns GEMV for few-row, wide-input matrices, parts added in a fixed order | done, agrees with the CPU |
 | One CUDA graph per card per token, no host thread between cards | done (bench) |
 | Placement plan for 3 cards at a given context, fp16 KV | done |
 | Qwen4 layer math (and so text generation): hyper-connections (4 streams), gated DeltaNet recurrence, compressed-KV attention with the lightning indexer, per-layer n-gram embeddings, router + shared-expert gate, MTP head | **not written** |
@@ -55,7 +56,7 @@ shares.
 | one token's weights (4.74 GiB: all dense matrices, 8 experts a layer, head) | 17.29 ms (295 GB/s) | 8.16 ms (624 GB/s), **2.12x** |
 | the same as a tokens-per-second ceiling | 57.8 tok/s | **122.5 tok/s** |
 | of which GEMVs alone / all-reduces alone | | 7.27 / 0.78 ms (before the split GEMV below) |
-| attention of all 10 attention layers at 256,000 positions, fp16 KV | 20.07 ms (layers on their own cards, in turn) | **8.72 ms** (each card a third of the positions) |
+| attention of all 10 attention layers at 256,000 positions, fp16 KV | 20.07 ms (layers on their own cards, in turn) | **8.49 ms** (each card a third of the positions) |
 
 **Qwen3.8-Flash-Next-UD-Q6_K_XL** (48 layers, width 2560, 512 experts top 10, Q6_K experts):
 
@@ -64,7 +65,7 @@ shares.
 | all-reduce of 2560 floats | | 10.8 us |
 | one token's weights (6.46 GiB) | 27.35 ms (254 GB/s) | 13.29 ms (522 GB/s), **2.06x** |
 | the same as a tokens-per-second ceiling | 36.6 tok/s | 75.2 tok/s |
-| attention of all 12 attention layers at 256,000 positions, fp16 KV | 35.65 ms | 15.26 ms |
+| attention of all 12 attention layers at 256,000 positions, fp16 KV | 35.65 ms | 14.75 ms |
 
 Kernel work that got here (each step checked against the CPU, and timed): more rows a warp (input loaded once per
 block for up to 64 rows); a one-kernel all-reduce (22 to 9 us); a split-over-columns GEMV for matrices with few row
@@ -76,7 +77,8 @@ reads in flight); the float-bias conversion in Q8_0 (slightly slower); folding S
 kernels (no change; kept, as it is fewer kernels).
 
 Attention kernel: the first version (one full warp reduction per head) read the 256K cache at 218 GB/s (8 heads per KV
-head) and 119 GB/s (12); the lean one (two head groups, reduce-scatter of the scores) reads it at 259 and 174 GB/s.
+head) and 119 GB/s (12); the lean one (two head groups, reduce-scatter of the scores) reads it at 259 and 174 GB/s,
+and 260 and 188 GB/s once each warp loads the next key while working on the current one.
 Head groups of 2 or 8 (Swift) and 3 or 12 (Qwen3.8) were slower; `AE_ATT=1` and `AE_HG=n` select the others.
 
 **Routed experts that do not fit on the cards** (Swift Q8). The plan leaves 10% of the experts in RAM at a short
@@ -99,12 +101,18 @@ together, take 43.5 ms (23 tok/s); with 15% or 10% from RAM it would be 16.1 or 
 bound by RAM bandwidth whatever the engine. (Its Q6_K layers are stood in for by a Q8_0 layer's experts on the CPU,
 which are larger, so this errs slow.) No Strata figure for this model was measured.
 
-How the CPU side was tuned (the same runs, other settings): 14 to 32 threads were much worse (16 experts: 12.7 to
-15 ms; 86: 15 to 31 ms, very noisy), because every layer waits on a barrier of all the pool's threads; 2 to 4
-threads were too few (86: 20 to 33 ms); alternating the two sockets was worse than socket 0 alone (16: 10.5 ms
-against 9.8); backing off the cards' polling of the CPU's flag changed nothing. Timed apart (`AE_CPU_TRACE=1`), the CPU member's own share of a token with 32 experts is 0.17 ms reading the cards' sum, 4.8 ms of experts and 0.15 ms publishing: the experts run at about 22 GB/s layer by layer, against 55 to 60 GB/s for the same work in one batch over both sockets. The pool on socket 1 instead of socket 0 did better (32 experts: 10.05 against 10.55 ms; 86: 12.27 against 14.72), so where the file's pages sit matters; copying half of every expert's rows into each socket's memory and running a pool on each (`AE_NUMA=1`) was worse at 5 to 15% (10.97 and 13.46 ms for 16 and 32 experts), the per-layer barriers doubling, and better only at 27% (13.40 ms). The CPU member is on the critical
-path: a layer's CPU experts can only start once the layer's input exists, and they must finish before its FFN
-all-reduce. The CPU alone reads the experts at 55 to 60 GB/s in one batch.
+How the CPU side was tuned (the same runs, other settings): 14 to 32 threads were much worse (16 experts: 12.7 to 15
+ms; 86: 15 to 31 ms, very noisy), because every layer waits on a barrier of all the pool's threads; 2 to 4 threads
+were too few (86: 20 to 33 ms); alternating the two sockets was worse than socket 0 alone (16: 10.5 ms against 9.8);
+backing off the cards' polling of the CPU's flag changed nothing. Timed apart (`AE_CPU_TRACE=1`), the CPU member's own
+share of a token with 32 experts is 0.17 ms reading the cards' sum, 4.8 ms of experts and 0.15 ms publishing: the
+experts run at about 22 GB/s layer by layer, against 55 to 60 GB/s for the same work in one batch over both sockets.
+The pool on socket 1 instead of socket 0 did better (32 experts: 10.05 against 10.55 ms; 86: 12.27 against 14.72), so
+where the file's pages sit matters; copying half of every expert's rows into each socket's memory and running a pool
+on each (`AE_NUMA=1`) was worse at 5 to 15% (10.97 and 13.46 ms for 16 and 32 experts), the per-layer barriers
+doubling, and better only at 27% (13.40 ms). The CPU member is on the critical path: a layer's CPU experts can only
+start once the layer's input exists, and they must finish before its FFN all-reduce. The CPU alone reads the experts
+at 55 to 60 GB/s in one batch.
 
 What these say, and what they do not:
 
@@ -114,7 +122,7 @@ What these say, and what they do not:
   expert is equally likely to be chosen. These are ceilings for the weight reads alone: the layer math (not written)
   and sampling add time on top, while Strata's 38 tok/s is a whole token with its Loop adapter on. So no end-to-end
   2x can be claimed from this, only that the weight reads leave room for it.
-- At 256,000 positions, plain full attention over the fp16 cache costs 8.7 ms a token (Swift) and 15.3 ms (Qwen3.8)
+- At 256,000 positions, plain full attention over the fp16 cache costs 8.5 ms a token (Swift) and 14.8 ms (Qwen3.8)
   split over the cards. The real model's full-attention layers keep a compressed cache (ratio 4) and attend only to
   the indexer's top 2048 positions, so its long-context cost is far lower than this test of plain attention; that
   path is not written.
@@ -144,6 +152,7 @@ Give the first shard of a split model; the others are found by name.
   whole token is then one CUDA graph per card and the host only launches it.
 - **Weights in the form the kernels read fastest.** Q8_0 is split into int8 quants and fp16 scales so a lane reads 16
   quants in one 16-byte load; BF16 is read 8 values a load; Q6_K is split into aligned arrays (low bits, high bits,
-  scales, fp16 block scales) so a lane reads its 8 values in two 8-byte loads. Activations stay in float, so there is no activation quantisation and no loss beyond the weights' own.
+  scales, fp16 block scales) so a lane reads its 8 values in two 8-byte loads. Activations stay in float, so there is
+  no activation quantisation and no loss beyond the weights' own.
 - **Rows split, not layers.** A layer split leaves two of the three cards idle at any moment; splitting every matrix
   by rows keeps all three reading at once.

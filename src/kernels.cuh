@@ -355,9 +355,18 @@ __global__ void __launch_bounds__(256) attn_decode_partial2(const __half* __rest
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[j][i] = 0.f;
     const int start = c * chunk, end = min(n_ctx, start + chunk);
+    // the next key's K and V are loaded while this one is worked on (two keys' loads in flight a warp)
+    uint4 kn = make_uint4(0, 0, 0, 0), vn = kn;
+    if (start + wi < end) {
+        kn = __ldg(reinterpret_cast<const uint4*>(K + ((size_t) (start + wi) * n_kv + kvh) * ATT_HD + lane * 8));
+        vn = __ldg(reinterpret_cast<const uint4*>(V + ((size_t) (start + wi) * n_kv + kvh) * ATT_HD + lane * 8));
+    }
     for (int t = start + wi; t < end; t += WPG) {
-        const uint4 kv = __ldg(reinterpret_cast<const uint4*>(K + ((size_t) t * n_kv + kvh) * ATT_HD + lane * 8));
-        const uint4 vv = __ldg(reinterpret_cast<const uint4*>(V + ((size_t) t * n_kv + kvh) * ATT_HD + lane * 8));
+        const uint4 kv = kn, vv = vn;
+        if (t + WPG < end) {
+            kn = __ldg(reinterpret_cast<const uint4*>(K + ((size_t) (t + WPG) * n_kv + kvh) * ATT_HD + lane * 8));
+            vn = __ldg(reinterpret_cast<const uint4*>(V + ((size_t) (t + WPG) * n_kv + kvh) * ATT_HD + lane * 8));
+        }
         const __half2* k2 = reinterpret_cast<const __half2*>(&kv);
         const __half2* v2 = reinterpret_cast<const __half2*>(&vv);
         float kf[8], vf[8];
