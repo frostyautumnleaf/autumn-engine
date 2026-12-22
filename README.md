@@ -102,7 +102,7 @@ which are larger, so this errs slow.) No Strata figure for this model was measur
 How the CPU side was tuned (the same runs, other settings): 14 to 32 threads were much worse (16 experts: 12.7 to
 15 ms; 86: 15 to 31 ms, very noisy), because every layer waits on a barrier of all the pool's threads; 2 to 4
 threads were too few (86: 20 to 33 ms); alternating the two sockets was worse than socket 0 alone (16: 10.5 ms
-against 9.8); backing off the cards' polling of the CPU's flag changed nothing. The CPU member is on the critical
+against 9.8); backing off the cards' polling of the CPU's flag changed nothing. Timed apart (`AE_CPU_TRACE=1`), the CPU member's own share of a token with 32 experts is 0.17 ms reading the cards' sum, 4.8 ms of experts and 0.15 ms publishing: the experts run at about 22 GB/s layer by layer, against 55 to 60 GB/s for the same work in one batch over both sockets. The pool on socket 1 instead of socket 0 did better (32 experts: 10.05 against 10.55 ms; 86: 12.27 against 14.72), so where the file's pages sit matters; copying half of every expert's rows into each socket's memory and running a pool on each (`AE_NUMA=1`) was worse at 5 to 15% (10.97 and 13.46 ms for 16 and 32 experts), the per-layer barriers doubling, and better only at 27% (13.40 ms). The CPU member is on the critical
 path: a layer's CPU experts can only start once the layer's input exists, and they must finish before its FFN
 all-reduce. The CPU alone reads the experts at 55 to 60 GB/s in one batch.
 
