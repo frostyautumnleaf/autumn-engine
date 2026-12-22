@@ -24,6 +24,12 @@ __device__ __forceinline__ float warp_sum(float v) {
 __device__ __forceinline__ float bf16_lo(uint32_t w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float bf16_hi(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
 
+// byte k of w as an exact float: the byte goes into the low mantissa bits of 2^23 (0x4B0000bb), then 2^23 + bias is
+// taken away.  One byte permute and one add, instead of an extract and an integer-to-float conversion.
+__device__ __forceinline__ float byte_f(uint32_t w, int k, float bias) {
+    return __int_as_float(__byte_perm(w, 0x4B00u, 0x5440u | k)) - bias;
+}
+
 // ---- one row . x -------------------------------------------------------------------------------------------------
 
 __device__ __forceinline__ float row_bf16(const uint16_t* row, const float* xs, int cols, int lane) {
@@ -55,6 +61,7 @@ __device__ __forceinline__ float row_q8(const int8_t* q, const __half* d, const 
     for (int v = lane; v < cols / 16; v += 32) {
         int4 w = __ldg(r + v);
         const float* x = xs + v * 16;
+        // (the float-bias conversion that pays in Q6_K measured slightly slower here)
         const int8_t* b = reinterpret_cast<const int8_t*>(&w);
         float part = 0.f;
 #pragma unroll
@@ -79,15 +86,15 @@ __device__ __forceinline__ float row_q6k(const uint8_t* ql, const uint8_t* qh, c
     for (int b = 0; b < nb; ++b) {
         const uint2 lq = __ldg(reinterpret_cast<const uint2*>(ql + (size_t) b * 128 + ql_off));
         const uint2 hq = __ldg(reinterpret_cast<const uint2*>(qh + (size_t) b * 64 + qh_off));
-        const uint8_t* l8 = reinterpret_cast<const uint8_t*>(&lq);
-        const uint8_t* h8 = reinterpret_cast<const uint8_t*>(&hq);
+        // four 6-bit values a word: low nibbles | high bit pairs << 4, then each byte as a float less 32
+        const uint32_t q0 = ((lq.x >> ql_shift) & 0x0F0F0F0Fu) | (((hq.x >> qh_shift) & 0x03030303u) << 4);
+        const uint32_t q1 = ((lq.y >> ql_shift) & 0x0F0F0F0Fu) | (((hq.y >> qh_shift) & 0x03030303u) << 4);
         const float* x = xs + b * 256 + x_off;
         float part = 0.f;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int v = ((l8[k] >> ql_shift) & 0xF) | (((h8[k] >> qh_shift) & 3) << 4);
-            part += (float) (v - 32) * x[k];
-        }
+        for (int k = 0; k < 4; ++k) part += byte_f(q0, k, 8388640.0f) * x[k];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) part += byte_f(q1, k, 8388640.0f) * x[4 + k];
         acc += part * __half2float(d[b]) * (float) sc[(size_t) b * 16 + sc_off];
     }
     return acc;
@@ -112,6 +119,53 @@ __device__ __forceinline__ float row_dot(const uint8_t* wm, const __half* dm, in
         return row_q6k(wm + (size_t) r * nb * 128, wm + rb * 128 + (size_t) r * nb * 64,
                        reinterpret_cast<const int8_t*>(wm + rb * 192 + (size_t) r * nb * 16), dm + (size_t) r * nb, xs, nb, lane);
     }
+}
+
+// row r, columns [c0, c0 + len) only (c0 and len multiples of 256): for the split-over-columns GEMV
+template <int T>
+__device__ __forceinline__ float row_dot_part(const uint8_t* wm, const __half* dm, int r, int rows, int cols, int row_bytes,
+                                              const float* xs, int lane, int c0, int len) {
+    if constexpr (T == W_BF16) return row_bf16(reinterpret_cast<const uint16_t*>(wm + (size_t) r * row_bytes) + c0, xs, len, lane);
+    else if constexpr (T == W_F32) return row_f32(reinterpret_cast<const float*>(wm + (size_t) r * row_bytes) + c0, xs, len, lane);
+    else if constexpr (T == W_Q8) return row_q8(reinterpret_cast<const int8_t*>(wm + (size_t) r * cols) + c0, dm + (size_t) r * (cols / 32) + c0 / 32, xs, len, lane);
+    else {
+        const int nb = cols / 256, b0 = c0 / 256;
+        const size_t rb = (size_t) rows * nb;
+        return row_q6k(wm + ((size_t) r * nb + b0) * 128, wm + rb * 128 + ((size_t) r * nb + b0) * 64,
+                       reinterpret_cast<const int8_t*>(wm + rb * 192 + ((size_t) r * nb + b0) * 16), dm + (size_t) r * nb + b0, xs, len / 256, lane);
+    }
+}
+
+// Split over columns, for matrices with few rows and a wide input: block (bx, split) takes rows of block bx over the
+// columns of its split; the last block to finish adds the splits' partial sums in split order (the same bits every run)
+// and resets the counter for the next launch on this stream.
+template <int T>
+__global__ void gemv_splitk(const uint8_t* __restrict__ w, const __half* __restrict__ d, const float* __restrict__ x,
+                            float* __restrict__ y, int rows, int cols, int row_bytes, int clen, float* __restrict__ partial,
+                            unsigned* counter) {
+    extern __shared__ float xs[];
+    __shared__ bool last;
+    const int split = blockIdx.y, c0 = split * clen, len = min(clen, cols - c0);
+    for (int k = threadIdx.x; k < len / 4; k += blockDim.x) reinterpret_cast<float4*>(xs)[k] = reinterpret_cast<const float4*>(x + c0)[k];
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * GEMV_WARPS + warp;
+    if (r < rows) {
+        float acc = warp_sum(row_dot_part<T>(w, d, r, rows, cols, row_bytes, xs, lane, c0, len));
+        if (lane == 0) partial[(size_t) split * rows + r] = acc;
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(counter, 1u) == gridDim.x * gridDim.y - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int i = threadIdx.x; i < rows; i += blockDim.x) {
+        float acc = 0.f;
+        for (int sp = 0; sp < (int) gridDim.y; ++sp) acc += __ldcg(partial + (size_t) sp * rows + i);
+        y[i] = acc;
+    }
+    if (threadIdx.x == 0) *counter = 0;
 }
 
 // x2 != null: the input is silu(x) * x2 (an expert's gate and up outputs), formed while loading it

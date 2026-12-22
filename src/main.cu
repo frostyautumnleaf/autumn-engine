@@ -146,6 +146,18 @@ static void dequant_row(const Tensor& t, int64_t row, float* out) {
     }
 }
 
+// per card: scratch for the split-over-columns GEMV (partial sums and the finish counter), made before any capture
+static float* g_part[8] = {};
+static unsigned* g_cnt[8] = {};
+static void ensure_scratch(int dev) {
+    if (g_part[dev]) return;
+    CK(cudaSetDevice(dev));
+    CK(cudaMalloc(&g_part[dev], (size_t) 1 << 22));
+    CK(cudaMalloc(&g_cnt[dev], 4));
+    CK(cudaMemset(g_cnt[dev], 0, 4));
+}
+static const bool g_no_splitk = std::getenv("AE_NO_SPLITK") != nullptr;
+
 // ---- weights on a card --------------------------------------------------------------------------------------------
 
 struct DevMat {
@@ -159,6 +171,7 @@ struct DevMat {
 // rows [r0, r0+nr) of matrices [m0, m0+nm) of tensor t, on card `dev`
 static DevMat upload(const Tensor& t, int dev, int64_t m0, int64_t nm, int64_t r0, int64_t nr) {
     DevMat m;
+    ensure_scratch(dev);
     m.dev = dev; m.type = wtype_of(t.type); m.rows = nr; m.cols = t.ne[0]; m.mats = nm;
     const int64_t rows_per_mat = t.ne.size() > 1 ? t.ne[1] : 1;
     const size_t src_row = t.row_bytes();
@@ -226,6 +239,27 @@ static void release(DevMat& m) { if (m.w) { cudaSetDevice(m.dev); cudaFree(m.w);
 static int g_rpw_fixed = std::getenv("AE_RPW") ? std::atoi(std::getenv("AE_RPW")) : 0;
 static void gemv(const DevMat& m, const float* x, float* y, int items, const int* ids, int x_stride, int y_stride, cudaStream_t s,
                  const float* x2 = nullptr) {
+    // few row blocks and a wide input: split the columns so the 28 SMs have work (at least ~112 blocks)
+    const int64_t row_blocks = (m.rows + GEMV_WARPS - 1) / GEMV_WARPS;
+    // (measured: it pays below 16 row blocks, or from 4096 columns; 2048-2560 columns with 22-27 row blocks were slower)
+    if (!g_no_splitk && items == 1 && !ids && !x2 && m.cols >= 1024 && m.cols % 256 == 0 && row_blocks < 56 &&
+        (row_blocks < 16 || m.cols >= 4096) && g_part[m.dev]) {
+        int S = (int) std::min<int64_t>(32, (112 + row_blocks - 1) / row_blocks);
+        int clen = (int) ((m.cols / S + 255) / 256 * 256);
+        S = (int) ((m.cols + clen - 1) / clen);
+        if (S > 1 && (size_t) S * m.rows <= ((size_t) 1 << 20)) {
+            dim3 grid((unsigned) row_blocks, (unsigned) S);
+            const size_t smem = (size_t) clen * 4;
+            const int R = (int) m.rows, Cc = (int) m.cols, B = (int) m.row_bytes;
+            switch (m.type) {
+                case W_F32: gemv_splitk<W_F32><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, y, R, Cc, B, clen, g_part[m.dev], g_cnt[m.dev]); break;
+                case W_BF16: gemv_splitk<W_BF16><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, y, R, Cc, B, clen, g_part[m.dev], g_cnt[m.dev]); break;
+                case W_Q8: gemv_splitk<W_Q8><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, y, R, Cc, B, clen, g_part[m.dev], g_cnt[m.dev]); break;
+                case W_Q6K: gemv_splitk<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, y, R, Cc, B, clen, g_part[m.dev], g_cnt[m.dev]); break;
+            }
+            return;
+        }
+    }
     int rpw = 1;
     if (g_rpw_fixed > 0) rpw = g_rpw_fixed;
     else while (rpw < 8 && (m.rows + GEMV_WARPS * rpw * 2 - 1) / (GEMV_WARPS * rpw * 2) * items >= 168) rpw *= 2;
