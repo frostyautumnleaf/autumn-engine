@@ -99,32 +99,48 @@ __device__ __forceinline__ float row_q6k(const uint8_t* ql, const uint8_t* qh, c
 
 enum WType : int { W_F32 = 0, W_BF16 = 1, W_Q8 = 2, W_Q6K = 3 };
 
+// row r of matrix m: one warp's dot product (each lane's part; the caller sums the warp)
+template <int T>
+__device__ __forceinline__ float row_dot(const uint8_t* wm, const __half* dm, int r, int rows, int cols, int row_bytes,
+                                         const float* xs, int lane) {
+    if constexpr (T == W_BF16) return row_bf16(reinterpret_cast<const uint16_t*>(wm + (size_t) r * row_bytes), xs, cols, lane);
+    else if constexpr (T == W_F32) return row_f32(reinterpret_cast<const float*>(wm + (size_t) r * row_bytes), xs, cols, lane);
+    else if constexpr (T == W_Q8) return row_q8(reinterpret_cast<const int8_t*>(wm + (size_t) r * cols), dm + (size_t) r * (cols / 32), xs, cols, lane);
+    else {
+        const int nb = cols / 256;
+        const size_t rb = (size_t) rows * nb;
+        return row_q6k(wm + (size_t) r * nb * 128, wm + rb * 128 + (size_t) r * nb * 64,
+                       reinterpret_cast<const int8_t*>(wm + rb * 192 + (size_t) r * nb * 16), dm + (size_t) r * nb, xs, nb, lane);
+    }
+}
+
+// x2 != null: the input is silu(x) * x2 (an expert's gate and up outputs), formed while loading it
 template <int T>
 __global__ void gemv(const uint8_t* __restrict__ w, const __half* __restrict__ d, size_t w_stride, size_t d_stride,
                      const int* __restrict__ ids, const float* __restrict__ x, int x_stride, float* __restrict__ y,
-                     int y_stride, int rows, int cols, int row_bytes, int rpw) {
+                     int y_stride, int rows, int cols, int row_bytes, int rpw, const float* __restrict__ x2 = nullptr) {
     extern __shared__ float xs[];
     const int item = blockIdx.y;
     const int m = ids ? ids[item] : item;
     const float4* xi = reinterpret_cast<const float4*>(x + (size_t) item * x_stride);
-    for (int k = threadIdx.x; k < cols / 4; k += blockDim.x) reinterpret_cast<float4*>(xs)[k] = xi[k];
+    if (x2) {
+        const float4* ui = reinterpret_cast<const float4*>(x2 + (size_t) item * x_stride);
+        for (int k = threadIdx.x; k < cols / 4; k += blockDim.x) {
+            float4 g = xi[k], u = ui[k];
+            reinterpret_cast<float4*>(xs)[k] = make_float4(g.x / (1.f + __expf(-g.x)) * u.x, g.y / (1.f + __expf(-g.y)) * u.y,
+                                                           g.z / (1.f + __expf(-g.z)) * u.z, g.w / (1.f + __expf(-g.w)) * u.w);
+        }
+    } else {
+        for (int k = threadIdx.x; k < cols / 4; k += blockDim.x) reinterpret_cast<float4*>(xs)[k] = xi[k];
+    }
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const uint8_t* wm = w + (size_t) m * w_stride;
+    const __half* dm = d ? d + (size_t) m * d_stride : nullptr;
     // rpw rows a warp: the input vector is loaded once for GEMV_WARPS * rpw rows
     const int r0 = (blockIdx.x * GEMV_WARPS + warp) * rpw;
     for (int r = r0; r < min(rows, r0 + rpw); ++r) {
-        float acc;
-        if constexpr (T == W_BF16) acc = row_bf16(reinterpret_cast<const uint16_t*>(wm + (size_t) r * row_bytes), xs, cols, lane);
-        else if constexpr (T == W_F32) acc = row_f32(reinterpret_cast<const float*>(wm + (size_t) r * row_bytes), xs, cols, lane);
-        else if constexpr (T == W_Q8) acc = row_q8(reinterpret_cast<const int8_t*>(wm + (size_t) r * cols), d + (size_t) m * d_stride + (size_t) r * (cols / 32), xs, cols, lane);
-        else {
-            const int nb = cols / 256;
-            const size_t rb = (size_t) rows * nb;
-            acc = row_q6k(wm + (size_t) r * nb * 128, wm + rb * 128 + (size_t) r * nb * 64,
-                          reinterpret_cast<const int8_t*>(wm + rb * 192 + (size_t) r * nb * 16), d + (size_t) m * d_stride + (size_t) r * nb, xs, nb, lane);
-        }
-        acc = warp_sum(acc);
+        float acc = warp_sum(row_dot<T>(wm, dm, r, rows, cols, row_bytes, xs, lane));
         if (lane == 0) y[(size_t) item * y_stride + r] = acc;
     }
 }
@@ -414,14 +430,31 @@ __global__ void ar_gather(float* out, ArShared* sh, int cards, int n, const int*
 // The two halves in one kernel: write this card's vector, raise the flag, wait for the others, sum.  float4 stores and
 // cache-bypassing float4 loads; this card's own part comes from its own memory (it is the same values the others read,
 // and the sum runs in card order on every card, so every card gets the same bits).
-__global__ void ar_fused(const float* local, ArShared* sh, int card, int cards, int n, int* epoch, float* out, unsigned backoff_ns = 0) {
+// parts != null: this card's contribution is sum_j weights[j] * parts[j*n ..] (its experts' outputs), formed here; it is
+// kept in `local` (which must then be writable scratch) so the card adds the very bits it published.
+__global__ void ar_fused(const float* local, ArShared* sh, int card, int cards, int n, int* epoch, float* out, unsigned backoff_ns = 0,
+                         const float* parts = nullptr, const float* weights = nullptr, int kparts = 0) {
     __shared__ int e;
     if (threadIdx.x == 0) e = *epoch + 1;
     __syncthreads();
     float4* dst = reinterpret_cast<float4*>(sh->slot[card][e & 1]);
     const float4* src = reinterpret_cast<const float4*>(local);
     const int n4 = n / 4;
-    for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
+    if (parts) {
+        float4* own = const_cast<float4*>(src);
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+            for (int j = 0; j < kparts; ++j) {
+                const float4 v = reinterpret_cast<const float4*>(parts + (size_t) j * n)[i];
+                const float wj = weights[j];
+                acc.x += wj * v.x; acc.y += wj * v.y; acc.z += wj * v.z; acc.w += wj * v.w;
+            }
+            own[i] = acc;
+            dst[i] = acc;
+        }
+    } else {
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) { sh->flag[card] = e; *epoch = e; }

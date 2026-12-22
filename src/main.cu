@@ -224,7 +224,8 @@ static void release(DevMat& m) { if (m.w) { cudaSetDevice(m.dev); cudaFree(m.w);
 
 // rows a warp: as many as keep at least ~6 blocks an SM (28 SMs), up to 8.  AE_RPW=n fixes it (for the benches).
 static int g_rpw_fixed = std::getenv("AE_RPW") ? std::atoi(std::getenv("AE_RPW")) : 0;
-static void gemv(const DevMat& m, const float* x, float* y, int items, const int* ids, int x_stride, int y_stride, cudaStream_t s) {
+static void gemv(const DevMat& m, const float* x, float* y, int items, const int* ids, int x_stride, int y_stride, cudaStream_t s,
+                 const float* x2 = nullptr) {
     int rpw = 1;
     if (g_rpw_fixed > 0) rpw = g_rpw_fixed;
     else while (rpw < 8 && (m.rows + GEMV_WARPS * rpw * 2 - 1) / (GEMV_WARPS * rpw * 2) * items >= 168) rpw *= 2;
@@ -233,10 +234,10 @@ static void gemv(const DevMat& m, const float* x, float* y, int items, const int
     size_t smem = (size_t) m.cols * 4;
     const int R = (int) m.rows, Cc = (int) m.cols, B = (int) m.row_bytes;
     switch (m.type) {
-        case W_F32: gemv<W_F32><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw); break;
-        case W_BF16: gemv<W_BF16><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw); break;
-        case W_Q8: gemv<W_Q8><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw); break;
-        case W_Q6K: gemv<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw); break;
+        case W_F32: gemv<W_F32><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2); break;
+        case W_BF16: gemv<W_BF16><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2); break;
+        case W_Q8: gemv<W_Q8><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2); break;
+        case W_Q6K: gemv<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2); break;
     }
 }
 
@@ -395,6 +396,74 @@ static bool ar_check() {
     return ok;
 }
 
+
+// a layer's experts through the fused kernels against the CPU: 3 experts, weights 0.5 / 0.3 / 0.2
+static bool experts_check(const Model& m) {
+    Arch a = arch_of(m);
+    int src = 0;
+    while (!m.find("blk." + std::to_string(src) + ".ffn_gate_exps.weight")) ++src;
+    const std::string b = "blk." + std::to_string(src) + ".";
+    const Tensor& tg = m.get(b + "ffn_gate_exps.weight");
+    const Tensor& tu = m.get(b + "ffn_up_exps.weight");
+    const Tensor& td = m.get(b + "ffn_down_exps.weight");
+    const int n = (int) tg.ne[0], ff = (int) tg.ne[1];
+    const int ids_h[3] = {3, a.n_expert / 2, a.n_expert - 1};
+    const float w_h[3] = {0.5f, 0.3f, 0.2f};
+    CK(cudaSetDevice(0));
+    DevMat g = upload(tg, 0, 0, a.n_expert, 0, ff), u = upload(tu, 0, 0, a.n_expert, 0, ff), d = upload(td, 0, 0, a.n_expert, 0, n);
+    std::vector<float> x(n);
+    std::mt19937 rng(23);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (auto& v : x) v = nd(rng) * 0.1f;
+    float *dx, *dh, *dout, *dw; int* did;
+    CK(cudaMalloc(&dx, n * 4)); CK(cudaMalloc(&dh, (size_t) std::max(3 * ff, n) * 4)); CK(cudaMalloc(&dout, n * 4)); CK(cudaMalloc(&dw, 12)); CK(cudaMalloc(&did, 12));
+    CK(cudaMemcpy(dx, x.data(), n * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dw, w_h, 12, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(did, ids_h, 12, cudaMemcpyHostToDevice));
+    float *dgy, *duy, *ddy;
+    CK(cudaMalloc(&dgy, (size_t) 3 * ff * 4)); CK(cudaMalloc(&duy, (size_t) 3 * ff * 4)); CK(cudaMalloc(&ddy, (size_t) 3 * n * 4));
+    gemv(g, dx, dgy, 3, did, 0, ff, 0);
+    gemv(u, dx, duy, 3, did, 0, ff, 0);
+    gemv(d, dgy, ddy, 3, did, ff, n, 0, duy);
+    // the weighted sum as the all-reduce forms it, with this card the only member
+    ArShared* sh = nullptr;
+    CK(cudaHostAlloc(&sh, sizeof(ArShared), cudaHostAllocMapped | cudaHostAllocPortable));
+    std::memset((void*) sh, 0, sizeof(ArShared));
+    int* ep; CK(cudaMalloc(&ep, 4)); CK(cudaMemset(ep, 0, 4));
+    ar_fused<<<1, 512>>>(dh, sh, 0, 1, n, ep, dout, 0u, ddy, dw, 3);
+    CK(cudaDeviceSynchronize());
+    cudaFree(dgy); cudaFree(duy); cudaFree(ddy); cudaFree(ep); cudaFreeHost(sh);
+    std::vector<float> got(n);
+    CK(cudaMemcpy(got.data(), dout, n * 4, cudaMemcpyDeviceToHost));
+    std::vector<double> ref(n, 0.0);
+    std::vector<float> row(std::max(n, ff));
+    for (int i = 0; i < 3; ++i) {
+        std::vector<double> h(ff);
+        for (int r = 0; r < ff; ++r) {
+            double gv = 0, uv = 0;
+            dequant_row(tg, (int64_t) ids_h[i] * ff + r, row.data());
+            for (int k = 0; k < n; ++k) gv += (double) row[k] * x[k];
+            dequant_row(tu, (int64_t) ids_h[i] * ff + r, row.data());
+            for (int k = 0; k < n; ++k) uv += (double) row[k] * x[k];
+            h[r] = gv / (1.0 + std::exp(-gv)) * uv;
+        }
+        for (int r = 0; r < n; ++r) {
+            dequant_row(td, (int64_t) ids_h[i] * n + r, row.data());
+            double v = 0;
+            for (int k = 0; k < ff; ++k) v += (double) row[k] * h[k];
+            ref[r] += w_h[i] * v;
+        }
+    }
+    double worst = 0, mag = 0;
+    for (int r = 0; r < n; ++r) { worst = std::max(worst, std::fabs(ref[r] - got[r])); mag = std::max(mag, std::fabs(ref[r])); }
+    cudaFree(dx); cudaFree(dh); cudaFree(dout); cudaFree(dw); cudaFree(did);
+    release(g); release(u); release(d);
+    const bool ok = worst <= 1e-4 * std::max(mag, 1e-3);
+    std::printf("  experts with SiLU in the down GEMV and the weighted sum in the all-reduce, 3 experts of %s (%s/%s): worst |gpu - cpu| %.3g (largest output %.3g) %s\n",
+                b.c_str(), traits(tg.type).name, traits(td.type).name, worst, mag, ok ? "ok" : "WRONG");
+    return ok;
+}
+
 static int check(const Model& m) {
     std::printf("GEMV kernels against the CPU (first rows of one tensor of each kind and type):\n");
     std::map<std::string, bool> done;
@@ -412,6 +481,7 @@ static int check(const Model& m) {
     all &= err < 1e-4;
     all &= split_attn_check() < 1e-4;
     all &= ar_check();
+    all &= experts_check(m);
     {   // the CPU expert kernel against the plain reference, on one Q8_0 expert matrix
         const Tensor* t = nullptr;
         for (const auto& u : m.tensors) if (u.type == T_Q8_0 && kind_of(u) == K_EXPERTS) { t = &u; break; }
@@ -743,21 +813,32 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
         CK(cudaSetDevice(c));
         cudaGraph_t g;
         CK(cudaStreamBeginCapture(q.s, cudaStreamCaptureModeThreadLocal));
+        static const bool no_ar = std::getenv("AE_NO_AR") != nullptr, no_gemv = std::getenv("AE_NO_GEMV") != nullptr;
         for (int l = 0; l < layers; ++l) {
-            for (auto& dm : q.mixer[l]) gemv(dm, q.x, q.y, 1, nullptr, 0, 0, q.s);
-            if (cards > 1) ar_fused<<<1, 512, 0, q.s>>>(q.y, sh, c, cards, a.n_embd, q.epoch, q.x);
-            for (auto& dm : q.ffn[l]) gemv(dm, q.x, q.y, 1, nullptr, 0, 0, q.s);
+            if (!no_gemv) for (auto& dm : q.mixer[l]) gemv(dm, q.x, q.y, 1, nullptr, 0, 0, q.s);
+            if (cards > 1 && !no_ar) ar_fused<<<1, 512, 0, q.s>>>(q.y, sh, c, cards, a.n_embd, q.epoch, q.x);
+            if (!no_gemv) for (auto& dm : q.ffn[l]) gemv(dm, q.x, q.y, 1, nullptr, 0, 0, q.s);
             const int cnt = q.count[l];
-            if (cnt > 0) {
+            if (std::getenv("AE_UNFUSED")) {
+                if (cnt > 0) {
+                    gemv(q.g, q.x, q.gy, cnt, q.ids[l], 0, ff, q.s);
+                    gemv(q.u, q.x, q.uy, cnt, q.ids[l], 0, ff, q.s);
+                    silu_mul<<<(cnt * ff + 255) / 256, 256, 0, q.s>>>(q.gy, q.uy, q.h, cnt * ff);
+                    gemv(q.d, q.h, q.dy, cnt, q.ids[l], ff, n, q.s);
+                }
+                moe_combine<<<(n + 255) / 256, 256, 0, q.s>>>(q.dy, q.w, std::max(cnt, 1), n, q.out);
+            } else if (cnt > 0 && !no_gemv) {
+                // SiLU folded into the down GEMV's input load; the weighted sum folded into the all-reduce below
                 gemv(q.g, q.x, q.gy, cnt, q.ids[l], 0, ff, q.s);
                 gemv(q.u, q.x, q.uy, cnt, q.ids[l], 0, ff, q.s);
-                silu_mul<<<(cnt * ff + 255) / 256, 256, 0, q.s>>>(q.gy, q.uy, q.h, cnt * ff);
-                gemv(q.d, q.h, q.dy, cnt, q.ids[l], ff, n, q.s);
+                gemv(q.d, q.gy, q.dy, cnt, q.ids[l], ff, n, q.s, q.uy);
             }
-            moe_combine<<<(n + 255) / 256, 256, 0, q.s>>>(q.dy, q.w, std::max(cnt, 1), n, q.out);
-            if (cards > 1) ar_fused<<<1, 512, 0, q.s>>>(q.out, sh, c, cards + (cpu ? 1 : 0), a.n_embd, q.epoch, q.x, cpu ? g_backoff : 0u);
+            if (cards > 1 && !no_ar) {
+                if (std::getenv("AE_UNFUSED")) ar_fused<<<1, 512, 0, q.s>>>(q.out, sh, c, cards + (cpu ? 1 : 0), a.n_embd, q.epoch, q.x, cpu ? g_backoff : 0u);
+                else ar_fused<<<1, 512, 0, q.s>>>(q.out, sh, c, cards + (cpu ? 1 : 0), a.n_embd, q.epoch, q.x, cpu ? g_backoff : 0u, q.dy, q.w, cnt);
+            }
         }
-        for (auto& dm : q.head) gemv(dm, q.x, q.y, 1, nullptr, 0, 0, q.s);
+        if (!no_gemv) for (auto& dm : q.head) gemv(dm, q.x, q.y, 1, nullptr, 0, 0, q.s);
         CK(cudaStreamEndCapture(q.s, &g));
         CK(cudaGraphInstantiate(&exec[c], g, 0));
     }
@@ -1180,6 +1261,65 @@ static int bench(const Model& m, double ctx) {
     return 0;
 }
 
+
+// every dense matrix of two layers (the first recurrent one and the first attention one) at its one-third row slice on
+// card 0, and an expert's three matrices: microseconds a launch inside a graph of 100, and GB/s
+static void prof(const Model& m) {
+    Arch a = arch_of(m);
+    int rec = -1, att = -1;
+    for (int l = 0; l < a.n_layer - a.nextn; ++l) { if (a.attn_layer[l] && att < 0) att = l; if (!a.attn_layer[l] && rec < 0) rec = l; }
+    CK(cudaSetDevice(0));
+    cudaStream_t st; CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    float *x, *y; CK(cudaMalloc(&x, 1 << 22)); CK(cudaMemset(x, 0, 1 << 22)); CK(cudaMalloc(&y, 1 << 22));
+    struct Row { std::string name; double us, bytes; };
+    std::vector<Row> rows;
+    auto time_it = [&](const DevMat& dm, const std::string& name, int items, const int* ids, int x_stride, int y_stride) {
+        cudaGraph_t g; cudaGraphExec_t ex;
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        for (int i = 0; i < 100; ++i) gemv(dm, x, y, items, ids, x_stride, y_stride, st);
+        CK(cudaStreamEndCapture(st, &g));
+        CK(cudaGraphInstantiate(&ex, g, 0));
+        CK(cudaGraphLaunch(ex, st)); CK(cudaStreamSynchronize(st));
+        double t0 = now_ms();
+        for (int r = 0; r < 5; ++r) CK(cudaGraphLaunch(ex, st));
+        CK(cudaStreamSynchronize(st));
+        double us = (now_ms() - t0) * 1000.0 / 500.0;
+        double bytes = (double) dm.w_stride * items + (dm.d ? (double) dm.d_stride * 2 * items : 0.0);
+        rows.push_back({name, us, bytes});
+        cudaGraphExecDestroy(ex); cudaGraphDestroy(g);
+    };
+    for (int l : {rec, att}) {
+        if (l < 0) continue;
+        const std::string pre = "blk." + std::to_string(l) + ".";
+        for (const auto& t : m.tensors) {
+            if (t.name.rfind(pre, 0) != 0 || kind_of(t) != K_DENSE || !gemv_ok(t)) continue;
+            const int64_t nr = std::max<int64_t>(1, t.ne[1] / 3);
+            DevMat dm = upload(t, 0, 0, 1, 0, nr);
+            time_it(dm, t.name + " " + traits(t.type).name + " " + std::to_string(t.ne[0]) + "x" + std::to_string(nr), 1, nullptr, 0, 0);
+            release(dm);
+        }
+    }
+    int src = 0;
+    while (!m.find("blk." + std::to_string(src) + ".ffn_gate_exps.weight")) ++src;
+    int* ids; CK(cudaMalloc(&ids, 64)); std::vector<int> ih(16); for (int i = 0; i < 16; ++i) ih[i] = i * 7; CK(cudaMemcpy(ids, ih.data(), 64, cudaMemcpyHostToDevice));
+    const int per_card = (a.n_used + 2) / 3;
+    for (const char* nm : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"}) {
+        const Tensor& t = m.get("blk." + std::to_string(src) + "." + nm + ".weight");
+        DevMat dm = upload(t, 0, 0, 16 * 7 > t.ne[2] ? t.ne[2] : 16 * 7, 0, t.ne[1]);
+        time_it(dm, t.name + " " + traits(t.type).name + " " + std::to_string(t.ne[0]) + "x" + std::to_string(t.ne[1]) + " x" + std::to_string(per_card) + " experts",
+                per_card, ids, std::string(nm) == "ffn_down_exps" ? (int) t.ne[0] : 0, (int) t.ne[1]);
+        release(dm);
+    }
+    double tot_us = 0, tot_b = 0;
+    std::sort(rows.begin(), rows.end(), [](const Row& p, const Row& q) { return p.us > q.us; });
+    for (auto& r : rows) {
+        std::printf("  %7.2f us %6.0f GB/s  %8.3f MB  %s\n", r.us, r.bytes / r.us / 1e3, r.bytes / 1e6, r.name.c_str());
+        tot_us += r.us; tot_b += r.bytes;
+    }
+    std::printf("  total %.1f us for %.1f MB (%.0f GB/s)\n", tot_us, tot_b / 1e6, tot_b / tot_us / 1e3);
+    cudaFree(x); cudaFree(y); cudaFree(ids); cudaStreamDestroy(st);
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: autumn-engine inspect|plan|check|attn|bench <model.gguf> [context]\n");
@@ -1217,6 +1357,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    if (cmd == "prof") { prof(m); return 0; }
     if (cmd == "attn") { attention_bench(m, ctx); split_attn_bench(m, (int) ctx); return 0; }
     std::fprintf(stderr, "unknown command %s\n", cmd.c_str());
     return 2;

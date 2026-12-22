@@ -115,6 +115,7 @@ What these say, and what they do not:
     ./autumn-engine plan    <model.gguf> 256000
     ./autumn-engine check   <model.gguf>   # every kernel against the CPU on the model's own weights
     ./autumn-engine attn    <model.gguf> 256000   # attention alone at that many positions
+    ./autumn-engine prof    <model.gguf>          # every matrix of two layers at its one-third slice: us and GB/s
     ./autumn-engine bench   <model.gguf> 256000
     ./autumn-engine hybrid  <model.gguf>          # cards and CPU at once; AE_CPU_EXPERTS=86,48,16 AE_CPU_THREADS=12
 
