@@ -167,6 +167,7 @@ struct DevMat {
     size_t row_bytes = 0, w_stride = 0, d_stride = 0, bytes = 0;
     uint8_t* w = nullptr;
     __half* d = nullptr;
+    std::string name;
 };
 
 // rows [r0, r0+nr) of matrices [m0, m0+nm) of tensor t, on card `dev`
@@ -274,6 +275,27 @@ static void gemv(const DevMat& m, const float* x, float* y, int items, const int
         case W_Q8: gemv<W_Q8><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2); break;
         case W_Q6K: gemv<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2); break;
     }
+}
+
+// two matrices of the same shape and type that read the same input, as one launch: a = W x, b = V x
+static void gemv2(const DevMat& m, const DevMat& v, const float* x, float* ya, float* yb, int items, const int* ids, int y_stride,
+                  cudaStream_t s) {
+    int rpw = 1;
+    if (g_rpw_fixed > 0) rpw = g_rpw_fixed;
+    else while (rpw < 8 && (m.rows + GEMV_WARPS * rpw * 2 - 1) / (GEMV_WARPS * rpw * 2) * items * 2 >= 168) rpw *= 2;
+    const int per_block = GEMV_WARPS * rpw;
+    dim3 grid((unsigned) ((m.rows + per_block - 1) / per_block), (unsigned) (2 * items));
+    size_t smem = (size_t) m.cols * 4;
+    const int R = (int) m.rows, Cc = (int) m.cols, B = (int) m.row_bytes;
+    switch (m.type) {
+        case W_F32: gemv<W_F32><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, 0, ya, y_stride, R, Cc, B, rpw, nullptr, v.w, v.d, yb); break;
+        case W_BF16: gemv<W_BF16><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, 0, ya, y_stride, R, Cc, B, rpw, nullptr, v.w, v.d, yb); break;
+        case W_Q8: gemv<W_Q8><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, 0, ya, y_stride, R, Cc, B, rpw, nullptr, v.w, v.d, yb); break;
+        case W_Q6K: gemv<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, 0, ya, y_stride, R, Cc, B, rpw, nullptr, v.w, v.d, yb); break;
+    }
+}
+static bool pairable(const DevMat& a, const DevMat& b) {
+    return a.type == b.type && a.rows == b.rows && a.cols == b.cols && a.mats == b.mats && a.w_stride == b.w_stride && a.d_stride == b.d_stride;
 }
 
 static bool gemv_ok(const Tensor& t) {
@@ -458,8 +480,7 @@ static bool experts_check(const Model& m) {
     CK(cudaMemcpy(did, ids_h, 12, cudaMemcpyHostToDevice));
     float *dgy, *duy, *ddy;
     CK(cudaMalloc(&dgy, (size_t) 3 * ff * 4)); CK(cudaMalloc(&duy, (size_t) 3 * ff * 4)); CK(cudaMalloc(&ddy, (size_t) 3 * n * 4));
-    gemv(g, dx, dgy, 3, did, 0, ff, 0);
-    gemv(u, dx, duy, 3, did, 0, ff, 0);
+    gemv2(g, u, dx, dgy, duy, 3, did, ff, 0);   // gate and up as one launch, as in the token
     gemv(d, dgy, ddy, 3, did, ff, n, 0, duy);
     // the weighted sum as the all-reduce forms it, with this card the only member
     ArShared* sh = nullptr;
@@ -495,7 +516,7 @@ static bool experts_check(const Model& m) {
     cudaFree(dx); cudaFree(dh); cudaFree(dout); cudaFree(dw); cudaFree(did);
     release(g); release(u); release(d);
     const bool ok = worst <= 1e-4 * std::max(mag, 1e-3);
-    std::printf("  experts with SiLU in the down GEMV and the weighted sum in the all-reduce, 3 experts of %s (%s/%s): worst |gpu - cpu| %.3g (largest output %.3g) %s\n",
+    std::printf("  experts with gate+up as one launch, SiLU in the down GEMV and the weighted sum in the all-reduce, 3 experts of %s (%s/%s): worst |gpu - cpu| %.3g (largest output %.3g) %s\n",
                 b.c_str(), traits(tg.type).name, traits(td.type).name, worst, mag, ok ? "ok" : "WRONG");
     return ok;
 }
@@ -822,6 +843,7 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
             int64_t r0 = t.ne[1] * c / cards, r1 = t.ne[1] * (c + 1) / cards;
             if (r1 <= r0) continue;
             DevMat dm = upload(t, c, 0, 1, r0, r1 - r0);
+            dm.name = t.name;
             if (kd == K_HEAD) cs[c].head.push_back(dm);
             else (ffn ? cs[c].ffn[l] : cs[c].mixer[l]).push_back(dm);
         }
@@ -857,10 +879,28 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
         cudaGraph_t g;
         CK(cudaStreamBeginCapture(q.s, cudaStreamCaptureModeThreadLocal));
         static const bool no_ar = std::getenv("AE_NO_AR") != nullptr, no_gemv = std::getenv("AE_NO_GEMV") != nullptr;
+        // pairs that read the same input in the model (attention K and V, the shared expert's gate and up) go as one
+        // launch, unless AE_NO_PAIR
+        static const bool no_pair = std::getenv("AE_NO_PAIR") != nullptr;
+        auto launch_list = [&](std::vector<DevMat>& v) {
+            auto suffix = [](const std::string& nm) { size_t p = nm.find('.', 4); return p == std::string::npos ? nm : nm.substr(p + 1); };
+            std::vector<bool> done(v.size(), false);
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (done[i]) continue;
+                const std::string si = suffix(v[i].name);
+                const char* partner = si == "attn_k.weight" ? "attn_v.weight" : si == "ffn_gate_shexp.weight" ? "ffn_up_shexp.weight" : nullptr;
+                size_t j = v.size();
+                if (partner && !no_pair)
+                    for (size_t t = 0; t < v.size(); ++t) if (!done[t] && t != i && suffix(v[t].name) == partner && pairable(v[i], v[t])) { j = t; break; }
+                if (j < v.size()) { gemv2(v[i], v[j], q.x, q.y, q.y + 130000, 1, nullptr, 0, q.s); done[j] = true; }
+                else gemv(v[i], q.x, q.y, 1, nullptr, 0, 0, q.s);
+                done[i] = true;
+            }
+        };
         for (int l = 0; l < layers; ++l) {
-            if (!no_gemv) for (auto& dm : q.mixer[l]) gemv(dm, q.x, q.y, 1, nullptr, 0, 0, q.s);
+            if (!no_gemv) launch_list(q.mixer[l]);
             if (cards > 1 && !no_ar) ar_fused<<<1, 512, 0, q.s>>>(q.y, sh, c, cards, a.n_embd, q.epoch, q.x);
-            if (!no_gemv) for (auto& dm : q.ffn[l]) gemv(dm, q.x, q.y, 1, nullptr, 0, 0, q.s);
+            if (!no_gemv) launch_list(q.ffn[l]);
             const int cnt = q.count[l];
             if (std::getenv("AE_UNFUSED")) {
                 if (cnt > 0) {
@@ -872,8 +912,8 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                 moe_combine<<<(n + 255) / 256, 256, 0, q.s>>>(q.dy, q.w, std::max(cnt, 1), n, q.out);
             } else if (cnt > 0 && !no_gemv) {
                 // SiLU folded into the down GEMV's input load; the weighted sum folded into the all-reduce below
-                gemv(q.g, q.x, q.gy, cnt, q.ids[l], 0, ff, q.s);
-                gemv(q.u, q.x, q.uy, cnt, q.ids[l], 0, ff, q.s);
+                if (no_pair) { gemv(q.g, q.x, q.gy, cnt, q.ids[l], 0, ff, q.s); gemv(q.u, q.x, q.uy, cnt, q.ids[l], 0, ff, q.s); }
+                else gemv2(q.g, q.u, q.x, q.gy, q.uy, cnt, q.ids[l], ff, q.s);
                 gemv(q.d, q.gy, q.dy, cnt, q.ids[l], ff, n, q.s, q.uy);
             }
             if (cards > 1 && !no_ar) {

@@ -172,9 +172,16 @@ __global__ void gemv_splitk(const uint8_t* __restrict__ w, const __half* __restr
 template <int T>
 __global__ void gemv(const uint8_t* __restrict__ w, const __half* __restrict__ d, size_t w_stride, size_t d_stride,
                      const int* __restrict__ ids, const float* __restrict__ x, int x_stride, float* __restrict__ y,
-                     int y_stride, int rows, int cols, int row_bytes, int rpw, const float* __restrict__ x2 = nullptr) {
+                     int y_stride, int rows, int cols, int row_bytes, int rpw, const float* __restrict__ x2 = nullptr,
+                     const uint8_t* __restrict__ wb = nullptr, const __half* __restrict__ db = nullptr, float* __restrict__ yb = nullptr) {
     extern __shared__ float xs[];
-    const int item = blockIdx.y;
+    // wb: a second matrix of the same shape and type on the same input, launched together (blocks of the upper half
+    // of grid.y take it)
+    int item = blockIdx.y;
+    if (wb) {
+        const int half = gridDim.y / 2;
+        if (item >= half) { item -= half; w = wb; d = db; y = yb; }
+    }
     const int m = ids ? ids[item] : item;
     const float4* xi = reinterpret_cast<const float4*>(x + (size_t) item * x_stride);
     if (x2) {
