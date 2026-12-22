@@ -3,6 +3,7 @@
 //   autumn-engine inspect <model.gguf>             what the model holds, by kind of weight
 //   autumn-engine plan    <model.gguf> [ctx]       where every weight and the fp16 KV cache go on the three cards
 //   autumn-engine check   <model.gguf>             every kernel against a CPU reference on the model's own weights
+//   autumn-engine attn    <model.gguf> [ctx]       attention alone over an fp16 KV cache of ctx positions
 //   autumn-engine bench   <model.gguf> [ctx]       one token's weight traffic: one card at a time (what a layer split
 //                                                  does) against all three cards at once (tensor + expert parallel,
 //                                                  with the in-graph all-reduce), and attention over an fp16 KV cache
@@ -180,14 +181,21 @@ static DevMat upload(const Tensor& t, int dev, int64_t m0, int64_t nm, int64_t r
 }
 static void release(DevMat& m) { if (m.w) { cudaSetDevice(m.dev); cudaFree(m.w); if (m.d) cudaFree(m.d); } m.w = nullptr; m.d = nullptr; }
 
+// rows a warp: as many as keep at least ~6 blocks an SM (28 SMs), up to 8.  AE_RPW=n fixes it (for the benches).
+static int g_rpw_fixed = std::getenv("AE_RPW") ? std::atoi(std::getenv("AE_RPW")) : 0;
 static void gemv(const DevMat& m, const float* x, float* y, int items, const int* ids, int x_stride, int y_stride, cudaStream_t s) {
-    dim3 grid((unsigned) ((m.rows + GEMV_WARPS - 1) / GEMV_WARPS), (unsigned) items);
+    int rpw = 1;
+    if (g_rpw_fixed > 0) rpw = g_rpw_fixed;
+    else while (rpw < 8 && (m.rows + GEMV_WARPS * rpw * 2 - 1) / (GEMV_WARPS * rpw * 2) * items >= 168) rpw *= 2;
+    const int per_block = GEMV_WARPS * rpw;
+    dim3 grid((unsigned) ((m.rows + per_block - 1) / per_block), (unsigned) items);
     size_t smem = (size_t) m.cols * 4;
+    const int R = (int) m.rows, Cc = (int) m.cols, B = (int) m.row_bytes;
     switch (m.type) {
-        case W_F32: gemv<W_F32><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, (int) m.rows, (int) m.cols, (int) m.row_bytes); break;
-        case W_BF16: gemv<W_BF16><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, (int) m.rows, (int) m.cols, (int) m.row_bytes); break;
-        case W_Q8: gemv<W_Q8><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, (int) m.rows, (int) m.cols, (int) m.row_bytes); break;
-        case W_Q6K: gemv<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, (int) m.rows, (int) m.cols, (int) m.row_bytes); break;
+        case W_F32: gemv<W_F32><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw); break;
+        case W_BF16: gemv<W_BF16><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw); break;
+        case W_Q8: gemv<W_Q8><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw); break;
+        case W_Q6K: gemv<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw); break;
     }
 }
 
@@ -303,6 +311,48 @@ static bool check_tensor(const Tensor& t, int dev, int64_t m0, int rows_to_check
 static double attention_check(int dev);
 static double split_attn_check();
 
+
+// the one-kernel all-reduce, many times in a row inside one graph per card: every card must end with the exact sum
+static bool ar_check() {
+    const int cards = std::min(n_cards(), 3), n = 2560, rounds = 50;
+    ArShared* sh = nullptr;
+    CK(cudaHostAlloc(&sh, sizeof(ArShared), cudaHostAllocMapped | cudaHostAllocPortable));
+    std::memset((void*) sh, 0, sizeof(ArShared));
+    std::vector<cudaStream_t> s(cards);
+    std::vector<float*> in(cards), out(cards);
+    std::vector<int*> ep(cards);
+    std::vector<std::vector<float>> host(cards, std::vector<float>(n));
+    std::mt19937 rng(9);
+    std::uniform_real_distribution<float> ud(-1.f, 1.f);
+    for (int c = 0; c < cards; ++c) {
+        for (auto& v : host[c]) v = ud(rng);
+        CK(cudaSetDevice(c));
+        CK(cudaStreamCreateWithFlags(&s[c], cudaStreamNonBlocking));
+        CK(cudaMalloc(&in[c], n * 4)); CK(cudaMalloc(&out[c], n * 4)); CK(cudaMalloc(&ep[c], 4)); CK(cudaMemset(ep[c], 0, 4));
+        CK(cudaMemcpy(in[c], host[c].data(), n * 4, cudaMemcpyHostToDevice));
+    }
+    // round r: out = sum of the cards' inputs; then each card's input becomes out (scaled by 1/cards to stay small)
+    for (int r = 0; r < rounds; ++r)
+        for (int c = 0; c < cards; ++c) { CK(cudaSetDevice(c)); ar_fused<<<1, 512, 0, s[c]>>>(in[c], sh, c, cards, n, ep[c], out[c]); }
+    std::vector<std::vector<float>> got(cards, std::vector<float>(n));
+    for (int c = 0; c < cards; ++c) {
+        CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(s[c]));
+        CK(cudaMemcpy(got[c].data(), out[c], n * 4, cudaMemcpyDeviceToHost));
+    }
+    bool same = true; double worst = 0;
+    for (int i = 0; i < n; ++i) {
+        float ref = 0.f;
+        for (int c = 0; c < cards; ++c) ref += host[c][i];
+        for (int c = 0; c < cards; ++c) { worst = std::max(worst, (double) std::fabs(ref - got[c][i])); same &= got[c][i] == got[0][i]; }
+    }
+    for (int c = 0; c < cards; ++c) { CK(cudaSetDevice(c)); cudaFree(in[c]); cudaFree(out[c]); cudaFree(ep[c]); cudaStreamDestroy(s[c]); }
+    cudaFreeHost(sh);
+    bool ok = worst < 1e-6 && same;
+    std::printf("  all-reduce across %d cards, %d rounds: worst |got - sum| %.3g, every card the same bits: %s %s\n", cards, rounds, worst,
+                same ? "yes" : "no", ok ? "ok" : "WRONG");
+    return ok;
+}
+
 static int check(const Model& m) {
     std::printf("GEMV kernels against the CPU (first rows of one tensor of each kind and type):\n");
     std::map<std::string, bool> done;
@@ -319,11 +369,37 @@ static int check(const Model& m) {
     double err = attention_check(0);
     all &= err < 1e-4;
     all &= split_attn_check() < 1e-4;
+    all &= ar_check();
     std::printf("%s\n", all ? "all kernels agree with the CPU" : "SOME KERNELS DISAGREE");
     return all ? 0 : 1;
 }
 
 // ---- attention --------------------------------------------------------------------------------------------------
+
+
+// AE_ATT=1 takes the first kernel (for comparison); the default is the lean one
+static int g_att = std::getenv("AE_ATT") ? std::atoi(std::getenv("AE_ATT")) : 2;
+static void launch_partial(int G, dim3 grid, cudaStream_t s, const __half* K, const __half* V, const float* q, int ctx, int n_kv, int chunk,
+                           float scale, float* part) {
+    if (g_att == 1) {
+        switch (G) {
+            case 8: attn_decode_partial<8><<<grid, 256, 0, s>>>(K, V, q, ctx, n_kv, chunk, scale, part); return;
+            case 12: attn_decode_partial<12><<<grid, 256, 0, s>>>(K, V, q, ctx, n_kv, chunk, scale, part); return;
+        }
+    } else {
+        // heads a warp group takes: AE_HG picks (for the benches); the defaults are the fastest measured
+        static int hg = std::getenv("AE_HG") ? std::atoi(std::getenv("AE_HG")) : 0;
+        const int h = hg ? hg : (G == 8 ? 4 : 6);
+        if (G == 8 && h == 8) { attn_decode_partial2<8, 8><<<grid, 256, 0, s>>>(K, V, q, ctx, n_kv, chunk, scale, part); return; }
+        if (G == 8 && h == 4) { attn_decode_partial2<8, 4><<<grid, 256, 0, s>>>(K, V, q, ctx, n_kv, chunk, scale, part); return; }
+        if (G == 8 && h == 2) { attn_decode_partial2<8, 2><<<grid, 256, 0, s>>>(K, V, q, ctx, n_kv, chunk, scale, part); return; }
+        if (G == 12 && h == 12) { attn_decode_partial2<12, 12><<<grid, 256, 0, s>>>(K, V, q, ctx, n_kv, chunk, scale, part); return; }
+        if (G == 12 && h == 6) { attn_decode_partial2<12, 6><<<grid, 256, 0, s>>>(K, V, q, ctx, n_kv, chunk, scale, part); return; }
+        if (G == 12 && h == 3) { attn_decode_partial2<12, 3><<<grid, 256, 0, s>>>(K, V, q, ctx, n_kv, chunk, scale, part); return; }
+    }
+    std::fprintf(stderr, "no attention kernel for %d query heads per KV head\n", G);
+    std::exit(1);
+}
 
 static void attention(const __half* K, const __half* V, const float* q, int ctx, int n_q, int n_kv, float* part, float* out, cudaStream_t s, int* chunks_out) {
     const int G = n_q / n_kv;
@@ -332,12 +408,7 @@ static void attention(const __half* K, const __half* V, const float* q, int ctx,
     const int chunks = (ctx + chunk - 1) / chunk;
     dim3 grid(chunks, n_kv);
     const float scale = 1.0f / std::sqrt((float) ATT_HD);
-    switch (G) {
-        case 8: attn_decode_partial<8><<<grid, 256, 0, s>>>(K, V, q, ctx, n_kv, chunk, scale, part); break;
-        case 12: attn_decode_partial<12><<<grid, 256, 0, s>>>(K, V, q, ctx, n_kv, chunk, scale, part); break;
-        case 4: attn_decode_partial<4><<<grid, 256, 0, s>>>(K, V, q, ctx, n_kv, chunk, scale, part); break;
-        default: std::fprintf(stderr, "no attention kernel for %d query heads per KV head\n", G); std::exit(1);
-    }
+    launch_partial(G, grid, s, K, V, q, ctx, n_kv, chunk, scale, part);
     attn_decode_reduce<<<n_q, 256, 0, s>>>(part, chunks, n_q, out);
     if (chunks_out) *chunks_out = chunks;
 }
@@ -389,7 +460,39 @@ static double attention_check(int dev) {
 
 // ---- bench ------------------------------------------------------------------------------------------------------
 
-static double allreduce_latency(int cards, int n, int iters) {
+
+// each card alone: a 1 GiB BF16 GEMV (2048 wide) and a 1 GiB Q8_0 one, read 20 times
+static std::vector<double> card_speeds(bool print) {
+    const int cards = std::min(n_cards(), 3);
+    std::vector<double> gbs(cards);
+    for (int c = 0; c < cards; ++c) {
+        CK(cudaSetDevice(c));
+        DevMat m; m.dev = c; m.type = W_BF16; m.cols = 2048; m.rows = 262144; m.row_bytes = 4096; m.w_stride = (size_t) m.rows * 4096;
+        CK(cudaMalloc(&m.w, m.w_stride)); CK(cudaMemset(m.w, 0, m.w_stride));
+        float *x, *y; CK(cudaMalloc(&x, 2048 * 4)); CK(cudaMemset(x, 0, 2048 * 4)); CK(cudaMalloc(&y, m.rows * 4));
+        gemv(m, x, y, 1, nullptr, 0, 0, 0);
+        CK(cudaDeviceSynchronize());
+        double t0 = now_ms();
+        for (int i = 0; i < 20; ++i) gemv(m, x, y, 1, nullptr, 0, 0, 0);
+        CK(cudaDeviceSynchronize());
+        double ms = (now_ms() - t0) / 20;
+        gbs[c] = (double) m.w_stride / ms / 1e6;
+        DevMat q; q.dev = c; q.type = W_Q8; q.cols = 2048; q.rows = 262144; q.row_bytes = 2048; q.w_stride = (size_t) q.rows * 2048;
+        q.d_stride = (size_t) q.rows * 64;
+        CK(cudaMalloc(&q.w, q.w_stride)); CK(cudaMemset(q.w, 0, q.w_stride)); CK(cudaMalloc(&q.d, q.d_stride * 2)); CK(cudaMemset(q.d, 0, q.d_stride * 2));
+        gemv(q, x, y, 1, nullptr, 0, 0, 0);
+        CK(cudaDeviceSynchronize());
+        t0 = now_ms();
+        for (int i = 0; i < 20; ++i) gemv(q, x, y, 1, nullptr, 0, 0, 0);
+        CK(cudaDeviceSynchronize());
+        double qms = (now_ms() - t0) / 20;
+        if (print) std::printf("card %d alone: BF16 GEMV %.0f GB/s, Q8_0 GEMV %.0f GB/s\n", c, gbs[c], (double) (q.w_stride + q.d_stride * 2) / qms / 1e6);
+        release(m); release(q); cudaFree(x); cudaFree(y);
+    }
+    return gbs;
+}
+
+static double allreduce_latency(int cards, int n, int iters, bool fused) {
     ArShared* sh = nullptr;
     CK(cudaHostAlloc(&sh, sizeof(ArShared), cudaHostAllocMapped | cudaHostAllocPortable));
     std::memset((void*) sh, 0, sizeof(ArShared));
@@ -405,8 +508,11 @@ static double allreduce_latency(int cards, int n, int iters) {
         cudaGraph_t g;
         CK(cudaStreamBeginCapture(s[c], cudaStreamCaptureModeThreadLocal));
         for (int r = 0; r < 100; ++r) {
-            ar_publish<<<1, 256, 0, s[c]>>>(x[c], sh, c, n, ep[c]);
-            ar_gather<<<1, 256, 0, s[c]>>>(x[c], sh, cards, n, ep[c]);
+            if (fused) ar_fused<<<1, 512, 0, s[c]>>>(x[c], sh, c, cards, n, ep[c], x[c]);
+            else {
+                ar_publish<<<1, 256, 0, s[c]>>>(x[c], sh, c, n, ep[c]);
+                ar_gather<<<1, 256, 0, s[c]>>>(x[c], sh, cards, n, ep[c]);
+            }
         }
         CK(cudaStreamEndCapture(s[c], &g));
         CK(cudaGraphInstantiate(&exec[c], g, 0));
@@ -565,10 +671,7 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
         CK(cudaStreamBeginCapture(q.s, cudaStreamCaptureModeThreadLocal));
         for (int l = 0; l < layers; ++l) {
             for (auto& dm : q.mixer[l]) gemv(dm, q.x, q.y, 1, nullptr, 0, 0, q.s);
-            if (cards > 1) {
-                ar_publish<<<1, 256, 0, q.s>>>(q.y, sh, c, a.n_embd, q.epoch);
-                ar_gather<<<1, 256, 0, q.s>>>(q.x, sh, cards, a.n_embd, q.epoch);
-            }
+            if (cards > 1) ar_fused<<<1, 512, 0, q.s>>>(q.y, sh, c, cards, a.n_embd, q.epoch, q.x);
             for (auto& dm : q.ffn[l]) gemv(dm, q.x, q.y, 1, nullptr, 0, 0, q.s);
             const int cnt = q.count[l];
             if (cnt > 0) {
@@ -578,10 +681,7 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                 gemv(q.d, q.h, q.dy, cnt, q.ids[l], ff, n, q.s);
             }
             moe_combine<<<(n + 255) / 256, 256, 0, q.s>>>(q.dy, q.w, std::max(cnt, 1), n, q.out);
-            if (cards > 1) {
-                ar_publish<<<1, 256, 0, q.s>>>(q.out, sh, c, a.n_embd, q.epoch);
-                ar_gather<<<1, 256, 0, q.s>>>(q.x, sh, cards, a.n_embd, q.epoch);
-            }
+            if (cards > 1) ar_fused<<<1, 512, 0, q.s>>>(q.out, sh, c, cards, a.n_embd, q.epoch, q.x);
         }
         for (auto& dm : q.head) gemv(dm, q.x, q.y, 1, nullptr, 0, 0, q.s);
         CK(cudaStreamEndCapture(q.s, &g));
@@ -669,11 +769,7 @@ static void split_attn_layer(SplitAttn& A, int c, int l) {
     dim3 grid(chunks, A.n_kv);
     const float scale = 1.0f / std::sqrt((float) ATT_HD);
     auto& p = A.kv[c][l];
-    switch (G) {
-        case 8: attn_decode_partial<8><<<grid, 256, 0, A.s[c]>>>(p.first, p.second, A.q[c], n, A.n_kv, chunk, scale, A.part[c]); break;
-        case 12: attn_decode_partial<12><<<grid, 256, 0, A.s[c]>>>(p.first, p.second, A.q[c], n, A.n_kv, chunk, scale, A.part[c]); break;
-        default: std::fprintf(stderr, "no attention kernel for %d query heads per KV head\n", G); std::exit(1);
-    }
+    launch_partial(G, grid, A.s[c], p.first, p.second, A.q[c], n, A.n_kv, chunk, scale, A.part[c]);
     attn_reduce_partial<<<A.n_q, 256, 0, A.s[c]>>>(A.part[c], chunks, A.n_q, A.mine[c]);
     if (A.cards > 1) {
         ar_publish<<<1, 256, 0, A.s[c]>>>(A.mine[c], A.sh, c, A.n_q * (ATT_HD + 2), A.epoch[c]);
@@ -767,8 +863,9 @@ static int bench(const Model& m, double ctx) {
         int can = 0; cudaDeviceCanAccessPeer(&can, c, d);
         if (can) std::printf("card %d can reach card %d directly (P2P)\n", c, d);
     }
-    std::printf("all-reduce of %d floats over %d cards through mapped host memory, inside a CUDA graph: %.1f us\n", a.n_embd, cards,
-                allreduce_latency(cards, a.n_embd, 20));
+    card_speeds(true);
+    std::printf("all-reduce of %d floats over %d cards through mapped host memory, inside a CUDA graph: %.1f us (two kernels), %.1f us (one)\n",
+                a.n_embd, cards, allreduce_latency(cards, a.n_embd, 20, false), allreduce_latency(cards, a.n_embd, 20, true));
     double bytes = 0;
     double one = token_pass(m, 1, 10, &bytes);
     std::printf("one token's weights (%.2f GiB: every dense matrix of every layer, %d routed experts a layer, the head), one card: %.2f ms (%.0f GB/s), %.1f tok/s\n",
@@ -783,7 +880,7 @@ static int bench(const Model& m, double ctx) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: autumn-engine inspect|plan|check|bench <model.gguf> [context]\n");
+        std::fprintf(stderr, "usage: autumn-engine inspect|plan|check|attn|bench <model.gguf> [context]\n");
         return 2;
     }
     std::string cmd = argv[1];
@@ -794,6 +891,7 @@ int main(int argc, char** argv) {
     if (cmd == "plan") { inspect(m); make_plan(m, ctx, true); return 0; }
     if (cmd == "check") return check(m);
     if (cmd == "bench") { inspect(m); make_plan(m, ctx, true); return bench(m, ctx); }
+    if (cmd == "attn") { attention_bench(m, ctx); split_attn_bench(m, (int) ctx); return 0; }
     std::fprintf(stderr, "unknown command %s\n", cmd.c_str());
     return 2;
 }

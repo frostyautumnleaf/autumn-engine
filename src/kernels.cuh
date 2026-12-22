@@ -103,24 +103,26 @@ enum WType : int { W_F32 = 0, W_BF16 = 1, W_Q8 = 2, W_Q6K = 3 };
 template <int T>
 __global__ void gemv(const uint8_t* __restrict__ w, const __half* __restrict__ d, size_t w_stride, size_t d_stride,
                      const int* __restrict__ ids, const float* __restrict__ x, int x_stride, float* __restrict__ y,
-                     int y_stride, int rows, int cols, int row_bytes) {
+                     int y_stride, int rows, int cols, int row_bytes, int rpw) {
     extern __shared__ float xs[];
     const int item = blockIdx.y;
     const int m = ids ? ids[item] : item;
-    const float* xi = x + (size_t) item * x_stride;
-    for (int k = threadIdx.x; k < cols; k += blockDim.x) xs[k] = xi[k];
+    const float4* xi = reinterpret_cast<const float4*>(x + (size_t) item * x_stride);
+    for (int k = threadIdx.x; k < cols / 4; k += blockDim.x) reinterpret_cast<float4*>(xs)[k] = xi[k];
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r = blockIdx.x * GEMV_WARPS + warp;
-    if (r >= rows) return;
     const uint8_t* wm = w + (size_t) m * w_stride;
-    float acc;
-    if constexpr (T == W_BF16) acc = row_bf16(reinterpret_cast<const uint16_t*>(wm + (size_t) r * row_bytes), xs, cols, lane);
-    else if constexpr (T == W_F32) acc = row_f32(reinterpret_cast<const float*>(wm + (size_t) r * row_bytes), xs, cols, lane);
-    else if constexpr (T == W_Q8) acc = row_q8(reinterpret_cast<const int8_t*>(wm + (size_t) r * cols), d + (size_t) m * d_stride + (size_t) r * (cols / 32), xs, cols, lane);
-    else acc = row_q6k(wm + (size_t) r * row_bytes, xs, cols, lane);
-    acc = warp_sum(acc);
-    if (lane == 0) y[(size_t) item * y_stride + r] = acc;
+    // rpw rows a warp: the input vector is loaded once for GEMV_WARPS * rpw rows
+    const int r0 = (blockIdx.x * GEMV_WARPS + warp) * rpw;
+    for (int r = r0; r < min(rows, r0 + rpw); ++r) {
+        float acc;
+        if constexpr (T == W_BF16) acc = row_bf16(reinterpret_cast<const uint16_t*>(wm + (size_t) r * row_bytes), xs, cols, lane);
+        else if constexpr (T == W_F32) acc = row_f32(reinterpret_cast<const float*>(wm + (size_t) r * row_bytes), xs, cols, lane);
+        else if constexpr (T == W_Q8) acc = row_q8(reinterpret_cast<const int8_t*>(wm + (size_t) r * cols), d + (size_t) m * d_stride + (size_t) r * (cols / 32), xs, cols, lane);
+        else acc = row_q6k(wm + (size_t) r * row_bytes, xs, cols, lane);
+        acc = warp_sum(acc);
+        if (lane == 0) y[(size_t) item * y_stride + r] = acc;
+    }
 }
 
 // ---- small pieces of a layer -------------------------------------------------------------------------------------
@@ -248,6 +250,109 @@ __global__ void attn_decode_partial(const __half* __restrict__ K, const __half* 
     }
 }
 
+// The same result, leaner: the warps are split into two groups, each group takes half of the query heads (HG each), so a
+// lane keeps HG x 8 accumulators instead of G x 8.  A key's HG scores are reduced with a reduce-scatter (each lane ends
+// with the full score of one head) instead of one full reduction per head, and each lane takes two exponentials a key
+// instead of 2 x G; the owners pass the softmax factors on.
+template <int G, int HG>
+__global__ void __launch_bounds__(256) attn_decode_partial2(const __half* __restrict__ K, const __half* __restrict__ V,
+                                                            const float* __restrict__ q, int n_ctx, int n_kv, int chunk,
+                                                            float scale, float* __restrict__ part) {
+    constexpr int NG = G / HG, WPG = 8 / NG, HP = HG <= 4 ? 4 : HG <= 8 ? 8 : 16, B = HP == 4 ? 2 : HP == 8 ? 3 : 4;
+    static_assert(G % HG == 0 && 8 % (G / HG) == 0, "the head groups must split the 8 warps evenly");
+    const int c = blockIdx.x, kvh = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int hg = warp % NG, wi = warp / NG;
+    __shared__ __align__(16) float qs[G][ATT_HD];
+    __shared__ float wm[8][HG], wl[8][HG];
+    __shared__ float wacc[8][ATT_HD];
+    for (int i = threadIdx.x; i < G * ATT_HD; i += blockDim.x) qs[i / ATT_HD][i % ATT_HD] = q[(size_t) (kvh * G + i / ATT_HD) * ATT_HD + i % ATT_HD];
+    __syncthreads();
+    // the head (of this warp's HG) whose full score this lane ends with, and the lane that owns head j
+    // after the reduce-scatter, lane bit 4-k decides bit B-1-k of the head a lane holds
+    auto owner = [](int j) { int l = 0;
+#pragma unroll
+        for (int k = 0; k < B; ++k) l |= ((j >> (B - 1 - k)) & 1) << (4 - k);
+        return l; };
+    float m_own = -1e30f, l_own = 0.f;
+    float acc[HG][8];
+#pragma unroll
+    for (int j = 0; j < HG; ++j)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[j][i] = 0.f;
+    const int start = c * chunk, end = min(n_ctx, start + chunk);
+    for (int t = start + wi; t < end; t += WPG) {
+        const uint4 kv = __ldg(reinterpret_cast<const uint4*>(K + ((size_t) t * n_kv + kvh) * ATT_HD + lane * 8));
+        const uint4 vv = __ldg(reinterpret_cast<const uint4*>(V + ((size_t) t * n_kv + kvh) * ATT_HD + lane * 8));
+        const __half2* k2 = reinterpret_cast<const __half2*>(&kv);
+        const __half2* v2 = reinterpret_cast<const __half2*>(&vv);
+        float kf[8], vf[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 a = __half22float2(k2[j]), b = __half22float2(v2[j]);
+            kf[2 * j] = a.x; kf[2 * j + 1] = a.y; vf[2 * j] = b.x; vf[2 * j + 1] = b.y;
+        }
+        float sc[HP];
+#pragma unroll
+        for (int j = 0; j < HP; ++j) {
+            float d = 0.f;
+            if (j < HG) {
+                const float4* qq = reinterpret_cast<const float4*>(&qs[hg * HG + j][lane * 8]);
+                float4 q0 = qq[0], q1 = qq[1];
+                d = kf[0] * q0.x + kf[1] * q0.y + kf[2] * q0.z + kf[3] * q0.w + kf[4] * q1.x + kf[5] * q1.y + kf[6] * q1.z + kf[7] * q1.w;
+            }
+            sc[j] = d;
+        }
+        // reduce-scatter over lane bits 4, 3 (and 2 for HP = 8), then a full sum over the bits left
+#pragma unroll
+        for (int n = HP, off = 16; n > 1; n >>= 1, off >>= 1) {
+            const bool up = lane & off;
+#pragma unroll
+            for (int i = 0; i < n / 2; ++i) {
+                float send = up ? sc[i] : sc[i + n / 2], keep = up ? sc[i + n / 2] : sc[i];
+                sc[i] = keep + __shfl_xor_sync(0xffffffffu, send, off);
+            }
+        }
+#pragma unroll
+        for (int off = 16 / HP; off > 0; off >>= 1) sc[0] += __shfl_xor_sync(0xffffffffu, sc[0], off);
+        const float s = sc[0] * scale;
+        const float mn = fmaxf(m_own, s);
+        const float a = __expf(m_own - mn), p = __expf(s - mn);
+        l_own = l_own * a + p;
+        m_own = mn;
+#pragma unroll
+        for (int j = 0; j < HG; ++j) {
+            const float aj = __shfl_sync(0xffffffffu, a, owner(j)), pj = __shfl_sync(0xffffffffu, p, owner(j));
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[j][i] = acc[j][i] * aj + pj * vf[i];
+        }
+    }
+    for (int j = 0; j < HG; ++j) {
+        const float mj = __shfl_sync(0xffffffffu, m_own, owner(j)), lj = __shfl_sync(0xffffffffu, l_own, owner(j));
+        if (lane == 0) { wm[warp][j] = mj; wl[warp][j] = lj; }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wacc[warp][lane * 8 + i] = acc[j][i];
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < NG * ATT_HD; idx += blockDim.x) {
+            const int g2 = idx / ATT_HD, i = idx % ATT_HD;
+            float M = -1e30f;
+            for (int w = g2; w < 8; w += NG) M = fmaxf(M, wm[w][j]);
+            float sum = 0.f;
+            for (int w = g2; w < 8; w += NG) sum += wacc[w][i] * __expf(wm[w][j] - M);
+            part[((size_t) (c * n_kv * G) + kvh * G + g2 * HG + j) * (ATT_HD + 2) + 2 + i] = sum;
+        }
+        if (threadIdx.x < NG) {
+            const int g2 = threadIdx.x;
+            float M = -1e30f, L = 0.f;
+            for (int w = g2; w < 8; w += NG) M = fmaxf(M, wm[w][j]);
+            for (int w = g2; w < 8; w += NG) L += wl[w][j] * __expf(wm[w][j] - M);
+            float* o = part + ((size_t) (c * n_kv * G) + kvh * G + g2 * HG + j) * (ATT_HD + 2);
+            o[0] = M; o[1] = L;
+        }
+        __syncthreads();
+    }
+}
+
 // part: [chunks][n_q][HD+2] -> out [n_q][HD]
 __global__ void attn_decode_reduce(const float* part, int chunks, int n_q, float* out) {
     const int h = blockIdx.x;
@@ -301,6 +406,33 @@ __global__ void ar_gather(float* out, ArShared* sh, int cards, int n, const int*
     }
 }
 
+
+// The two halves in one kernel: write this card's vector, raise the flag, wait for the others, sum.  float4 stores and
+// cache-bypassing float4 loads; this card's own part comes from its own memory (it is the same values the others read,
+// and the sum runs in card order on every card, so every card gets the same bits).
+__global__ void ar_fused(const float* local, ArShared* sh, int card, int cards, int n, int* epoch, float* out) {
+    __shared__ int e;
+    if (threadIdx.x == 0) e = *epoch + 1;
+    __syncthreads();
+    float4* dst = reinterpret_cast<float4*>(sh->slot[card][e & 1]);
+    const float4* src = reinterpret_cast<const float4*>(local);
+    const int n4 = n / 4;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) { sh->flag[card] = e; *epoch = e; }
+    if (threadIdx.x < cards && threadIdx.x != card) while (sh->flag[threadIdx.x] < e) { }
+    __syncthreads();
+    __threadfence_system();
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int c = 0; c < cards; ++c) {
+            float4 v = c == card ? src[i] : __ldcv(reinterpret_cast<const float4*>(sh->slot[c][e & 1]) + i);
+            acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+        }
+        reinterpret_cast<float4*>(out)[i] = acc;
+    }
+}
 
 // ---- attention split over the cards by position -----------------------------------------------------------------
 // Each card holds a third of every attention layer's positions.  It reduces its chunks to one unnormalised partial per
