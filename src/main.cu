@@ -387,6 +387,7 @@ static bool check_tensor(const Tensor& t, int dev, int64_t m0, int rows_to_check
 
 static double attention_check(int dev);
 static float dot_q8_row(const uint8_t* p, const float* x, int64_t cols);
+static float dot_row(int type, const uint8_t* p, const float* x, int64_t cols);
 static double split_attn_check();
 
 
@@ -517,9 +518,9 @@ static int check(const Model& m) {
     all &= split_attn_check() < 1e-4;
     all &= ar_check();
     all &= experts_check(m);
-    {   // the CPU expert kernel against the plain reference, on one Q8_0 expert matrix
+    for (int ty : {(int) T_Q8_0, (int) T_Q6_K}) {   // the CPU expert kernels against the plain reference, one expert matrix each
         const Tensor* t = nullptr;
-        for (const auto& u : m.tensors) if (u.type == T_Q8_0 && kind_of(u) == K_EXPERTS) { t = &u; break; }
+        for (const auto& u : m.tensors) if ((int) u.type == ty && kind_of(u) == K_EXPERTS) { t = &u; break; }
         if (t) {
             std::vector<float> x(t->ne[0]), row(t->ne[0]);
             std::mt19937 rng(21);
@@ -530,7 +531,7 @@ static int check(const Model& m) {
                 dequant_row(*t, r, row.data());
                 double ref = 0, mag = 0;
                 for (int64_t k = 0; k < t->ne[0]; ++k) { ref += (double) row[k] * x[k]; mag += std::fabs((double) row[k] * x[k]); }
-                worst = std::max(worst, std::fabs(ref - dot_q8_row(t->data + r * t->row_bytes(), x.data(), t->ne[0])));
+                worst = std::max(worst, std::fabs(ref - dot_row(t->type, t->data + r * t->row_bytes(), x.data(), t->ne[0])));
                 scale = std::max(scale, mag);
             }
             bool ok = worst / scale < 1e-5;
@@ -898,14 +899,15 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
         int fallback = -1;
         for (int l = 0; l < layers && fallback < 0; ++l) {
             const Tensor* g = m.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
-            if (g && g->type == T_Q8_0) fallback = l;
+            if (g && (g->type == T_Q8_0 || g->type == T_Q6_K)) fallback = l;
         }
         for (int l = 0; l < layers; ++l) {
             int src_l = l;
             const Tensor* g = m.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
             const Tensor* u = m.find("blk." + std::to_string(l) + ".ffn_up_exps.weight");
             const Tensor* d = m.find("blk." + std::to_string(l) + ".ffn_down_exps.weight");
-            if (!(g && u && d && g->type == T_Q8_0 && u->type == T_Q8_0 && d->type == T_Q8_0)) src_l = fallback;
+            auto cpu_ok = [](const Tensor* t) { return t && (t->type == T_Q8_0 || t->type == T_Q6_K); };
+            if (!(cpu_ok(g) && cpu_ok(u) && cpu_ok(d) && g->type == u->type)) src_l = fallback;
             const std::string b = "blk." + std::to_string(src_l) + ".";
             lw[l] = {&m.get(b + "ffn_gate_exps.weight"), &m.get(b + "ffn_up_exps.weight"), &m.get(b + "ffn_down_exps.weight"), {}};
             for (int j = 0; j < cpu_cnt[l]; ++j) lw[l].ids.push_back((int) (rng() % E));
@@ -913,12 +915,14 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
         const int tokens = iters + 2;
         // NUMA: half of every CPU expert's rows copied into memory on socket 0, half on socket 1 (first touched by a
         // thread pinned there), so each socket's pool reads only its own memory
-        const size_t rg = lw[0].g->row_bytes(), rd = lw[0].d->row_bytes();
+        // row sizes are a layer's own: a UD quant mixes types from layer to layer
         const int parts = local ? 1 : 2;   // a socket holds 1/parts of every expert's rows
-        const size_t per_expert = 2 * (size_t) (ff / parts) * rg + (size_t) (n / parts) * rd;
         std::vector<std::vector<size_t>> off(layers);
         size_t total = 0;
-        for (int l = 0; l < layers; ++l) for (size_t j = 0; j < lw[l].ids.size(); ++j) { off[l].push_back(total); total += per_expert; }
+        for (int l = 0; l < layers; ++l) {
+            const size_t per_expert = 2 * (size_t) (ff / parts) * lw[l].g->row_bytes() + (size_t) (n / parts) * lw[l].d->row_bytes();
+            for (size_t j = 0; j < lw[l].ids.size(); ++j) { off[l].push_back(total); total += (per_expert + 63) / 64 * 64; }
+        }
         uint8_t* sock_buf[2] = {nullptr, nullptr};
         if ((numa || local) && total > 0) {
             for (int sk = 0; sk < parts; ++sk) {
@@ -933,6 +937,7 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                             const int e = lw[l].ids[j];
                             uint8_t* dst = b + off[l][j];
                             const int64_t g0 = (int64_t) e * ff + (int64_t) sk * (ff / parts);
+                            const size_t rg = lw[l].g->row_bytes(), rd = lw[l].d->row_bytes();
                             std::memcpy(dst, lw[l].g->data + g0 * rg, (size_t) (ff / parts) * rg);
                             std::memcpy(dst + (size_t) (ff / parts) * rg, lw[l].u->data + g0 * rg, (size_t) (ff / parts) * rg);
                             const int64_t d0 = (int64_t) e * n + (int64_t) sk * (n / parts);
@@ -943,7 +948,7 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                 }).join();
             }
         }
-        cpu_main = std::thread([&, lw, tokens, off, rg, rd, sock_buf, parts]() {
+        cpu_main = std::thread([&, lw, tokens, off, sock_buf, parts]() {
             pin_core((std::getenv("AE_PIN_BASE") ? std::atoi(std::getenv("AE_PIN_BASE")) : 0) + 2);
             std::vector<float> x(n), h((size_t) k * ff), yd((size_t) k * n), y(n);
             const int T = pool ? pool_threads(*pool) : 1;
@@ -965,6 +970,7 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                     const int cnt = (int) L.ids.size();
                     if (cnt > 0 && (numa || local)) {
                         const int hf = ff / parts, hn = n / parts;
+                        const size_t rg = L.g->row_bytes(), rd = L.d->row_bytes();
                         auto gu = [&](int sk) {
                             return [&, sk](int t) {
                                 const int T2 = sock_threads(sk ? *sp1 : *sp0);
@@ -972,8 +978,8 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                                 for (int64_t i = tot * t / T2; i < tot * (t + 1) / T2; ++i) {
                                     const int64_t j = i / hf, rr = i % hf;
                                     const uint8_t* b = sock_buf[sk] + off[l][j];
-                                    float g = dot_q8_row(b + rr * rg, x.data(), n);
-                                    float u = dot_q8_row(b + (size_t) hf * rg + rr * rg, x.data(), n);
+                                    float g = dot_row(L.g->type, b + rr * rg, x.data(), n);
+                                    float u = dot_row(L.u->type, b + (size_t) hf * rg + rr * rg, x.data(), n);
                                     h[j * ff + sk * hf + rr] = g / (1.f + std::exp(-g)) * u;
                                 }
                             };
@@ -985,7 +991,7 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                                 for (int64_t i = tot * t / T2; i < tot * (t + 1) / T2; ++i) {
                                     const int64_t j = i / hn, rr = i % hn;
                                     const uint8_t* b = sock_buf[sk] + off[l][j] + 2 * (size_t) hf * rg;
-                                    yd[j * n + sk * hn + rr] = dot_q8_row(b + rr * rd, h.data() + j * ff, ff);
+                                    yd[j * n + sk * hn + rr] = dot_row(L.d->type, b + rr * rd, h.data() + j * ff, ff);
                                 }
                             };
                         };
@@ -1001,8 +1007,8 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                             const int64_t total = (int64_t) cnt * ff;
                             for (int64_t i = total * t / T; i < total * (t + 1) / T; ++i) {
                                 const int64_t r = (int64_t) L.ids[i / ff] * ff + i % ff;
-                                float g = dot_q8_row(L.g->data + r * L.g->row_bytes(), x.data(), n);
-                                float u = dot_q8_row(L.u->data + r * L.u->row_bytes(), x.data(), n);
+                                float g = dot_row(L.g->type, L.g->data + r * L.g->row_bytes(), x.data(), n);
+                                float u = dot_row(L.u->type, L.u->data + r * L.u->row_bytes(), x.data(), n);
                                 h[i] = g / (1.f + std::exp(-g)) * u;
                             }
                         });
@@ -1010,7 +1016,7 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                             const int64_t total = (int64_t) cnt * n;
                             for (int64_t i = total * t / T; i < total * (t + 1) / T; ++i) {
                                 const int64_t j = i / n, r = (int64_t) L.ids[j] * n + i % n;
-                                yd[i] = dot_q8_row(L.d->data + r * L.d->row_bytes(), h.data() + j * ff, ff);
+                                yd[i] = dot_row(L.d->type, L.d->data + r * L.d->row_bytes(), h.data() + j * ff, ff);
                             }
                         });
                     }
@@ -1022,13 +1028,13 @@ static double token_pass(const Model& m, int cards, int iters, double* bytes_out
                         for (int j = 0; j < cnt; ++j) {
                             for (int r = 0; r < ff; ++r) {
                                 const int64_t row = (int64_t) L.ids[j] * ff + r;
-                                float g = dot_q8_row(L.g->data + row * L.g->row_bytes(), x.data(), n);
-                                float u = dot_q8_row(L.u->data + row * L.u->row_bytes(), x.data(), n);
+                                float g = dot_row(L.g->type, L.g->data + row * L.g->row_bytes(), x.data(), n);
+                                float u = dot_row(L.u->type, L.u->data + row * L.u->row_bytes(), x.data(), n);
                                 hr[r] = g / (1.f + std::exp(-g)) * u;
                             }
                             for (int r = 0; r < n; ++r) {
                                 const int64_t row = (int64_t) L.ids[j] * n + r;
-                                const float ref = dot_q8_row(L.d->data + row * L.d->row_bytes(), hr.data(), ff);
+                                const float ref = dot_row(L.d->type, L.d->data + row * L.d->row_bytes(), hr.data(), ff);
                                 if (ref != yd[(size_t) j * n + r]) ++verify_bad;
                                 ++verify_n;
                             }
@@ -1243,6 +1249,60 @@ static float dot_q8_row(const uint8_t* p, const float* x, int64_t cols) {
     return _mm_cvtss_f32(lo);
 }
 
+// One Q6_K row . x with AVX2, in ggml's layout (a 256-value block: 128 bytes of low 4 bits, 64 of high 2 bits, 16 int8
+// scales, an fp16 scale). The six-bit values are put together 32 at a time in byte lanes (half a block's low bits
+// in two 32-byte loads, its high bits in one), widened to float 8 at a time; activations stay in float.
+static float dot_q6k_row(const uint8_t* p, const float* x, int64_t cols) {
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    const __m256i m0F = _mm256_set1_epi8(0x0F), m03 = _mm256_set1_epi8(0x03), c32 = _mm256_set1_epi8(32);
+    // 32 signed six-bit values . xx[0..31]: the first 16 scaled by s0, the next 16 by s1
+    auto acc32 = [&](__m256i q, const float* xx, float s0, float s1) {
+        const __m128i lo = _mm256_castsi256_si128(q), hi = _mm256_extracti128_si256(q, 1);
+        const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
+        const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)));
+        const __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
+        const __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)));
+        const __m256 g0 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xx + 8), _mm256_mul_ps(f0, _mm256_loadu_ps(xx)));
+        const __m256 g1 = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xx + 24), _mm256_mul_ps(f2, _mm256_loadu_ps(xx + 16)));
+        acc0 = _mm256_fmadd_ps(_mm256_set1_ps(s0), g0, acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(s1), g1, acc1);
+    };
+    for (int64_t b = 0; b < cols / 256; ++b) {
+        const uint8_t* ql = p + 210 * b;
+        const uint8_t* qh = ql + 128;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(ql + 192);
+        uint16_t hd; std::memcpy(&hd, ql + 208, 2);
+        const float d = _cvtsh_ss(hd);
+        const float* y = x + 256 * b;
+        for (int half = 0; half < 2; ++half) {
+            const __m256i A = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql));
+            const __m256i C = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql + 32));
+            const __m256i H = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qh));
+            const __m256i q1 = _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(A, m0F), _mm256_slli_epi16(_mm256_and_si256(H, m03), 4)), c32);
+            const __m256i q2 = _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(C, m0F),
+                                               _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(H, 2), m03), 4)), c32);
+            const __m256i q3 = _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(A, 4), m0F),
+                                               _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(H, 4), m03), 4)), c32);
+            const __m256i q4 = _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(C, 4), m0F),
+                                               _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(H, 6), m03), 4)), c32);
+            acc32(q1, y, d * sc[0], d * sc[1]);
+            acc32(q2, y + 32, d * sc[2], d * sc[3]);
+            acc32(q3, y + 64, d * sc[4], d * sc[5]);
+            acc32(q4, y + 96, d * sc[6], d * sc[7]);
+            y += 128; ql += 64; qh += 32; sc += 8;
+        }
+    }
+    const __m256 acc = _mm256_add_ps(acc0, acc1);
+    __m128 lo = _mm256_castps256_ps128(acc), hi = _mm256_extractf128_ps(acc, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    return _mm_cvtss_f32(lo);
+}
+static float dot_row(int type, const uint8_t* p, const float* x, int64_t cols) {
+    return type == T_Q6_K ? dot_q6k_row(p, x, cols) : dot_q8_row(p, x, cols);
+}
+
 // Threads that stay up and spin between jobs, so a layer's experts cost a wake-up of a few microseconds, not a spawn.
 struct Pool {
     int n;
@@ -1332,7 +1392,8 @@ static double cpu_experts(const Model& m, int count, Pool& pool, bool per_layer,
         const Tensor* g = m.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
         const Tensor* d = m.find("blk." + std::to_string(l) + ".ffn_down_exps.weight");
         const Tensor* u = m.find("blk." + std::to_string(l) + ".ffn_up_exps.weight");
-        if (g && d && u && g->type == T_Q8_0 && d->type == T_Q8_0 && u->type == T_Q8_0) layers.push_back(l);
+        auto ok = [](const Tensor* t) { return t && (t->type == T_Q8_0 || t->type == T_Q6_K); };
+        if (ok(g) && ok(d) && ok(u)) layers.push_back(l);
     }
     if (layers.empty()) return -1;
     std::mt19937 rng(17);
@@ -1355,8 +1416,8 @@ static double cpu_experts(const Model& m, int count, Pool& pool, bool per_layer,
             for (int64_t i = total * t / T; i < total * (t + 1) / T; ++i) {
                 const Job& j = jobs[j0 + i / ff];
                 const int64_t r = (int64_t) j.e * ff + i % ff;
-                float g = dot_q8_row(j.g->data + r * j.g->row_bytes(), x.data(), n);
-                float u = dot_q8_row(j.u->data + r * j.u->row_bytes(), x.data(), n);
+                float g = dot_row(j.g->type, j.g->data + r * j.g->row_bytes(), x.data(), n);
+                float u = dot_row(j.u->type, j.u->data + r * j.u->row_bytes(), x.data(), n);
                 h[(size_t) j0 * ff + i] = g / (1.f + std::exp(-g)) * u;
             }
         });
@@ -1366,7 +1427,7 @@ static double cpu_experts(const Model& m, int count, Pool& pool, bool per_layer,
                 const int64_t jj = j0 + i / n;
                 const Job& j = jobs[jj];
                 const int64_t r = (int64_t) j.e * n + i % n;
-                y[(size_t) j0 * n + i] = dot_q8_row(j.d->data + r * j.d->row_bytes(), h.data() + jj * ff, ff);
+                y[(size_t) j0 * n + i] = dot_row(j.d->type, j.d->data + r * j.d->row_bytes(), h.data() + jj * ff, ff);
             }
         });
     };

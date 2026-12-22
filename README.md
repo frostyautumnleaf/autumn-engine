@@ -25,7 +25,7 @@ whole token.
 | Placement plan for 3 cards at a given context, fp16 KV | done |
 | Qwen4 layer math (and so text generation): hyper-connections (4 streams), gated DeltaNet recurrence, compressed-KV attention with the lightning indexer, per-layer n-gram embeddings, router + shared-expert gate, MTP head | **not written** |
 | Tokenizer, sampling, server | **not written** |
-| Routed experts that do not fit on the cards, on the CPU: AVX2 Q8_0 kernel (float activations), pinned spinning thread pool, the CPU a 4th member of each layer's FFN all-reduce, at the same time as the cards | done and measured (bench), agrees with the reference; Q8_0 only, so not yet for Qwen3.8's Q6_K experts |
+| Routed experts that do not fit on the cards, on the CPU: AVX2 Q8_0 kernel (float activations), pinned spinning thread pool, the CPU a 4th member of each layer's FFN all-reduce, at the same time as the cards | done and measured (bench), agrees with the reference; AVX2 Q8_0 and Q6_K kernels, each layer's own expert types |
 | Choosing which experts live on the cards (by how often they are routed) | **not written** |
 
 ## Reference speed
@@ -97,12 +97,13 @@ file in place: `AE_CPU_VERIFY=1`, 0 of 176,128 outputs differ). Two runs each:
 | 86 (27%, the 256K plan, same assumption) | 11.58 to 11.72 ms, 85 to 86 tok/s | 2.3x | 14.5 ms |
 
 Qwen3.8-Flash-Next's experts do not fit: 79% of a token's 480 routed experts would come from RAM at 256K (about
-2 GB a token). There one socket is not enough: with one pool on socket 1 the whole token, cards and CPU together,
-takes 44 to 45 ms (22 tok/s); with each expert's rows split over both sockets' memory and a pool on each
-(`AE_NUMA=1`, 20 to 24 threads) it takes 27.1 to 27.5 ms (**36 to 37 tok/s**; 12 threads: 32.4, 16: 28.9, 26:
-33.5). With 15% or 10% from RAM (one socket) it is 15.6 or 14.3 ms. On this PC that model is bound by RAM bandwidth
-whatever the engine. (Its Q6_K layers are stood in for by a Q8_0 layer's experts on the CPU, which are larger, so
-this errs slow.) No Strata figure for this model was measured.
+1.7 GB a token: Q6_K gate and up, Q8_0 down, the layer's own types, run by the AVX2 Q6_K and Q8_0 kernels). One socket
+is not enough there; with each expert's rows split over both sockets' memory and a pool on each (`AE_NUMA=1`, 20
+threads) the whole token, cards and CPU together, takes **27.4 ms (36.5 tok/s)** (24 threads: 28.4 ms). With 15% or
+10% from RAM (one pool on socket 1, 10 threads) it is 16.5 or 16.3 ms (61 tok/s). On this PC that model is bound by
+RAM bandwidth and the CPU's Q6_K unpacking whatever the engine. The first Q6_K kernel (8 values a step) took 31.9 ms
+at 79%; putting the six-bit values together 32 at a time in byte lanes made it 27.4. No Strata figure for this model
+was measured.
 
 How the CPU side was tuned (the same runs, other settings): 14 to 32 threads were much worse (16 experts: 12.7 to 15
 ms; 86: 15 to 31 ms, very noisy), because every layer waits on a barrier of all the pool's threads; 2 to 4 threads
