@@ -134,7 +134,8 @@ What these say, and what they do not:
 - At 256,000 positions, plain full attention over the fp16 cache costs 7.7 ms a token (Swift) and 13.0 ms (Qwen3.8)
   split over the cards. The real model's full-attention layers keep a compressed cache (ratio 4) and attend only to
   the indexer's top 2048 positions, so its long-context cost is far lower than this test of plain attention; that
-  path is not written.
+  path is not written. Added to the weight reads of the 256K plan (11.4 ms), plain attention would make a Swift token
+  about 19 ms (52 tok/s, 1.4x); Strata's 38 tok/s was measured on short prompts, not at 256K.
 - fp16 KV at 256,000 positions: 0.55 GiB a layer with the indexer keys (5.5 GiB for Swift's 10 attention layers,
   6.6 GiB for Qwen3.8's 12); split by position that is under 2.2 GiB a card, beside the dense weights.
 - No quality loss is introduced by any kernel here (activations stay in float, attention accumulates in float over
