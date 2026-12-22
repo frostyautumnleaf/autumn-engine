@@ -64,23 +64,23 @@ __device__ __forceinline__ float row_q8(const int8_t* q, const __half* d, const 
     return acc;
 }
 
-// Q6_K: 256 values = ql[128] qh[64] scales[16] d(f16).  Lane t reads 8 values: half h = t/16, quarter q = (t/4)%4,
-// positions l0..l0+7 with l0 = (t%4)*8; value index h*128 + q*32 + l.
-__device__ __forceinline__ float row_q6k(const uint8_t* row, const float* xs, int cols, int lane) {
+// Q6_K, re-laid at upload: for a matrix of R rows and nb blocks a row, ql[R][nb][128] | qh[R][nb][64] | sc[R][nb][16]
+// one after the other in w, and the fp16 block scales d[R][nb] in the scale array.  Every load is aligned: lane t reads
+// 8 low-bit bytes and 8 high-bit bytes in two 8-byte loads.  Lane t takes half h = t/16, quarter q = (t/4)%4 and
+// positions l0..l0+7, l0 = (t%4)*8, of each 256-value block: value index h*128 + q*32 + l.
+__device__ __forceinline__ float row_q6k(const uint8_t* ql, const uint8_t* qh, const int8_t* sc, const __half* d,
+                                         const float* xs, int nb, int lane) {
     const int h = lane >> 4, q = (lane >> 2) & 3, l0 = (lane & 3) * 8;
     const int ql_off = h * 64 + (q & 1) * 32 + l0, ql_shift = (q >> 1) * 4;
-    const int qh_off = 128 + h * 32 + l0, qh_shift = q * 2;
-    const int sc_off = 192 + h * 8 + (l0 >> 4) + 2 * q;
+    const int qh_off = h * 32 + l0, qh_shift = q * 2;
+    const int sc_off = h * 8 + (l0 >> 4) + 2 * q;
     const int x_off = h * 128 + q * 32 + l0;
     float acc = 0.f;
-    for (int b = 0; b < cols / 256; ++b) {
-        const uint8_t* blk = row + (size_t) b * 210;
-        // a block starts on an even address only (210 bytes): four 2-byte loads each
-        const uint16_t* lp = reinterpret_cast<const uint16_t*>(blk + ql_off);
-        const uint16_t* hp = reinterpret_cast<const uint16_t*>(blk + qh_off);
-        uint16_t lw[4] = {lp[0], lp[1], lp[2], lp[3]}, hw[4] = {hp[0], hp[1], hp[2], hp[3]};
-        const uint8_t* l8 = reinterpret_cast<const uint8_t*>(lw);
-        const uint8_t* h8 = reinterpret_cast<const uint8_t*>(hw);
+    for (int b = 0; b < nb; ++b) {
+        const uint2 lq = __ldg(reinterpret_cast<const uint2*>(ql + (size_t) b * 128 + ql_off));
+        const uint2 hq = __ldg(reinterpret_cast<const uint2*>(qh + (size_t) b * 64 + qh_off));
+        const uint8_t* l8 = reinterpret_cast<const uint8_t*>(&lq);
+        const uint8_t* h8 = reinterpret_cast<const uint8_t*>(&hq);
         const float* x = xs + b * 256 + x_off;
         float part = 0.f;
 #pragma unroll
@@ -88,8 +88,7 @@ __device__ __forceinline__ float row_q6k(const uint8_t* row, const float* xs, in
             int v = ((l8[k] >> ql_shift) & 0xF) | (((h8[k] >> qh_shift) & 3) << 4);
             part += (float) (v - 32) * x[k];
         }
-        float dd = __half2float(*reinterpret_cast<const __half*>(blk + 208)) * (float) (int8_t) blk[sc_off];
-        acc += part * dd;
+        acc += part * __half2float(d[b]) * (float) sc[(size_t) b * 16 + sc_off];
     }
     return acc;
 }
@@ -119,7 +118,12 @@ __global__ void gemv(const uint8_t* __restrict__ w, const __half* __restrict__ d
         if constexpr (T == W_BF16) acc = row_bf16(reinterpret_cast<const uint16_t*>(wm + (size_t) r * row_bytes), xs, cols, lane);
         else if constexpr (T == W_F32) acc = row_f32(reinterpret_cast<const float*>(wm + (size_t) r * row_bytes), xs, cols, lane);
         else if constexpr (T == W_Q8) acc = row_q8(reinterpret_cast<const int8_t*>(wm + (size_t) r * cols), d + (size_t) m * d_stride + (size_t) r * (cols / 32), xs, cols, lane);
-        else acc = row_q6k(wm + (size_t) r * row_bytes, xs, cols, lane);
+        else {
+            const int nb = cols / 256;
+            const size_t rb = (size_t) rows * nb;
+            acc = row_q6k(wm + (size_t) r * nb * 128, wm + rb * 128 + (size_t) r * nb * 64,
+                          reinterpret_cast<const int8_t*>(wm + rb * 192 + (size_t) r * nb * 16), d + (size_t) m * d_stride + (size_t) r * nb, xs, nb, lane);
+        }
         acc = warp_sum(acc);
         if (lane == 0) y[(size_t) item * y_stride + r] = acc;
     }
@@ -410,7 +414,7 @@ __global__ void ar_gather(float* out, ArShared* sh, int cards, int n, const int*
 // The two halves in one kernel: write this card's vector, raise the flag, wait for the others, sum.  float4 stores and
 // cache-bypassing float4 loads; this card's own part comes from its own memory (it is the same values the others read,
 // and the sum runs in card order on every card, so every card gets the same bits).
-__global__ void ar_fused(const float* local, ArShared* sh, int card, int cards, int n, int* epoch, float* out) {
+__global__ void ar_fused(const float* local, ArShared* sh, int card, int cards, int n, int* epoch, float* out, unsigned backoff_ns = 0) {
     __shared__ int e;
     if (threadIdx.x == 0) e = *epoch + 1;
     __syncthreads();
@@ -421,7 +425,8 @@ __global__ void ar_fused(const float* local, ArShared* sh, int card, int cards, 
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) { sh->flag[card] = e; *epoch = e; }
-    if (threadIdx.x < cards && threadIdx.x != card) while (sh->flag[threadIdx.x] < e) { }
+    // back off between polls: each poll is a read across PCIe into host memory
+    if (threadIdx.x < cards && threadIdx.x != card) while (sh->flag[threadIdx.x] < e) { if (backoff_ns) __nanosleep(backoff_ns); }
     __syncthreads();
     __threadfence_system();
     for (int i = threadIdx.x; i < n4; i += blockDim.x) {
