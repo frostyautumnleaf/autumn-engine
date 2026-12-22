@@ -55,7 +55,7 @@ shares.
 | all-reduce of 2048 floats | | 9.1 us (one kernel; 22 us as two) |
 | one token's weights (4.74 GiB: all dense matrices, 8 experts a layer, head) | 17.33 ms (294 GB/s) | 8.04 ms (634 GB/s), **2.16x** (7.89 ms in `hybrid`) |
 | the same as a tokens-per-second ceiling | 57.7 tok/s | **124 to 127 tok/s** |
-| attention of all 10 attention layers at 256,000 positions, fp16 KV | 19.14 ms (layers on their own cards, in turn) | **8.45 ms** (each card a third of the positions) |
+| attention of all 10 attention layers at 256,000 positions, fp16 KV | 19.14 ms (layers on their own cards, in turn) | **7.71 ms** (each card a third of the positions) |
 
 **Qwen3.8-Flash-Next-UD-Q6_K_XL** (48 layers, width 2560, 512 experts top 10, Q6_K gate/up and Q8_0 down experts):
 
@@ -64,9 +64,10 @@ shares.
 | all-reduce of 2560 floats | | 10.9 us |
 | one token's weights (6.46 GiB) | 26.71 ms (260 GB/s) | 12.98 ms (535 GB/s), **2.06x** (12.93 ms in `hybrid`) |
 | the same as a tokens-per-second ceiling | 37.4 tok/s | 77 tok/s |
-| attention of all 12 attention layers at 256,000 positions, fp16 KV | 33.02 ms | 14.79 ms |
+| attention of all 12 attention layers at 256,000 positions, fp16 KV | 33.02 ms | **13.00 ms** |
 
-(Final run of `bench` and `hybrid` on both models, 09:00, after every change below; `check` passes on both.)
+(Final run of `bench` and `hybrid` on both models, 09:00, after every change below but the attention chunk size, which
+was timed at 09:09 with `attn`; `check` passes on both.)
 
 Kernel work that got here (each step checked against the CPU, and timed): more rows a warp (input loaded once per
 block for up to 64 rows); a one-kernel all-reduce (22 to 9 us); a split-over-columns GEMV for matrices with few row
@@ -79,7 +80,9 @@ kernels (no change; kept, as it is fewer kernels). Last: matrices that read the 
 
 Attention kernel: the first version (one full warp reduction per head) read the 256K cache at 218 GB/s (8 heads per KV
 head) and 119 GB/s (12); the lean one (two head groups, reduce-scatter of the scores) reads it at 259 and 174 GB/s,
-and 268 and 187 GB/s once each warp loads the next key while working on the current one.
+and 268 and 187 GB/s once each warp loads the next key while working on the current one. Split over the cards, each
+card's third (85,333 positions) is now cut into chunks of 1024 rather than 256 (the chunk grows until a card has at
+most 168 blocks, 6 an SM): Swift 8.46 to 7.71 ms, Qwen3.8 14.66 to 13.00 ms (chunks of 172 to 2048 tried).
 Head groups of 2 or 8 (Swift) and 3 or 12 (Qwen3.8) were slower; `AE_ATT=1` and `AE_HG=n` select the others.
 
 **Routed experts that do not fit on the cards** (Swift Q8). The plan leaves 10% of the experts in RAM at a short
@@ -128,7 +131,7 @@ What these say, and what they do not:
   expert is equally likely to be chosen. These are ceilings for the weight reads alone: the layer math (not written)
   and sampling add time on top, while Strata's 38 tok/s is a whole token with its Loop adapter on. So no end-to-end
   2x can be claimed from this, only that the weight reads leave room for it.
-- At 256,000 positions, plain full attention over the fp16 cache costs 8.5 ms a token (Swift) and 14.8 ms (Qwen3.8)
+- At 256,000 positions, plain full attention over the fp16 cache costs 7.7 ms a token (Swift) and 13.0 ms (Qwen3.8)
   split over the cards. The real model's full-attention layers keep a compressed cache (ratio 4) and attend only to
   the indexer's top 2048 positions, so its long-context cost is far lower than this test of plain attention; that
   path is not written.

@@ -1170,7 +1170,11 @@ static void split_attn_free(SplitAttn& A) {
 // one layer on card c (enqueue only): its positions, its partial, the swap, the combine
 static void split_attn_layer(SplitAttn& A, int c, int l) {
     const int G = A.n_q / A.n_kv, n = A.cn[c];
-    int chunk = 256;
+    // chunks grow until a card has at most 168 blocks (6 an SM): at 256K that is 1024 positions a chunk, measured
+    // best on both models (Swift 8.46 to 7.86 ms, Qwen3.8 14.66 to 12.98 ms against 256). AE_ATT_CHUNK=n fixes it.
+    static const int chunk0 = std::getenv("AE_ATT_CHUNK") ? std::atoi(std::getenv("AE_ATT_CHUNK")) : 0;
+    int chunk = chunk0 > 0 ? chunk0 : 256;
+    if (chunk0 <= 0) while ((int64_t) ((n + chunk - 1) / chunk) * A.n_kv > 168) chunk *= 2;
     while ((n + chunk - 1) / chunk > 512) chunk *= 2;
     const int chunks = (n + chunk - 1) / chunk;
     dim3 grid(chunks, A.n_kv);
