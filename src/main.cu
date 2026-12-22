@@ -594,7 +594,11 @@ static void launch_partial(int G, dim3 grid, cudaStream_t s, const __half* K, co
 
 static void attention(const __half* K, const __half* V, const float* q, int ctx, int n_q, int n_kv, float* part, float* out, cudaStream_t s, int* chunks_out) {
     const int G = n_q / n_kv;
-    int chunk = 256;
+    // the same rule as the split attention: chunks grow until the card has at most 256 blocks (AE_ATT_CHUNK fixes it);
+    // at 256K on one card that is 2048 positions a chunk (measured best: 1.86 ms a layer against 2.03 at 256, 2.35 at 4096)
+    static const int chunk0 = std::getenv("AE_ATT_CHUNK") ? std::atoi(std::getenv("AE_ATT_CHUNK")) : 0;
+    int chunk = chunk0 > 0 ? chunk0 : 256;
+    if (chunk0 <= 0) while ((int64_t) ((ctx + chunk - 1) / chunk) * n_kv > 256) chunk *= 2;
     while ((ctx + chunk - 1) / chunk > 512) chunk *= 2;     // at most 512 x n_kv blocks
     const int chunks = (ctx + chunk - 1) / chunk;
     dim3 grid(chunks, n_kv);
@@ -1170,11 +1174,11 @@ static void split_attn_free(SplitAttn& A) {
 // one layer on card c (enqueue only): its positions, its partial, the swap, the combine
 static void split_attn_layer(SplitAttn& A, int c, int l) {
     const int G = A.n_q / A.n_kv, n = A.cn[c];
-    // chunks grow until a card has at most 168 blocks (6 an SM): at 256K that is 1024 positions a chunk, measured
-    // best on both models (Swift 8.46 to 7.86 ms, Qwen3.8 14.66 to 12.98 ms against 256). AE_ATT_CHUNK=n fixes it.
+    // chunks grow until a card has at most 256 blocks: at 256K that is 1024 positions a chunk (168 blocks), measured
+    // best on both models (Swift 8.46 to 7.71 ms, Qwen3.8 14.66 to 13.00 ms against 256). AE_ATT_CHUNK=n fixes it.
     static const int chunk0 = std::getenv("AE_ATT_CHUNK") ? std::atoi(std::getenv("AE_ATT_CHUNK")) : 0;
     int chunk = chunk0 > 0 ? chunk0 : 256;
-    if (chunk0 <= 0) while ((int64_t) ((n + chunk - 1) / chunk) * A.n_kv > 168) chunk *= 2;
+    if (chunk0 <= 0) while ((int64_t) ((n + chunk - 1) / chunk) * A.n_kv > 256) chunk *= 2;
     while ((n + chunk - 1) / chunk > 512) chunk *= 2;
     const int chunks = (n + chunk - 1) / chunk;
     dim3 grid(chunks, A.n_kv);
