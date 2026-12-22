@@ -1443,6 +1443,44 @@ static double cpu_experts(const Model& m, int count, Pool& pool, bool per_layer,
     return (now_ms() - t0) / iters;
 }
 
+
+// One token's weights on the cards with `cnt` routed experts on the CPU at once. The CPU layout is chosen by the share
+// (measured on the remote): up to 40% of a token's experts, one pool of 10 threads on socket 1 with every CPU expert
+// copied whole into socket 1's memory; above that, one pool on each socket (20 threads), each expert's rows split
+// over both sockets' memory. AE_LOCAL=1 / AE_NUMA=1 force one or the other, AE_IN_PLACE=1 reads the mapped file on
+// socket 0 (12 threads), AE_CPU_THREADS sets the threads.
+static double hybrid_token(const Model& m, int cards, int cnt, std::string* label) {
+    Arch a = arch_of(m);
+    const int layers = a.n_layer - a.nextn;
+    const double share = (double) cnt / (a.n_used * layers);
+    const bool in_place = std::getenv("AE_IN_PLACE") != nullptr;
+    const bool numa = !in_place && (std::getenv("AE_NUMA") || (!std::getenv("AE_LOCAL") && share > 0.40));
+    const bool local = !in_place && !numa;
+    const int threads = std::getenv("AE_CPU_THREADS") ? std::atoi(std::getenv("AE_CPU_THREADS")) : in_place ? 12 : numa ? 20 : 10;
+    if (!in_place) setenv("AE_PIN_BASE", "14", 0);   // the CPU member on core 16 (socket 1)
+    pin_core(0);
+    Pool pool(in_place ? threads : 1);
+    std::unique_ptr<SockPool> s0, s1;
+    if (numa) {
+        std::vector<int> c0, c1;
+        for (int i = 0; i < threads / 2; ++i) { c0.push_back(3 + i); c1.push_back(17 + i); }
+        s0 = std::make_unique<SockPool>(c0);
+        s1 = std::make_unique<SockPool>(c1);
+    }
+    if (local) {
+        std::vector<int> cl;
+        for (int i = 0; i < threads; ++i) cl.push_back(17 + i);
+        s0 = std::make_unique<SockPool>(cl);
+    }
+    if (label) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "%d threads, %s", threads, numa ? "both sockets, each expert's rows split over their memory"
+                      : local ? "socket 1, experts copied into its memory" : "socket 0, the file read in place");
+        *label = buf;
+    }
+    return token_pass(m, cards, 10, nullptr, cnt, &pool, s0.get(), s1.get());
+}
+
 static int bench(const Model& m, double ctx) {
     Arch a = arch_of(m);
     const int cards = std::min(n_cards(), 3);
@@ -1470,7 +1508,7 @@ static int bench(const Model& m, double ctx) {
         Pool pool(threads);
         double eb = 0;
         double ms = cpu_experts(m, std::max(missed, 1), pool, false, 1, &eb);
-        if (ms < 0) { std::printf("CPU experts: this model's experts are not all Q8_0; not measured\n"); break; }
+        if (ms < 0) { std::printf("CPU experts: this model's experts are neither Q8_0 nor Q6_K; not measured\n"); break; }
         double ms_l = cpu_experts(m, std::max(missed, 1), pool, true, layers, nullptr);
         std::printf("CPU, %d threads: %d routed experts from RAM (%.0f%% of a token's %d, the share the cards cannot hold; %.0f MB): "
                     "%.2f ms in one batch (%.0f GB/s), %.2f ms layer by layer (%d rounds)\n",
@@ -1483,13 +1521,11 @@ static int bench(const Model& m, double ctx) {
             counts.clear();
             for (const char* q = e; *q;) { counts.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
         }
-        const int threads = std::getenv("AE_CPU_THREADS") ? std::atoi(std::getenv("AE_CPU_THREADS")) : 12;
-        pin_core(0);
-        Pool pool(threads);
         for (int cnt : counts) {
-            double t = token_pass(m, cards, 10, nullptr, cnt, &pool);
-            std::printf("one token's weights on %d cards with %d of its %d routed experts (%.0f%%) on the CPU (%d threads) at the same time, the CPU a 4th member "
-                        "of each FFN all-reduce: %.2f ms, %.1f tok/s\n", cards, cnt, a.n_used * layers, 100.0 * cnt / (a.n_used * layers), threads, t, 1000.0 / t);
+            std::string how;
+            double t = hybrid_token(m, cards, cnt, &how);
+            std::printf("one token's weights on %d cards with %d of its %d routed experts (%.0f%%) on the CPU (%s) at the same time, the CPU a 4th member "
+                        "of each FFN all-reduce: %.2f ms, %.1f tok/s\n", cards, cnt, a.n_used * layers, 100.0 * cnt / (a.n_used * layers), how.c_str(), t, 1000.0 / t);
         }
     }
     return 0;
@@ -1577,36 +1613,11 @@ int main(int argc, char** argv) {
             counts.clear();
             for (const char* q = e; *q;) { counts.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
         }
-        // 10 threads: measured best with the socket-1 copies (6 to 14 tried; 12 was best reading in place on socket 0)
-        const int threads = std::getenv("AE_CPU_THREADS") ? std::atoi(std::getenv("AE_CPU_THREADS")) : 10;
-        // AE_NUMA=1: one pool a socket, each half the threads, each expert's rows half in each socket's memory (measured
-        // slower for 5-15% of the experts on the CPU, the per-layer barriers doubling; faster only at 27%)
-        const bool numa = std::getenv("AE_NUMA") != nullptr;
-        pin_core(0);
-        Pool pool(numa || !std::getenv("AE_IN_PLACE") ? 1 : threads);
-        std::vector<int> c0, c1;
-        for (int i = 0; i < threads / 2; ++i) { c0.push_back(3 + i); c1.push_back(17 + i); }
-        std::unique_ptr<SockPool> s0, s1;
-        // default: one pool on socket 1 (cores 17+, the CPU member on 16), every CPU expert copied whole into socket 1's
-        // memory (measured best: 32 experts 10.2 ms against 10.3-10.9 in place on socket 0; 86: 11.7 against 14.5).
-        // AE_IN_PLACE=1: the pool on socket 0 reading the mapped file in place.
-        const bool local = !numa && !std::getenv("AE_IN_PLACE");
-        if (local) setenv("AE_PIN_BASE", "14", 0);
-        if (numa) { s0 = std::make_unique<SockPool>(c0); s1 = std::make_unique<SockPool>(c1); }
-        if (local) {
-            const int base = std::getenv("AE_PIN_BASE") ? std::atoi(std::getenv("AE_PIN_BASE")) : 0;
-            std::vector<int> cl;
-            for (int i = 0; i < threads; ++i) cl.push_back(base + 3 + i);
-            s0 = std::make_unique<SockPool>(cl);
-        }
         for (int cnt : counts) {
-            if (cnt > 0 && !numa && !local) {
-                double alone = cpu_experts(m, cnt, pool, true, layers, nullptr);
-                std::printf("%d experts on the CPU alone, layer by layer (no cards running): %.2f ms\n", cnt, alone);
-            }
-            double t = token_pass(m, cards, 10, nullptr, cnt, &pool, s0.get(), s1.get());
-            std::printf("%d of %d routed experts (%.0f%%) on the CPU (%d threads%s): %.2f ms, %.1f tok/s\n", cnt, a.n_used * layers,
-                        100.0 * cnt / (a.n_used * layers), threads, numa ? ", half a socket, each expert split over both" : local ? ", socket 1, experts copied into its memory" : ", socket 0, in place", t, 1000.0 / t);
+            std::string how;
+            double t = hybrid_token(m, cards, cnt, &how);
+            std::printf("%d of %d routed experts (%.0f%%) on the CPU (%s): %.2f ms, %.1f tok/s\n", cnt, a.n_used * layers,
+                        100.0 * cnt / (a.n_used * layers), how.c_str(), t, 1000.0 / t);
         }
         return 0;
     }

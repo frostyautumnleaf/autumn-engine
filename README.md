@@ -116,7 +116,8 @@ where the file's pages sit matters; copying half of every expert's rows into eac
 on each (`AE_NUMA=1`) was worse at 5 to 15% (10.97 and 13.46 ms for 16 and 32 experts), the per-layer barriers
 doubling, and better only at 27% (13.40 ms). One pool on socket 1 with whole copies of its experts in socket 1's memory (the default now) was best of all: one set of barriers, every read local. The CPU member is on the critical path: a layer's CPU experts can only
 start once the layer's input exists, and they must finish before its FFN all-reduce. The CPU alone reads the experts
-at 55 to 60 GB/s in one batch. (The `bench` command's hybrid lines still use the older in-place pool.)
+at 55 to 60 GB/s in one batch. `bench` and `hybrid` choose the CPU layout the same way: one pool on socket 1 with local copies up to 40% of
+a token's experts, a pool on each socket above that.
 
 What these say, and what they do not:
 
@@ -145,8 +146,10 @@ What these say, and what they do not:
     ./autumn-engine attn    <model.gguf> 256000   # attention alone at that many positions
     ./autumn-engine prof    <model.gguf>          # every matrix of two layers at its one-third slice: us and GB/s
     ./autumn-engine bench   <model.gguf> 256000
-    ./autumn-engine hybrid  <model.gguf>          # cards and CPU at once; AE_CPU_EXPERTS=86,48,16 AE_CPU_THREADS=10
-                                                  # AE_IN_PLACE=1 (read the file on socket 0), AE_NUMA=1, AE_CPU_TRACE=1
+    ./autumn-engine hybrid  <model.gguf>          # cards and CPU at once; AE_CPU_EXPERTS=86,48,16 AE_CPU_THREADS=n
+                                                  # layout chosen by the CPU's share (one socket up to 40%, both above);
+                                                  # AE_LOCAL=1 / AE_NUMA=1 / AE_IN_PLACE=1 force one; AE_CPU_TRACE=1,
+                                                  # AE_CPU_VERIFY=1 (the copies against the file, bit for bit)
 
 Give the first shard of a split model; the others are found by name.
 
