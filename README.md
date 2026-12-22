@@ -52,20 +52,21 @@ shares.
 
 | | one card | three cards |
 |---|---|---|
-| all-reduce of 2048 floats | | 9.0 us (one kernel; 22 us as two) |
-| one token's weights (4.74 GiB: all dense matrices, 8 experts a layer, head) | 17.29 ms (295 GB/s) | 8.16 ms (624 GB/s), **2.12x** |
-| the same as a tokens-per-second ceiling | 57.8 tok/s | **122.5 tok/s** |
-| of which GEMVs alone / all-reduces alone | | 7.27 / 0.78 ms (before the split GEMV below) |
-| attention of all 10 attention layers at 256,000 positions, fp16 KV | 20.07 ms (layers on their own cards, in turn) | **8.49 ms** (each card a third of the positions) |
+| all-reduce of 2048 floats | | 9.1 us (one kernel; 22 us as two) |
+| one token's weights (4.74 GiB: all dense matrices, 8 experts a layer, head) | 17.33 ms (294 GB/s) | 8.04 ms (634 GB/s), **2.16x** (7.89 ms in `hybrid`) |
+| the same as a tokens-per-second ceiling | 57.7 tok/s | **124 to 127 tok/s** |
+| attention of all 10 attention layers at 256,000 positions, fp16 KV | 19.14 ms (layers on their own cards, in turn) | **8.45 ms** (each card a third of the positions) |
 
-**Qwen3.8-Flash-Next-UD-Q6_K_XL** (48 layers, width 2560, 512 experts top 10, Q6_K experts):
+**Qwen3.8-Flash-Next-UD-Q6_K_XL** (48 layers, width 2560, 512 experts top 10, Q6_K gate/up and Q8_0 down experts):
 
 | | one card | three cards |
 |---|---|---|
-| all-reduce of 2560 floats | | 10.8 us |
-| one token's weights (6.46 GiB) | 27.35 ms (254 GB/s) | 13.29 ms (522 GB/s), **2.06x** |
-| the same as a tokens-per-second ceiling | 36.6 tok/s | 75.2 tok/s |
-| attention of all 12 attention layers at 256,000 positions, fp16 KV | 35.65 ms | 14.75 ms |
+| all-reduce of 2560 floats | | 10.9 us |
+| one token's weights (6.46 GiB) | 26.71 ms (260 GB/s) | 12.98 ms (535 GB/s), **2.06x** (12.93 ms in `hybrid`) |
+| the same as a tokens-per-second ceiling | 37.4 tok/s | 77 tok/s |
+| attention of all 12 attention layers at 256,000 positions, fp16 KV | 33.02 ms | 14.79 ms |
+
+(Final run of `bench` and `hybrid` on both models, 09:00, after every change below; `check` passes on both.)
 
 Kernel work that got here (each step checked against the CPU, and timed): more rows a warp (input loaded once per
 block for up to 64 rows); a one-kernel all-reduce (22 to 9 us); a split-over-columns GEMV for matrices with few row
@@ -74,11 +75,11 @@ blocks or 4096+ columns, whose last block adds the parts in a fixed order (Swift
 Q6_K re-laid into aligned arrays and its 6-bit values converted four a word through the exact float bias of 2^23
 (the experts 190 to 244 GB/s). Tried and dropped: one warp doing an expert's gate and up together (slower: half the
 reads in flight); the float-bias conversion in Q8_0 (slightly slower); folding SiLU and the expert sum into other
-kernels (no change; kept, as it is fewer kernels).
+kernels (no change; kept, as it is fewer kernels). Last: matrices that read the same input in the model (an expert's gate and up, the shared expert's gate and up, attention K and V) as one launch, the upper half of the grid taking the second matrix: Swift 8.22 to 7.99 ms, Qwen3.8 13.20 to 12.90 ms (`AE_NO_PAIR=1` turns it off).
 
 Attention kernel: the first version (one full warp reduction per head) read the 256K cache at 218 GB/s (8 heads per KV
 head) and 119 GB/s (12); the lean one (two head groups, reduce-scatter of the scores) reads it at 259 and 174 GB/s,
-and 260 and 188 GB/s once each warp loads the next key while working on the current one.
+and 268 and 187 GB/s once each warp loads the next key while working on the current one.
 Head groups of 2 or 8 (Swift) and 3 or 12 (Qwen3.8) were slower; `AE_ATT=1` and `AE_HG=n` select the others.
 
 **Routed experts that do not fit on the cards** (Swift Q8). The plan leaves 10% of the experts in RAM at a short
@@ -90,20 +91,20 @@ file in place: `AE_CPU_VERIFY=1`, 0 of 176,128 outputs differ). Two runs each:
 
 | routed experts a token on the CPU (of 320) | one token's weights, cards and CPU at once | vs Strata's 38 tok/s | before (12 threads on socket 0, file read in place) |
 |---|---|---|---|
-| 0 | 8.04 ms, 124 tok/s | 3.3x | 8.15 ms |
-| 16 (5%) | 8.61 to 8.70 ms, 115 tok/s | 3.0x | 9.4 to 9.5 ms |
-| 32 (10%, the short-context plan if every expert were equally likely) | 9.26 to 9.47 ms, 106 to 108 tok/s | 2.8x | 10.3 to 10.9 ms |
-| 48 (15%) | 9.91 to 10.26 ms, 97 to 101 tok/s | 2.6x | 11.3 to 12.1 ms |
-| 86 (27%, the 256K plan, same assumption) | 11.58 to 11.72 ms, 85 to 86 tok/s | 2.3x | 14.5 ms |
+| 0 | 7.89 ms, 127 tok/s | 3.3x | 8.15 ms |
+| 16 (5%) | 8.56 ms, 117 tok/s | 3.1x | 9.4 to 9.5 ms |
+| 32 (10%, the short-context plan if every expert were equally likely) | 9.37 to 9.40 ms, 107 tok/s | 2.8x | 10.3 to 10.9 ms |
+| 48 (15%) | 10.11 to 10.12 ms, 99 tok/s | 2.6x | 11.3 to 12.1 ms |
+| 86 (27%, the 256K plan, same assumption) | 11.37 to 11.40 ms, 88 tok/s | 2.3x | 14.5 ms |
 
-Qwen3.8-Flash-Next's experts do not fit: 79% of a token's 480 routed experts would come from RAM at 256K (about
-1.7 GB a token: Q6_K gate and up, Q8_0 down, the layer's own types, run by the AVX2 Q6_K and Q8_0 kernels). One socket
-is not enough there; with each expert's rows split over both sockets' memory and a pool on each (`AE_NUMA=1`, 20
-threads) the whole token, cards and CPU together, takes **27.4 ms (36.5 tok/s)** (24 threads: 28.4 ms). With 15% or
-10% from RAM (one pool on socket 1, 10 threads) it is 16.5 or 16.3 ms (61 tok/s). On this PC that model is bound by
-RAM bandwidth and the CPU's Q6_K unpacking whatever the engine. The first Q6_K kernel (8 values a step) took 31.9 ms
-at 79%; putting the six-bit values together 32 at a time in byte lanes made it 27.4. No Strata figure for this model
-was measured.
+Qwen3.8-Flash-Next's experts do not fit: 79% of a token's 480 routed experts would come from RAM at 256K (1.7 GB
+a token: Q6_K gate and up, Q8_0 down, the layer's own types, run by the AVX2 Q6_K and Q8_0 kernels). One socket is
+not enough there; with each expert's rows split over both sockets' memory and a pool on each (20 threads, chosen
+automatically above 40%) the whole token, cards and CPU together, takes **27.5 to 27.7 ms (36 tok/s)**. With 15% or
+10% from RAM (one pool on socket 1, 10 threads) it is 16.4 to 16.5 or 15.7 to 16.1 ms (61 to 64 tok/s). On this PC
+that model is bound by RAM bandwidth and the CPU's Q6_K unpacking whatever the engine. The first Q6_K kernel (8 values
+a step) took 31.9 ms at 79%; putting the six-bit values together 32 at a time in byte lanes made it 27.4. No Strata
+figure for this model was measured.
 
 How the CPU side was tuned (the same runs, other settings): 14 to 32 threads were much worse (16 experts: 12.7 to 15
 ms; 86: 15 to 31 ms, very noisy), because every layer waits on a barrier of all the pool's threads; 2 to 4 threads
@@ -121,8 +122,8 @@ a token's experts, a pool on each socket above that.
 
 What these say, and what they do not:
 
-- **Against Strata's 38 tok/s.** The weight reads of a Swift Q8 token, cards and CPU together, take 8.6 to 11.7 ms
-  depending on how many routed experts miss the cards (5% to 27%): 85 to 116 tok/s, 2.3 to 3.0 times Strata. At a
+- **Against Strata's 38 tok/s.** The weight reads of a Swift Q8 token, cards and CPU together, take 8.6 to 11.4 ms
+  depending on how many routed experts miss the cards (5% to 27%): 88 to 117 tok/s, 2.3 to 3.1 times Strata. At a
   short context, where the plan keeps 90% of the experts on the cards, it is about 107 tok/s (2.8x) even if every
   expert is equally likely to be chosen. These are ceilings for the weight reads alone: the layer math (not written)
   and sampling add time on top, while Strata's 38 tok/s is a whole token with its Loop adapter on. So no end-to-end
