@@ -240,11 +240,11 @@ static void release(DevMat& m) { if (m.w) { cudaSetDevice(m.dev); cudaFree(m.w);
 // rows a warp: as many as keep at least ~6 blocks an SM (28 SMs), up to 8.  AE_RPW=n fixes it (for the benches).
 static int g_rpw_fixed = std::getenv("AE_RPW") ? std::atoi(std::getenv("AE_RPW")) : 0;
 static void gemv(const DevMat& m, const float* x, float* y, int items, const int* ids, int x_stride, int y_stride, cudaStream_t s,
-                 const float* x2 = nullptr) {
+                 const float* x2 = nullptr, float xsilu = 0.f) {
     // few row blocks and a wide input: split the columns so the 28 SMs have work (at least ~112 blocks)
     const int64_t row_blocks = (m.rows + GEMV_WARPS - 1) / GEMV_WARPS;
     // (measured: it pays below 16 row blocks, or from 4096 columns; 2048-2560 columns with 22-27 row blocks were slower)
-    if (!g_no_splitk && items == 1 && !ids && !x2 && m.cols >= 1024 && m.cols % 256 == 0 && row_blocks < 56 &&
+    if (!g_no_splitk && items == 1 && !ids && !x2 && xsilu == 0.f && m.cols >= 1024 && m.cols % 256 == 0 && row_blocks < 56 &&
         (row_blocks < 16 || m.cols >= 4096) && g_part[m.dev]) {
         int S = (int) std::min<int64_t>(32, (112 + row_blocks - 1) / row_blocks);
         int clen = (int) ((m.cols / S + 255) / 256 * 256);
@@ -270,10 +270,10 @@ static void gemv(const DevMat& m, const float* x, float* y, int items, const int
     size_t smem = (size_t) m.cols * 4;
     const int R = (int) m.rows, Cc = (int) m.cols, B = (int) m.row_bytes;
     switch (m.type) {
-        case W_F32: gemv<W_F32><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2); break;
-        case W_BF16: gemv<W_BF16><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2); break;
-        case W_Q8: gemv<W_Q8><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2); break;
-        case W_Q6K: gemv<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2); break;
+        case W_F32: gemv<W_F32><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2, nullptr, nullptr, nullptr, xsilu); break;
+        case W_BF16: gemv<W_BF16><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2, nullptr, nullptr, nullptr, xsilu); break;
+        case W_Q8: gemv<W_Q8><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2, nullptr, nullptr, nullptr, xsilu); break;
+        case W_Q6K: gemv<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, y, y_stride, R, Cc, B, rpw, x2, nullptr, nullptr, nullptr, xsilu); break;
     }
 }
 
@@ -687,10 +687,13 @@ static std::vector<double> card_speeds(bool print) {
     return gbs;
 }
 
-static double allreduce_latency(int cards, int n, int iters, bool fused) {
+static double allreduce_latency(int cards, int n, int iters, bool fused, bool ll = false) {
     ArShared* sh = nullptr;
     CK(cudaHostAlloc(&sh, sizeof(ArShared), cudaHostAllocMapped | cudaHostAllocPortable));
     std::memset((void*) sh, 0, sizeof(ArShared));
+    ArLL* shl = nullptr;
+    CK(cudaHostAlloc(&shl, sizeof(ArLL), cudaHostAllocMapped | cudaHostAllocPortable));
+    std::memset((void*) shl, 0, sizeof(ArLL));
     std::vector<cudaStream_t> s(cards);
     std::vector<float*> x(cards);
     std::vector<int*> ep(cards);
@@ -703,7 +706,8 @@ static double allreduce_latency(int cards, int n, int iters, bool fused) {
         cudaGraph_t g;
         CK(cudaStreamBeginCapture(s[c], cudaStreamCaptureModeThreadLocal));
         for (int r = 0; r < 100; ++r) {
-            if (fused) ar_fused<<<1, 512, 0, s[c]>>>(x[c], sh, c, cards, n, ep[c], x[c]);
+            if (ll) ar_ll<<<1, 512, 0, s[c]>>>(x[c], shl, c, cards, n, ep[c], x[c]);
+            else if (fused) ar_fused<<<1, 512, 0, s[c]>>>(x[c], sh, c, cards, n, ep[c], x[c]);
             else {
                 ar_publish<<<1, 256, 0, s[c]>>>(x[c], sh, c, n, ep[c]);
                 ar_gather<<<1, 256, 0, s[c]>>>(x[c], sh, cards, n, ep[c]);
@@ -722,6 +726,7 @@ static double allreduce_latency(int cards, int n, int iters, bool fused) {
     double us = (now_ms() - t0) * 1000.0 / (iters * 100.0);
     for (int c = 0; c < cards; ++c) { CK(cudaSetDevice(c)); cudaFree(x[c]); cudaFree(ep[c]); cudaGraphExecDestroy(exec[c]); cudaStreamDestroy(s[c]); }
     cudaFreeHost(sh);
+    cudaFreeHost(shl);
     return us;
 }
 
@@ -1638,13 +1643,167 @@ static void prof(const Model& m) {
     cudaFree(x); cudaFree(y); cudaFree(ids); cudaStreamDestroy(st);
 }
 
+#include "engine.cuh"
+
+// ---- text generation ----------------------------------------------------------------------------------------------
+
+static std::string read_file(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) { std::fprintf(stderr, "cannot read %s\n", p.c_str()); std::exit(1); }
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+// `run`: generate from a prompt (chat-wrapped unless --raw).  Options:
+//   -p TEXT | -f FILE   the prompt          --raw            use it as is (no chat template)
+//   -n N                tokens to generate  --effort E       off|low|high|xhigh (chat only; default off)
+//   --temp T --top-k K --top-p P --seed S   sampling (default greedy)
+//   -c N                context size        --top N          print the N most likely tokens at each step
+//   --profile FILE      a Strata expert profile (STRP) to place the experts by, when the engine has none of its own
+//   --ids "1 2 3"       the prompt as token ids     --force "4 5"   feed these tokens as the continuation (no sampling)
+//   --dump FILE         the top 8 tokens and probabilities of each step, as JSON lines
+static std::vector<int> parse_ids(const std::string& s) {
+    std::vector<int> v;
+    for (const char* p = s.c_str(); *p;) {
+        while (*p && !(*p >= '0' && *p <= '9')) ++p;
+        if (!*p) break;
+        v.push_back((int) std::strtol(p, const_cast<char**>(&p), 10));
+    }
+    return v;
+}
+
+static int run(const Model& m, int argc, char** argv) {
+    std::string prompt, effort = "off", strata_profile, dump_path;
+    bool raw = false;
+    int n_gen = 128, ctx = 8192, show_top = 0;
+    std::vector<int> given_ids, forced;
+    eng::Sampler smp;
+    for (int i = 3; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); } return argv[++i]; };
+        if (a == "-p") prompt = next();
+        else if (a == "-f") prompt = read_file(next());
+        else if (a == "--raw") raw = true;
+        else if (a == "-n") n_gen = std::atoi(next().c_str());
+        else if (a == "-c") ctx = std::atoi(next().c_str());
+        else if (a == "--effort") effort = next();
+        else if (a == "--temp") smp.temp = (float) std::atof(next().c_str());
+        else if (a == "--top-k") smp.top_k = std::atoi(next().c_str());
+        else if (a == "--top-p") smp.top_p = (float) std::atof(next().c_str());
+        else if (a == "--seed") smp.rng.seed(std::strtoull(next().c_str(), nullptr, 10));
+        else if (a == "--top") show_top = std::atoi(next().c_str());
+        else if (a == "--profile") strata_profile = next();
+        else if (a == "--ids") given_ids = parse_ids(next());
+        else if (a == "--force") forced = parse_ids(next());
+        else if (a == "--dump") dump_path = next();
+        else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
+    }
+    Tokenizer tok(m);
+    std::string text = prompt;
+    // the Qwen4 format (an effort system turn, <think></think> with no padding) or the Qwen3.5/3.8 one, by the model's template
+    const bool qwen4_chat = m.s("tokenizer.chat_template").find("Reasoning effort") != std::string::npos;
+    if (!raw && qwen4_chat)
+        text = "<|im_start|>system\nReasoning effort is set to " + effort + ".<|im_end|>\n<|im_start|>user\n" + prompt +
+               "<|im_end|>\n<|im_start|>assistant\n<think>" + (effort == "off" ? "</think>" : "");
+    else if (!raw)
+        text = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n" + (effort == "off" ? "<think>\n\n</think>\n\n" : "<think>\n");
+    std::vector<int> ids = given_ids.empty() ? tok.encode(text) : given_ids;
+    if (!forced.empty()) n_gen = (int) forced.size();
+    FILE* dump = dump_path.empty() ? nullptr : std::fopen(dump_path.c_str(), "w");
+    if (ids.empty()) { std::fprintf(stderr, "empty prompt\n"); return 2; }
+    std::fprintf(stderr, "prompt: %zu tokens\n", ids.size());
+    eng::Engine e(m, ctx);
+    if (!strata_profile.empty()) e.strata_profile = strata_profile;
+    e.load();
+    const int eos = tok.eos, im_end = tok.id_of("<|im_end|>"), eot = tok.id_of("<|endoftext|>");
+    // AE_START_POS=n: timing only, the prompt is placed at position n over an empty cache (the attention and the indexer
+    // then read n positions' worth of cache: the decode speed deep into a long context, without the prefill)
+    if (const char* sp = std::getenv("AE_START_POS")) {
+        e.pos = std::min(std::atoi(sp), ctx - (int) ids.size() - n_gen - 1);
+        e.history.assign(e.pos, eos);
+        std::fprintf(stderr, "timing only: starting at position %d over an empty cache\n", e.pos);
+    }
+    const double t0 = now_ms();
+    for (size_t i = 0; i + 1 < ids.size(); ++i) e.step(ids[i], false);
+    e.step(ids.back(), true);
+    const double t1 = now_ms();
+    std::fprintf(stderr, "prefill: %zu tokens in %.0f ms (%.1f tok/s)\n", ids.size(), t1 - t0, ids.size() * 1000.0 / (t1 - t0));
+    std::string out;
+    int produced = 0;
+    double t_first = 0;
+    std::vector<int> gen;
+    for (; produced < n_gen; ++produced) {
+        if (dump) {
+            std::vector<std::pair<float, int>> v;
+            for (int i = 0; i < e.h.vocab; ++i) v.push_back({e.logits_h[i], i});
+            std::partial_sort(v.begin(), v.begin() + 8, v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            double mx = v[0].first, sum = 0;
+            for (int i = 0; i < e.h.vocab; ++i) sum += std::exp((double) e.logits_h[i] - mx);
+            std::fprintf(dump, "{\"step\": %d, \"top\": [", produced);
+            for (int j = 0; j < 8; ++j) std::fprintf(dump, "%s[%d, %.6g]", j ? ", " : "", v[j].second, std::exp((double) v[j].first - mx) / sum);
+            std::fprintf(dump, "]}\n");
+        }
+        if (show_top > 0) {
+            std::vector<std::pair<float, int>> v;
+            for (int i = 0; i < e.h.vocab; ++i) v.push_back({e.logits_h[i], i});
+            std::partial_sort(v.begin(), v.begin() + show_top, v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            double mx = v[0].first, sum = 0;
+            for (int i = 0; i < e.h.vocab; ++i) sum += std::exp((double) e.logits_h[i] - mx);
+            std::fprintf(stderr, "[%d]", produced);
+            for (int j = 0; j < show_top; ++j) {
+                std::string p = v[j].second < tok.n_vocab() ? tok.piece(v[j].second) : "?";
+                for (auto& ch : p) if (ch == '\n') ch = ' ';
+                std::fprintf(stderr, " %d:'%s':%.4f", v[j].second, p.c_str(), std::exp((double) v[j].first - mx) / sum);
+            }
+            std::fprintf(stderr, "\n");
+        }
+        const int t = forced.empty() ? smp(e.logits_h, e.h.vocab) : forced[produced];
+        gen.push_back(t);
+        if (forced.empty() && (t == eos || t == im_end || t == eot)) break;
+        const std::string piece = tok.piece(t);
+        std::fwrite(piece.data(), 1, piece.size(), stdout);
+        std::fflush(stdout);
+        if (produced == 0) t_first = now_ms();
+        if (produced + 1 < n_gen) e.step(t, true);
+    }
+    const double t2 = now_ms();
+    if (dump) std::fclose(dump);
+    std::printf("\n");
+    std::string idl;
+    for (int t : gen) idl += std::to_string(t) + " ";
+    std::fprintf(stderr, "tokens: %s\n", idl.c_str());
+    if (produced > 1)
+        std::fprintf(stderr, "generated %d tokens: %.1f tok/s (after the first)\n", produced, (produced - 1) * 1000.0 / (t2 - t_first));
+    std::fprintf(stderr, "routed experts computed on the CPU: %.1f%%\n", e.picks ? 100.0 * e.cpu_picks / e.picks : 0.0);
+    if (e.cpu_calls)
+        std::fprintf(stderr, "CPU member: %lld layer calls, %.1f us each, %lld experts (%.1f us an expert)\n", e.cpu_calls,
+                     1000.0 * e.cpu_ms / e.cpu_calls, e.cpu_experts_done, e.cpu_experts_done ? 1000.0 * e.cpu_ms / e.cpu_experts_done : 0.0);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: autumn-engine inspect|plan|check|attn|bench <model.gguf> [context]\n");
+        std::fprintf(stderr, "usage: autumn-engine run <model.gguf> -p TEXT [options]   (see run() in main.cu)\n"
+                             "       autumn-engine tokenize <model.gguf> TEXT\n"
+                             "       autumn-engine inspect|plan|check|attn|bench <model.gguf> [context]\n");
         return 2;
     }
     std::string cmd = argv[1];
     Model m(argv[2]);
+    if (cmd == "run") return run(m, argc, argv);
+    if (cmd == "arbench") {   // all-reduce latency over the 3 cards: flag-and-fence form vs the LL form
+        const int cards = std::min(n_cards(), 3);
+        for (int n : {2048, 2560, 9856, 13952})
+            std::printf("n=%5d floats: fused %.1f us, LL %.1f us\n", n, allreduce_latency(cards, n, 20, true), allreduce_latency(cards, n, 20, true, true));
+        return 0;
+    }
+    if (cmd == "tokenize") {
+        Tokenizer tok(m);
+        std::string text = argc > 3 ? argv[3] : "";
+        if (argc > 4 && std::string(argv[3]) == "-f") text = read_file(argv[4]);
+        for (int t : tok.encode(text)) std::printf("%d ", t);
+        std::printf("\n");
+        return 0;
+    }
     double ctx = argc > 3 ? std::atof(argv[3]) : 262144.0;
     if (m.arch != "qwen4exp") std::printf("note: %s is not qwen4exp; only the Qwen4 family is supported\n", m.arch.c_str());
     if (cmd == "inspect") { inspect(m); return 0; }

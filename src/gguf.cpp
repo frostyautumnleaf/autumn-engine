@@ -1,5 +1,6 @@
 #include "gguf.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -7,7 +8,9 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace ae {
 
@@ -104,6 +107,45 @@ Model::~Model() {
         if (m.base) munmap(m.base, m.size);
         if (m.fd >= 0) close(m.fd);
     }
+}
+
+void Model::release(const Tensor& t, bool drop) const { release_bytes(t, 0, t.nbytes, drop); }
+
+void Model::release_bytes(const Tensor& t, size_t off, size_t len, bool drop) const {
+    if (t.shard < 0 || t.shard >= (int) maps_.size()) return;
+    const Map& m = maps_[t.shard];
+    const size_t page = 4096;
+    const uint8_t* base = (const uint8_t*) m.base;
+    // only whole pages inside the range: a neighbour's bytes on a shared page stay
+    size_t a = (size_t) (t.data - base) + off, b = a + len;
+    a = (a + page - 1) / page * page;
+    b = b / page * page;
+    if (b <= a) return;
+    // unmapped from this process; with `drop` also out of the page cache (the next start reads them from the disk)
+    madvise((void*) (base + a), b - a, MADV_DONTNEED);
+    if (drop) posix_fadvise(m.fd, (off_t) a, (off_t) (b - a), POSIX_FADV_DONTNEED);
+}
+
+bool Model::keep_resident(const Tensor& t, bool pin) const {
+    if (t.shard < 0 || t.shard >= (int) maps_.size()) return false;
+    const Map& m = maps_[t.shard];
+    const size_t page = 4096;
+    const uint8_t* base = (const uint8_t*) m.base;
+    const size_t a = (size_t) (t.data - base) / page * page;
+    const size_t b = std::min(m.size, ((size_t) (t.data - base) + t.nbytes + page - 1) / page * page);
+    madvise((void*) (base + a), b - a, MADV_WILLNEED);
+    // touch every page from 16 threads, each a contiguous stretch (the readahead keeps each stretch sequential)
+    const int T = 16;
+    std::vector<std::thread> th;
+    for (int k = 0; k < T; ++k)
+        th.emplace_back([=]() {
+            const size_t s0 = a + (b - a) / page * k / T * page, s1 = a + (b - a) / page * (k + 1) / T * page;
+            volatile uint8_t sink = 0;
+            for (size_t o = s0; o < s1; o += page) sink = sink + base[o];
+            (void) sink;
+        });
+    for (auto& x : th) x.join();
+    return !pin || mlock((const void*) (base + a), b - a) == 0;
 }
 
 void Model::read_shard(const std::string& path, int shard) {

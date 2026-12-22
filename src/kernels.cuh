@@ -176,7 +176,8 @@ template <int T>
 __global__ void gemv(const uint8_t* __restrict__ w, const __half* __restrict__ d, size_t w_stride, size_t d_stride,
                      const int* __restrict__ ids, const float* __restrict__ x, int x_stride, float* __restrict__ y,
                      int y_stride, int rows, int cols, int row_bytes, int rpw, const float* __restrict__ x2 = nullptr,
-                     const uint8_t* __restrict__ wb = nullptr, const __half* __restrict__ db = nullptr, float* __restrict__ yb = nullptr) {
+                     const uint8_t* __restrict__ wb = nullptr, const __half* __restrict__ db = nullptr, float* __restrict__ yb = nullptr,
+                     float xsilu = 0.f) {
     extern __shared__ float xs[];
     // wb: a second matrix of the same shape and type on the same input, launched together (blocks of the upper half
     // of grid.y take it)
@@ -186,13 +187,22 @@ __global__ void gemv(const uint8_t* __restrict__ w, const __half* __restrict__ d
         if (item >= half) { item -= half; w = wb; d = db; y = yb; }
     }
     const int m = ids ? ids[item] : item;
+    if (m < 0) return;   // an item this card does not hold (an expert placed elsewhere)
     const float4* xi = reinterpret_cast<const float4*>(x + (size_t) item * x_stride);
     if (x2) {
         const float4* ui = reinterpret_cast<const float4*>(x2 + (size_t) item * x_stride);
         for (int k = threadIdx.x; k < cols / 4; k += blockDim.x) {
             float4 g = xi[k], u = ui[k];
-            reinterpret_cast<float4*>(xs)[k] = make_float4(g.x / (1.f + __expf(-g.x)) * u.x, g.y / (1.f + __expf(-g.y)) * u.y,
-                                                           g.z / (1.f + __expf(-g.z)) * u.z, g.w / (1.f + __expf(-g.w)) * u.w);
+            reinterpret_cast<float4*>(xs)[k] = make_float4(g.x / (1.f + expf(-g.x)) * u.x, g.y / (1.f + expf(-g.y)) * u.y,
+                                                           g.z / (1.f + expf(-g.z)) * u.z, g.w / (1.f + expf(-g.w)) * u.w);
+        }
+    } else if (xsilu != 0.f) {
+        // the input is silu(x * xsilu) (a hyper-connection's low-rank code, scaled by 1/HC)
+        for (int k = threadIdx.x; k < cols / 4; k += blockDim.x) {
+            float4 g = xi[k];
+            g.x *= xsilu; g.y *= xsilu; g.z *= xsilu; g.w *= xsilu;
+            reinterpret_cast<float4*>(xs)[k] = make_float4(g.x / (1.f + expf(-g.x)), g.y / (1.f + expf(-g.y)), g.z / (1.f + expf(-g.z)),
+                                                           g.w / (1.f + expf(-g.w)));
         }
     } else {
         for (int k = threadIdx.x; k < cols / 4; k += blockDim.x) reinterpret_cast<float4*>(xs)[k] = xi[k];
@@ -473,7 +483,7 @@ __global__ void attn_decode_reduce(const float* part, int chunks, int n_q, float
 // thread between the cards.  Two slots per card (by epoch parity): a card can be one all-reduce ahead of the others.
 struct ArShared {            // in mapped pinned memory
     volatile int flag[8];
-    float slot[8][2][8192];   // the largest exchange: partial attention of 24 heads x 258
+    float slot[8][2][16384];  // the largest exchange: an attention layer's projections (Qwen3.8: 13,952 floats)
 };
 
 __global__ void ar_publish(const float* local, ArShared* sh, int card, int n, int* epoch) {
@@ -505,9 +515,11 @@ __global__ void ar_gather(float* out, ArShared* sh, int cards, int n, const int*
 // and the sum runs in card order on every card, so every card gets the same bits).
 // parts != null: this card's contribution is sum_j weights[j] * parts[j*n ..] (its experts' outputs), formed here; it is
 // kept in `local` (which must then be writable scratch) so the card adds the very bits it published.
+// extra != null: one more member (the CPU, in slot `cards`) joins when *extra is nonzero
 __global__ void ar_fused(const float* local, ArShared* sh, int card, int cards, int n, int* epoch, float* out, unsigned backoff_ns = 0,
-                         const float* parts = nullptr, const float* weights = nullptr, int kparts = 0) {
+                         const float* parts = nullptr, const float* weights = nullptr, int kparts = 0, const int* extra = nullptr) {
     __shared__ int e;
+    if (extra && *extra) ++cards;
     if (threadIdx.x == 0) e = *epoch + 1;
     __syncthreads();
     float4* dst = reinterpret_cast<float4*>(sh->slot[card][e & 1]);
@@ -545,6 +557,42 @@ __global__ void ar_fused(const float* local, ArShared* sh, int card, int cards, 
     }
 }
 
+// The low-latency form (as NCCL's LL protocol): every 8-byte word of a slot is {value, epoch}, so a reader polls the
+// data itself: no system fence and no flag round trip.  An aligned 8-byte store is seen whole or not at all.  Two slots a
+// member by epoch parity, as above.  Member `cards` (when *extra) is the CPU, which writes its slot the same way.
+struct ArLL {                 // in mapped pinned memory
+    uint2 slot[8][2][16384];
+};
+
+__global__ void ar_ll(const float* local, ArLL* sh, int card, int cards, int n, int* epoch, float* out, const int* extra = nullptr) {
+    if (extra && *extra) ++cards;
+    const unsigned e = (unsigned) *epoch + 1u;
+    __syncthreads();   // every thread has read the epoch before it moves on
+    uint4* dst = reinterpret_cast<uint4*>(sh->slot[card][e & 1]);
+    const float2* src = reinterpret_cast<const float2*>(local);
+    const int n2 = n / 2;
+    for (int i = threadIdx.x; i < n2; i += blockDim.x) {
+        const float2 v = src[i];
+        dst[i] = make_uint4(__float_as_uint(v.x), e, __float_as_uint(v.y), e);
+    }
+    if (threadIdx.x == 0) *epoch = (int) e;
+    for (int i = threadIdx.x; i < n2; i += blockDim.x) {
+        float2 acc = make_float2(0.f, 0.f);
+        for (int c = 0; c < cards; ++c) {
+            float2 v;
+            if (c == card) v = src[i];
+            else {
+                const uint4* p = reinterpret_cast<const uint4*>(sh->slot[c][e & 1]) + i;
+                uint4 w = __ldcv(p);
+                while (w.y != e || w.w != e) w = __ldcv(p);
+                v = make_float2(__uint_as_float(w.x), __uint_as_float(w.z));
+            }
+            acc.x += v.x; acc.y += v.y;
+        }
+        reinterpret_cast<float2*>(out)[i] = acc;
+    }
+}
+
 // ---- attention split over the cards by position -----------------------------------------------------------------
 // Each card holds a third of every attention layer's positions.  It reduces its chunks to one unnormalised partial per
 // query head (max, sum, acc[HD]), the cards swap those through the mapped host memory, and each card combines them.
@@ -565,24 +613,26 @@ __global__ void attn_reduce_partial(const float* part, int chunks, int n_q, floa
     }
 }
 
+// every card's partial of head h fetched at once (independent cache-bypassing loads across PCIe) into shared memory,
+// then combined there
 __global__ void attn_gather_combine(ArShared* sh, int cards, int n_q, const int* epoch, float* out) {
     const int e = *epoch, h = blockIdx.x;
+    __shared__ float buf[4][ATT_HD + 2];
     if (threadIdx.x < cards) while (sh->flag[threadIdx.x] < e) { }
     __syncthreads();
     __threadfence_system();
-    float M = -1e30f;
-    for (int c = 0; c < cards; ++c) M = fmaxf(M, ((volatile float*) sh->slot[c][e & 1])[(size_t) h * (ATT_HD + 2)]);
-    float L = 0.f;
-    for (int c = 0; c < cards; ++c) {
-        volatile float* p = sh->slot[c][e & 1] + (size_t) h * (ATT_HD + 2);
-        L += p[1] * __expf(p[0] - M);
+    for (int idx = threadIdx.x; idx < cards * (ATT_HD + 2); idx += blockDim.x) {
+        const int c = idx / (ATT_HD + 2), i = idx % (ATT_HD + 2);
+        buf[c][i] = __ldcv(sh->slot[c][e & 1] + (size_t) h * (ATT_HD + 2) + i);
     }
+    __syncthreads();
+    float M = -1e30f;
+    for (int c = 0; c < cards; ++c) M = fmaxf(M, buf[c][0]);
+    float L = 0.f;
+    for (int c = 0; c < cards; ++c) L += buf[c][1] * __expf(buf[c][0] - M);
     for (int i = threadIdx.x; i < ATT_HD; i += blockDim.x) {
         float s = 0.f;
-        for (int c = 0; c < cards; ++c) {
-            volatile float* p = sh->slot[c][e & 1] + (size_t) h * (ATT_HD + 2);
-            s += p[2 + i] * __expf(p[0] - M);
-        }
+        for (int c = 0; c < cards; ++c) s += buf[c][2 + i] * __expf(buf[c][0] - M);
         out[(size_t) h * ATT_HD + i] = s / L;
     }
 }

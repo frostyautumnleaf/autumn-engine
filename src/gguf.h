@@ -52,6 +52,14 @@ public:
     double f(const std::string& key, double fallback = 0.0) const;
     std::string s(const std::string& key, const std::string& fallback = "") const;
     std::vector<int64_t> ivec(const std::string& key) const;
+    // done with this tensor's bytes (they are on a card or copied): unmap its pages from this process, and with `drop`
+    // take them out of the page cache too (a model near the size of the RAM: its cache would push other programs into
+    // swap); release_bytes does the same for a part of the tensor
+    void release(const Tensor& t, bool drop = false) const;
+    void release_bytes(const Tensor& t, size_t off, size_t len, bool drop) const;
+    // read this tensor's pages in (several threads, so the disk sees a deep queue) and, when `pin`, lock them in RAM;
+    // false if the lock was refused
+    bool keep_resident(const Tensor& t, bool pin) const;
 
     std::string arch;
     std::map<std::string, Value> kv;

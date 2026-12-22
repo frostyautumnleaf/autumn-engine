@@ -1,172 +1,185 @@
 # autumn-engine
 
-A custom C++/CUDA decode engine core for the Qwen4 family (`qwen4exp` GGUF models), built for one PC only: three
+A custom C++/CUDA inference engine for the Qwen4 family (`qwen4exp` GGUF models), built for one PC only: three
 RTX 3060 12 GB cards (sm_86, 360 GB/s each, no P2P between GeForce cards), 2 x 16-core Xeon E5-2697A v4, 184 GB RAM.
+It runs Swift-Qwen4-35B-A3B Q8 and Qwen3.8-Flash-Next Q6 end to end: tokenizer, every layer, sampling.
 
-## Status: an engine core, not yet a text generator
-
-Read this first. The engine does **not** generate text yet. What exists is the part that decides speed — loading,
-placing and reading the weights across the three cards, the fp16 KV cache and attention, and the cross-card
-reduction — each piece checked against a CPU reference on the models' own weights and timed on the remote PC.
-The Qwen4 layer math itself is not written yet, so there is no end-to-end tokens-per-second figure and no quality
-comparison. The numbers below are measured, but they are the weight-reading and attention parts of a token, not a
-whole token.
+## Status
 
 | Part | State |
 |---|---|
-| GGUF v3 reader: every shard of a split model, mmap, no ggml | done, reads both test models (912 and 1224 tensors) |
-| GEMV kernels: BF16, Q8_0 (re-laid as int8 + fp16 scales), Q6_K (re-laid into aligned arrays), F32 | done, agree with the CPU on real weights to ~1e-8 relative |
-| Batched expert GEMV (one launch for a layer's chosen experts) | done, checked on real expert weights |
-| fp16 KV cache, decode attention (GQA, head dim 256, split-K over chunks) | done, agrees with the CPU (worst error 4e-8) |
-| Attention split over the three cards by position, partials combined in-graph | done, agrees with the CPU (worst error 2e-8) |
-| All-reduce across the cards without P2P: mapped pinned host memory, one kernel inside CUDA graphs | done, 9.0 us (2048 floats) / 10.8 us (2560); every card gets the same bits |
-| Split-over-columns GEMV for few-row, wide-input matrices, parts added in a fixed order | done, agrees with the CPU |
-| One CUDA graph per card per token, no host thread between cards | done (bench) |
-| Placement plan for 3 cards at a given context, fp16 KV | done |
-| Qwen4 layer math (and so text generation): hyper-connections (4 streams), gated DeltaNet recurrence, compressed-KV attention with the lightning indexer, per-layer n-gram embeddings, router + shared-expert gate, MTP head | **not written** |
-| Tokenizer, sampling, server | **not written** |
-| Routed experts that do not fit on the cards, on the CPU: AVX2 Q8_0 kernel (float activations), pinned spinning thread pool, the CPU a 4th member of each layer's FFN all-reduce, at the same time as the cards | done and measured (bench), agrees with the reference; AVX2 Q8_0 and Q6_K kernels, each layer's own expert types |
-| Choosing which experts live on the cards (by how often they are routed) | **not written** |
+| GGUF v3 reader (every shard of a split model, mmap, no ggml) | done |
+| Tokenizer (byte-level BPE with Qwen's pre-split and `ignore_merges`), chat formats of both models | done; identical to Hugging Face `tokenizers` on 12 test strings and 4 whole files (up to 34,876 tokens) |
+| Layer math: 4 hyper-connection streams, gated DeltaNet, compressed-KV attention with the lightning indexer and its top-2048 sparse selection, per-layer n-gram embeddings, router + shared expert, output head | done; checked against llama.cpp (below) |
+| fp16 KV cache, split over the three cards by blocks of positions | done; run at 262,144 positions |
+| Routed experts that do not fit on the cards, on the CPU (AVX2 Q8_0 / Q6_K), the CPU a fourth member of each layer's FFN all-reduce | done |
+| Expert placement by a routing profile (counted while running, saved per model) | done |
+| Greedy and temperature / top-k / top-p sampling | done |
+| Prefill | **token by token** (75 to 80 tok/s on Swift): a batched prefill is not written |
+| MTP head / speculative decoding | not written |
+| Server (HTTP / OpenAI API) | not written: `run` is a command-line generator |
 
-## Reference speed
+## Speed
 
-Strata (strata-autumn-edition) on the same PC with Natter's own run file for Swift Q8
-(`~/.config/autumn_natter/engines/strata/data/q4_lite/Swift-Qwen4-35B-A3B-Q8_K_XL/run.json`: Loop adapter on,
-thinking on, fp16 KV, `--spec 2`, GPUs 2,1,0), three 500-token answers at temperature 0:
+End to end on the remote PC (prompt in, text out, sampling on the host included), Swift-Qwen4-35B-A3B Q8,
+fresh prompts, 200 tokens, temperature 0:
 
-    35.5, 40.2, 39.6 tok/s   (mean about 38 tok/s)
+| context allocated | position | decode | routed experts from the CPU | vs Strata's 38 tok/s |
+|---|---|---|---|---|
+| 4,096 | short prompt | **73.9, 75.7, 77.2, 77.2 tok/s** | 1.1 to 3.6% | **1.9x to 2.0x** |
+| 262,144 | short prompt | 66.5 tok/s | 7.0% | 1.75x |
+| 262,144 | 250,000 (timing only: an empty cache placed at that position) | 59.9 tok/s | 5.9% | 1.6x |
 
-## Measurements (remote PC, 2026-12-22)
+Prefill (token by token): 81.8 tok/s on a 34-token prompt, 75.9 tok/s on 15,782 tokens. Loading: 15 to 23 s when the
+file is in the page cache, about 105 s from the SSD at its usual 400 MB/s.
 
-`autumn-engine bench <model> 256000` and `autumn-engine attn <model> 256000`. "One card" reads every byte on one
-card, which is the time a layer split takes (each card works in turn). "Three cards" splits every matrix by rows and
-gives each card a third of each layer's experts, with two all-reduces per layer, as one CUDA graph per card. The routed
-experts are chosen at random each layer; one layer's experts stand in for all layers' (the cards cannot hold every
-layer's experts at once), so every expert is on a card in this test.
+The reference is Strata (strata-autumn-edition) with Natter's own run file for Swift Q8
+(`~/.config/autumn_natter/engines/strata/data/q4_lite/Swift-Qwen4-35B-A3B-Q8_K_XL/run.json`: Loop adapter on, thinking
+on, fp16 KV, `--spec 2`, GPUs 2,1,0): three 500-token answers at temperature 0 gave 35.5, 40.2 and 39.6 tok/s
+(mean about 38). Strata's figure includes its speculative decoding; this engine's is plain decoding, one token a step.
 
-Each card alone reads 336 GB/s in a large BF16 GEMV and 330 GB/s in Q8_0 (93% of the 3060's 360 GB/s). Card 2's
-100 W power limit (cards 0 and 1: 170 W) makes no difference to these memory-bound reads, so the cards get equal
-shares.
+With every expert on the cards (timing only, `AE_SKIP_CPU=1`) a Swift token takes 12.3 ms (81.1 tok/s): that is the
+cards' own floor at this point. The CPU member adds about 120 us an expert when the router picks one that lives in RAM.
 
-**Swift-Qwen4-35B-A3B-Q8_K_XL** (40 layers, width 2048, 256 experts top 8):
+**Qwen3.8-Flash-Next Q6** (173 GB of weights, 102 GiB of them experts: most of them must live in RAM): decode 22.9 tok/s on a code prompt (48% of the routed
+experts from the CPU), 15.1 on a Chinese one (62%: the routing profile was mostly built on English), 27.5 after a
+9,894-token prompt (70%), all with a 12,288 context; prefill 27.1 tok/s on those 9,894 tokens. The cards hold 6,052 of
+its 24,576 routed experts; the other 76.7 GiB are copied into RAM, half of every expert's rows on each socket.
+Loading reads the 173 GB file from the SSD every time (5.5 to 6.5 minutes): it does not fit in the page cache beside
+the copies.
+That model is bound by the RAM bandwidth of the two sockets (the CPU reads an expert in about 137 us). No Strata
+figure was measured for it.
 
-| | one card | three cards |
-|---|---|---|
-| all-reduce of 2048 floats | | 9.1 us (one kernel; 22 us as two) |
-| one token's weights (4.74 GiB: all dense matrices, 8 experts a layer, head) | 17.33 ms (294 GB/s) | 8.04 ms (634 GB/s), **2.16x** (7.89 ms in `hybrid`) |
-| the same as a tokens-per-second ceiling | 57.7 tok/s | **124 to 127 tok/s** |
-| attention of all 10 attention layers at 256,000 positions, fp16 KV | 19.33 ms (layers on their own cards, in turn) | **7.71 to 7.77 ms** (each card a third of the positions) |
+## Quality: checked against llama.cpp
 
-**Qwen3.8-Flash-Next-UD-Q6_K_XL** (48 layers, width 2560, 512 experts top 10, Q6_K gate/up and Q8_0 down experts):
+Teacher-forced comparison: llama.cpp (`llama-server`, `/completion` with `n_probs` 8 at temperature 0) generates a
+continuation; the engine is fed the same prompt ids and forced through the same tokens, and at every step its top 8
+probabilities are compared with llama.cpp's. `max|dp|` is the largest probability difference among the tokens in
+either top 8.
 
-| | one card | three cards |
-|---|---|---|
-| all-reduce of 2560 floats | | 10.9 us |
-| one token's weights (6.46 GiB) | 26.71 ms (260 GB/s) | 12.98 ms (535 GB/s), **2.06x** (12.93 ms in `hybrid`) |
-| the same as a tokens-per-second ceiling | 37.4 tok/s | 77 tok/s |
-| attention of all 12 attention layers at 256,000 positions, fp16 KV | 33.07 ms | **12.92 to 13.00 ms** |
+**Swift** (llama.cpp on the GPUs):
 
-(Final run of `bench` and `hybrid` on both models, 09:00, after every change below but the attention chunk size, which
-was timed at 09:11 with `attn`; `check` passes on both.)
+| prompt | steps | top-1 agrees | mean max\|dp\| | worst |
+|---|---|---|---|---|
+| p1_sky (chat, English) | 64 | 62 | 0.039 | 0.48 |
+| p2_raw (no template) | 64 | 63 | 0.013 | 0.16 |
+| p3_code | 64 | 64 | 0.011 | 0.15 |
+| p4_zh (Chinese) | 64 | 60 | 0.040 | 0.36 |
+| p5_long (15,782-token prompt: the sparse top-2048 attention path), 262,144 context | 64 | 63 | 0.025 | 0.10 |
 
-Kernel work that got here (each step checked against the CPU, and timed): more rows a warp (input loaded once per
-block for up to 64 rows); a one-kernel all-reduce (22 to 9 us); a split-over-columns GEMV for matrices with few row
-blocks or 4096+ columns, whose last block adds the parts in a fixed order (Swift's 8192-wide `hc_*_down_inject`
-7.7 to 5.1 us, Qwen3.8's 10240-wide `hc_*_inject` 6.5 to 2.4 us; the token 8.66 to 8.17 ms and 15.5 to 13.3 ms);
-Q6_K re-laid into aligned arrays and its 6-bit values converted four a word through the exact float bias of 2^23
-(the experts 190 to 244 GB/s). Tried and dropped: one warp doing an expert's gate and up together (slower: half the
-reads in flight); the float-bias conversion in Q8_0 (slightly slower); folding SiLU and the expert sum into other
-kernels (no change; kept, as it is fewer kernels). Last: matrices that read the same input in the model (an expert's gate and up, the shared expert's gate and up, attention K and V) as one launch, the upper half of the grid taking the second matrix: Swift 8.22 to 7.99 ms, Qwen3.8 13.20 to 12.90 ms (`AE_NO_PAIR=1` turns it off). Blocks of 4 or 16 warps instead of 8 were slower on both models (Swift 8.17 / 8.05 against 8.00 ms; build with `-DGEMV_WARPS_N=n` to try others). What is left on the cards: the GEMVs alone take 6.65 ms of Swift's token (the bytes at 336 GB/s would be 5.05), the all-reduces alone 0.73 ms, and waiting for the slowest card at each all-reduce about 0.5 ms.
+To tell how much of that is llama.cpp's own noise, the same prompts were run in llama.cpp on the CPU only
+(`-ngl 0`, so its GPU kernels play no part) and all three compared over the steps where the contexts agree:
 
-Attention kernel: the first version (one full warp reduction per head) read the 256K cache at 218 GB/s (8 heads per KV
-head) and 119 GB/s (12); the lean one (two head groups, reduce-scatter of the scores) reads it at 259 and 174 GB/s,
-and 268 and 187 GB/s once each warp loads the next key while working on the current one. Split over the cards, each
-card's third (85,333 positions) is now cut into chunks of 1024 rather than 256 (the chunk grows until a card has at
-most 256 blocks): Swift 8.46 to 7.71 ms, Qwen3.8 14.66 to 13.00 ms (chunks of 172 to 2048 tried). On one card the
-same rule gives chunks of 2048 at 256K: one layer reads at 272 GB/s (Swift) and 197 GB/s (Qwen3.8).
-Head groups of 2 or 8 (Swift) and 3 or 12 (Qwen3.8) were slower; `AE_ATT=1` and `AE_HG=n` select the others.
-
-**Routed experts that do not fit on the cards** (Swift Q8). The plan leaves 10% of the experts in RAM at a short
-context and 27% at 256,000 positions (the KV cache takes their room); Qwen3.8-Flash-Next's 102 GiB of experts fit only
-27% even at a short context. These run on the CPU (2 x Xeon E5-2697A v4, AVX2) at the same time as the cards, the CPU
-being a fourth member of each layer's FFN all-reduce. `autumn-engine hybrid <model>`, by default 10 threads on
-socket 1 with every CPU expert copied into socket 1's memory (the copies give bit-identical results to reading the
-file in place: `AE_CPU_VERIFY=1`, 0 of 176,128 outputs differ). Two runs each:
-
-| routed experts a token on the CPU (of 320) | one token's weights, cards and CPU at once | vs Strata's 38 tok/s | before (12 threads on socket 0, file read in place) |
+| p1_sky, 59 steps | top-1 agrees | mean max\|dp\| | worst |
 |---|---|---|---|
-| 0 | 7.89 ms, 127 tok/s | 3.3x | 8.15 ms |
-| 16 (5%) | 8.56 ms, 117 tok/s | 3.1x | 9.4 to 9.5 ms |
-| 32 (10%, the short-context plan if every expert were equally likely) | 9.37 to 9.40 ms, 107 tok/s | 2.8x | 10.3 to 10.9 ms |
-| 48 (15%) | 10.11 to 10.12 ms, 99 tok/s | 2.6x | 11.3 to 12.1 ms |
-| 86 (27%, the 256K plan, same assumption) | 11.37 to 11.40 ms, 88 tok/s | 2.3x | 14.5 ms |
+| llama.cpp GPU vs llama.cpp CPU | 58 | 0.035 | 0.46 |
+| engine vs llama.cpp GPU | 58 | 0.037 | 0.48 |
+| engine vs llama.cpp CPU | 57 | 0.024 | 0.29 |
 
-Qwen3.8-Flash-Next's experts do not fit: 79% of a token's 480 routed experts would come from RAM at 256K (1.7 GB
-a token: Q6_K gate and up, Q8_0 down, the layer's own types, run by the AVX2 Q6_K and Q8_0 kernels). One socket is
-not enough there; with each expert's rows split over both sockets' memory and a pool on each (20 threads, chosen
-automatically above 40%) the whole token, cards and CPU together, takes **27.5 to 27.7 ms (36 tok/s)**. With 15% or
-10% from RAM (one pool on socket 1, 10 threads) it is 16.4 to 16.5 or 15.7 to 16.1 ms (61 to 64 tok/s). On this PC
-that model is bound by RAM bandwidth and the CPU's Q6_K unpacking whatever the engine. The first Q6_K kernel (8 values
-a step) took 31.9 ms at 79%; putting the six-bit values together 32 at a time in byte lanes made it 27.4. No Strata
-figure for this model was measured.
+The engine is as close to llama.cpp's CPU path as llama.cpp's GPU path is (closer, on these steps): the differences
+are rounding at near-ties, not a wrong layer. (On p4_zh, 4 shared steps: llama GPU vs CPU worst 0.34, engine vs CPU
+0.036.)
 
-How the CPU side was tuned (the same runs, other settings): 14 to 32 threads were much worse (16 experts: 12.7 to 15
-ms; 86: 15 to 31 ms, very noisy), because every layer waits on a barrier of all the pool's threads; 2 to 4 threads
-were too few (86: 20 to 33 ms); alternating the two sockets was worse than socket 0 alone (16: 10.5 ms against 9.8);
-backing off the cards' polling of the CPU's flag changed nothing. Timed apart (`AE_CPU_TRACE=1`), the CPU member's own
-share of a token with 32 experts is 0.17 ms reading the cards' sum, 4.8 ms of experts and 0.15 ms publishing: the
-experts run at about 22 GB/s layer by layer, against 55 to 60 GB/s for the same work in one batch over both sockets.
-The pool on socket 1 instead of socket 0 did better (32 experts: 10.05 against 10.55 ms; 86: 12.27 against 14.72), so
-where the file's pages sit matters; copying half of every expert's rows into each socket's memory and running a pool
-on each (`AE_NUMA=1`) was worse at 5 to 15% (10.97 and 13.46 ms for 16 and 32 experts), the per-layer barriers
-doubling, and better only at 27% (13.40 ms). One pool on socket 1 with whole copies of its experts in socket 1's memory (the default now) was best of all: one set of barriers, every read local. The CPU member is on the critical path: a layer's CPU experts can only
-start once the layer's input exists, and they must finish before its FFN all-reduce. The CPU alone reads the experts
-at 55 to 60 GB/s in one batch. `bench` and `hybrid` choose the CPU layout the same way: one pool on socket 1 with local copies up to 40% of
-a token's experts, a pool on each socket above that.
+**Qwen3.8-Flash-Next** (llama.cpp with `--cpu-moe`):
 
-What these say, and what they do not:
+| prompt | steps | top-1 agrees | mean max\|dp\| | worst |
+|---|---|---|---|---|
+| q1_sky (chat, English) | 50 | 49 | 0.014 | 0.063 |
+| q2_raw (no template) | 64 | 62 | 0.017 | 0.064 |
+| q3_code | 64 | 64 | 0.007 | 0.129 |
+| q4_zh (Chinese) | 64 | 62 | 0.017 | 0.127 |
+| q5_long (9,894-token prompt: the sparse attention path) | 64 | 64 | 0.016 | 0.074 |
 
-- **Against Strata's 38 tok/s.** The weight reads of a Swift Q8 token, cards and CPU together, take 8.6 to 11.4 ms
-  depending on how many routed experts miss the cards (5% to 27%): 88 to 117 tok/s, 2.3 to 3.1 times Strata. At a
-  short context, where the plan keeps 90% of the experts on the cards, it is about 107 tok/s (2.8x) even if every
-  expert is equally likely to be chosen. These are ceilings for the weight reads alone: the layer math (not written)
-  and sampling add time on top, while Strata's 38 tok/s is a whole token with its Loop adapter on. So no end-to-end
-  2x can be claimed from this, only that the weight reads leave room for it.
-- At 256,000 positions, plain full attention over the fp16 cache costs 7.7 ms a token (Swift) and 13.0 ms (Qwen3.8)
-  split over the cards. The real model's full-attention layers keep a compressed cache (ratio 4) and attend only to
-  the indexer's top 2048 positions, so its long-context cost is far lower than this test of plain attention; that
-  path is not written. Added to the weight reads of the 256K plan (11.4 ms), plain attention would make a Swift token
-  about 19 ms (52 tok/s, 1.4x); Strata's 38 tok/s was measured on short prompts, not at 256K.
-- fp16 KV at 256,000 positions: 0.55 GiB a layer with the indexer keys (5.5 GiB for Swift's 10 attention layers,
-  6.6 GiB for Qwen3.8's 12); split by position that is under 2.2 GiB a card, beside the dense weights.
-- No quality loss is introduced by any kernel here (activations stay in float, attention accumulates in float over
-  the fp16 cache, every kernel agrees with a double-precision CPU reference to about 1e-8 relative), but with no text
-  generated, quality has not been compared end to end.
+(q1 and q2 were run before the last kernel changes, which move the router's weights by rounding only; q3 to q5 and
+every Swift row are from the final build.)
+
+## 256K context
+
+`-c 262144` allocates fp16 KV for 262,144 positions on every attention layer, split over the three cards by blocks of
+4 positions, with the indexer's keys: the cards then have room for 6,888 of Swift's 10,240 routed experts (8,645 at
+4,096), the rest run on the CPU. Checked at that size: the 15,782-token p5_long prompt agrees with llama.cpp as above,
+and decoding at position 250,000 runs at 59.9 tok/s (timing only: `AE_START_POS=250000` places the prompt there over an
+empty cache, so the attention and indexer read 250,000 positions' worth of cache). A real 256K prompt was not prefilled:
+with the token-by-token prefill that would take about 55 minutes.
+
+## RAM and the SSD
+
+The engine shares the PC with other services, so it pins (mlock) RAM only within a budget: all of the RAM but
+`AE_RAM_RESERVE_GIB` (default 56 GiB). First the CPU's copies of its experts (5 GiB for Swift at a 4K context, 10 GiB
+at 256K; Qwen3.8 much more), then the tables read every token (the token embedding and the PLE hash table: read from
+the SSD instead, a token's PLE rows cost milliseconds). Every other weight is let go of once it is on a card or copied.
+When the file and the CPU's copies together would not fit in the budget (Qwen3.8: 173 GB on disk), the engine also
+drops the file's pages from the page cache as it reads them ("lean"), so loading does not push other programs into
+swap; Swift's file stays in the cache, so the next start reads it from RAM. During the Qwen3.8 checks (76.7 GiB of
+expert copies and the 51 GiB of lookup tables pinned) the RAM available to everything else never fell below 34 GB and swap use
+moved by 0.14 GB.
+
+The SSD (a SATA drive, 94% full) normally reads about 400 MB/s; once during this work it read at 35 MB/s for about half
+an hour (a cold Swift load took 20 minutes), then recovered.
 
 ## Build and run (on the remote PC)
 
     make                                   # nvcc from /usr/local/cuda-13.5, sm_86 only
-    ./autumn-engine inspect <model.gguf>   # what the model holds, by kind of weight
-    ./autumn-engine plan    <model.gguf> 256000
-    ./autumn-engine check   <model.gguf>   # every kernel against the CPU on the model's own weights
-    ./autumn-engine attn    <model.gguf> 256000   # attention alone at that many positions
-    ./autumn-engine prof    <model.gguf>          # every matrix of two layers at its one-third slice: us and GB/s
-    ./autumn-engine bench   <model.gguf> 256000
-    ./autumn-engine hybrid  <model.gguf>          # cards and CPU at once; AE_CPU_EXPERTS=86,48,16 AE_CPU_THREADS=n
-                                                  # layout chosen by the CPU's share (one socket up to 40%, both above);
-                                                  # AE_LOCAL=1 / AE_NUMA=1 / AE_IN_PLACE=1 force one; AE_CPU_TRACE=1,
-                                                  # AE_CPU_VERIFY=1 (the copies against the file, bit for bit)
+    ./autumn-engine run <model.gguf> -p "Why is the sky blue?"           # chat format of the model, greedy
+    ./autumn-engine run <model.gguf> -f prompt.txt -n 500 -c 262144 --effort high --temp 0.7 --top-k 40 --top-p 0.95
+    ./autumn-engine tokenize <model.gguf> "some text"                   # or -f FILE
 
-Give the first shard of a split model; the others are found by name.
+`run` options: `-p TEXT` / `-f FILE` the user turn; `--raw` the text as it is, no chat format; `-n N` tokens to
+generate; `-c N` context to allocate; `--effort off|low|medium|high` (Swift: the system turn's reasoning effort, `off`
+closes the think block; Qwen3.8: `off` an empty think block, anything else thinking on); `--temp`, `--top-k`,
+`--top-p`, `--seed`; `--top N` print the top N candidates each step; `--ids "1 2 3"` give the prompt as token ids;
+`--force "4 5 6"` feed these tokens instead of sampling; `--dump FILE` each step's top 8 as JSON lines; `--profile
+FILE` start from a Strata routing profile (STRP) when the engine has none of its own yet.
 
-## Design
+The routing profile (how often each expert was picked) is kept in `~/.cache/autumn-engine/<model>.experts` and
+updated at every exit; the next start puts the most-used experts on the cards. Give the first shard of a split model;
+the others are found by name.
 
-- **No P2P.** GeForce cards cannot reach each other directly, so a reduction goes through pinned host memory mapped
-  into every card. Each card writes its slot and raises a flag; the others spin on the flags inside a kernel. The
-  whole token is then one CUDA graph per card and the host only launches it.
-- **Weights in the form the kernels read fastest.** Q8_0 is split into int8 quants and fp16 scales so a lane reads 16
-  quants in one 16-byte load; BF16 is read 8 values a load; Q6_K is split into aligned arrays (low bits, high bits,
-  scales, fp16 block scales) so a lane reads its 8 values in two 8-byte loads. Activations stay in float, so there is
-  no activation quantisation and no loss beyond the weights' own.
-- **Rows split, not layers.** A layer split leaves two of the three cards idle at any moment; splitting every matrix
-  by rows keeps all three reading at once.
+Switches for measuring: `AE_SKIP_CPU=1` (the CPU's experts left out: timing only, the output is wrong),
+`AE_START_POS=n` (timing only, as above), `AE_VRAM_MARGIN_MIB` (VRAM each card keeps free, default 600),
+`AE_CARD_WEIGHTS=a,b,c` (relative speed of the cards for the expert placement), `AE_RAM_RESERVE_GIB`, `AE_LEAN=1`,
+`AE_CPU_THREADS`.
+
+The earlier benchmark commands are still there: `inspect`, `plan <ctx>`, `check` (every kernel against a CPU
+reference on the model's own weights), `attn <ctx>`, `prof`, `bench <ctx>`, `hybrid`, and `arbench` (all-reduce
+latency).
+
+## How a token runs over the three cards
+
+One CUDA graph per card per token; the host launches the three graphs and waits. Cards talk only through pinned host
+memory mapped into every card (no P2P on GeForce cards): an all-reduce is one kernel that writes the card's part into
+its slot, raises a flag and spins on the other cards' flags.
+
+- **Residual streams and hyper-connections** (4 streams of the model width): kept whole on every card. The mixes are
+  small matrices, computed on every card (no all-reduce); the pending "combine" of a block's output into the streams
+  is fused into the next mix's RMS norm.
+- **Gated DeltaNet layers**: the projections, the convolution, the recurrent state and the output gate are split by
+  groups of key heads, so each card keeps a third of the state and needs no exchange until the output projection,
+  which is split by rows and summed by one all-reduce.
+- **Attention layers**: the projections are split by rows and gathered by one all-reduce; the KV cache is split by
+  blocks of 4 positions (block b on card b mod 3). The lightning indexer runs on every card over the pooled keys and
+  picks the top 2048 blocks; each card attends over its own share of them and the partial softmax results are
+  combined across the cards inside the graph.
+- **MoE**: the router runs on every card (same bits everywhere); each expert lives on one card or in RAM, placed by
+  the routing profile so that the most-used experts are on the cards and each card's share of the use is even. A
+  card computes its picked experts, the CPU its own (card 0 publishes the FFN input; the CPU joins the all-reduce only
+  when a token picked one of its experts), and one all-reduce sums them. The shared expert is split by rows.
+- **Output head**: split by rows; the logits are copied to the host, where the sampling runs.
+
+Weights are re-laid into the form the kernels read fastest: Q8_0 as int8 quants plus fp16 scales (16 quants per
+16-byte load), BF16 8 values a load, Q6_K as aligned arrays. Activations stay in float throughout, so there is no
+activation quantisation.
+
+An all-reduce in the low-latency form (each 8-byte word carries its own epoch, as NCCL's LL protocol, so a reader
+polls the data and needs no flag) is in `kernels.cuh` and measured by `arbench`: 6.2 against 8.3 us for 2,048 floats,
+but slower from about 10,000 floats; it is not used yet (about 0.1 ms a token to gain).
+
+## Earlier measurements of the parts (before the layer math)
+
+Each card alone reads 336 GB/s in a large BF16 GEMV and 330 GB/s in Q8_0 (93% of the 3060's 360 GB/s). One Swift
+token's weights (4.74 GiB) read in 17.33 ms on one card and 8.04 ms split over the three (2.16x). All-reduce of 2048
+floats: 9.1 us as one kernel (22 us as two). Plain attention over a 256,000-position fp16 cache: 7.7 ms a token for
+Swift's 10 attention layers split over the cards (19.3 ms on one card). Qwen3.8: one token's weights 12.98 ms on three
+cards (26.71 on one). The CPU side: one pool of 10 threads on socket 1 with the experts copied into socket 1's memory
+was best (more threads were worse: every layer waits on a barrier of the whole pool); above 40% of a token's experts
+on the CPU, each expert's rows are split over both sockets with a pool on each.

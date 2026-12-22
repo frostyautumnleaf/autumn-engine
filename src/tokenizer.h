@@ -1,0 +1,35 @@
+// autumn-engine: the Qwen byte-level BPE tokenizer, read from the GGUF (tokenizer.ggml.*).
+#pragma once
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace ae {
+
+class Model;
+
+class Tokenizer {
+public:
+    explicit Tokenizer(const Model& m);
+    // control tokens (<|im_start|>, <think>, ...) written in the text are matched as single tokens
+    std::vector<int> encode(const std::string& text) const;
+    // the bytes of one token: byte-level BPE undone for normal tokens, the text itself for control tokens
+    std::string piece(int id) const;
+    int id_of(const std::string& tok) const;   // -1 if absent
+    int eos = -1;                              // tokenizer.ggml.eos_token_id
+    int n_vocab() const { return (int) tokens_.size(); }
+    bool is_control(int id) const { return id >= 0 && id < (int) types_.size() && types_[id] == 3; }
+
+private:
+    std::vector<std::string> tokens_;
+    std::vector<int> types_;
+    std::unordered_map<std::string, int> ids_;
+    std::unordered_map<std::string, int> ranks_;          // "a b" -> merge rank
+    std::vector<std::pair<std::string, int>> specials_;   // longest first
+    std::string byte_to_utf8_[256];
+    std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
+    void bpe(const std::string& word, std::vector<int>& out) const;
+};
+
+}  // namespace ae
