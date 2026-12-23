@@ -41,12 +41,14 @@ struct Ngram {
 struct GenStats {
     long long rounds = 0, drafted = 0, accepted = 0, ngram_rounds = 0, ngram_drafted = 0, ngram_accepted = 0;
     long long by_drafts[MT_MAX + 1] = {};
+    int swaps = 0;    // experts moved to the cards during the answer
     int caught = 0;   // prompt positions the MTP block caught up on
 };
 
 // Generation from the engine's state after a prefill (its logits in e.logits_h): every token is handed to on_token,
-// which returns false to stop.  With an MTP block, rounds of verified drafts; the engine's history and KV then hold
-// every token of the last round, even ones after a stop (they are valid continuations).
+// which returns false to stop.  With an MTP block, rounds of verified drafts.  After a stop the engine's history and KV
+// hold the tokens fed so far: up to the stopping token when it was a kept draft, else up to the token before it (the
+// last token handed out is not fed, as in plain decoding).
 struct Generator {
     Engine& e;
     Mtp* mtp = nullptr;
@@ -55,6 +57,11 @@ struct Generator {
     float min_p = 0.3f;       // an MTP draft the head gives less than this ends the round's drafts
     int ngram = 3;            // prompt-lookup drafts a round at most (0: off); used when they agree with the MTP's first
     int ngram_min = 3;        // the shortest match
+    std::function<void(const float*, int)> on_logits;   // each token's row of logits, before the token is handed out
+    int rb_every = 0;         // every this many tokens (0: never) move experts the answer picks from the CPU to the cards
+    int rb_first = 16;        // the first time after this many
+    int rb_swaps = 24;        // at most this many a time
+    double rb_ms = 40;        // and for at most this long
     GenStats st;
     Ngram ng;
 
@@ -67,20 +74,37 @@ struct Generator {
     void generate(int n_max, const std::function<bool(int)>& on_token) {
         st = GenStats{};
         if (n_max <= 0) return;
-        int produced = 0;
-        auto emit = [&](int tk) -> bool { ++produced; return on_token(tk) && produced < n_max; };
-        int t = smp(e.logits_h, e.h.vocab);
+        const int V = e.h.vocab;
+        int produced = 0, rb_next = std::min(rb_first, rb_every);
+        auto emit = [&](const float* row, int tk) -> bool {
+            if (on_logits) on_logits(row, tk);
+            ++produced;
+            return on_token(tk) && produced < n_max;
+        };
+        // between steps or rounds (the engine idle)
+        auto maybe_rebalance = [&]() {
+            if (rb_every <= 0 || produced < rb_next) return;
+            rb_next = produced + rb_every;
+            st.swaps += e.rebalance(rb_swaps, rb_ms);
+        };
+        int t = smp(e.logits_h, V);
+        smp.note(t);
         if (!mtp) {
-            if (!emit(t)) return;
+            if (!emit(e.logits_h, t)) return;
             for (;;) {
+                maybe_rebalance();
                 e.step(t, true);
-                t = smp(e.logits_h, e.h.vocab);
-                if (!emit(t)) return;
+                t = smp(e.logits_h, V);
+                smp.note(t);
+                if (!emit(e.logits_h, t)) return;
             }
         }
         st.caught = mtp->catch_up();
         if (ngram > 0) ng.clear();
-        bool go = emit(t);
+        // the first draft's trunk streams (of the last prompt position): from the h ring the prefill filled, else the
+        // token path's
+        const int from0 = e.HR > 0 && e.pos > 0 && e.h_lo <= e.pos - 1 ? 3 : 2;
+        bool go = emit(e.logits_h, t);
         std::vector<int> dr, toks, cu, cont, seq;   // seq: every token so far, the drafts' context
         bool dr_ngram = false;
         // the drafts after the MTP rows: the first from the catch-up run; then the prompt lookup's continuation when it
@@ -115,8 +139,9 @@ struct Generator {
                 dr.push_back(d2);
             }
         };
-        if (go) drafts(&t, 1, e.pos, 2);
+        if (go) drafts(&t, 1, e.pos, from0);
         while (go) {
+            maybe_rebalance();
             toks.assign(1, t);
             toks.insert(toks.end(), dr.begin(), dr.end());
             const int D = (int) dr.size();
@@ -125,8 +150,9 @@ struct Generator {
             if (D == 0) {   // nothing to verify: the token path's own step
                 e.step(t, true);
                 ++st.rounds;
-                const int next = smp(e.logits_h, e.h.vocab);
-                go = emit(next);
+                const int next = smp(e.logits_h, V);
+                smp.note(next);
+                go = emit(e.logits_h, next);
                 if (!go) break;
                 t = next;
                 drafts(&t, 1, e.pos, 2);
@@ -136,15 +162,21 @@ struct Generator {
             int n_acc = 0, next = 0;
             for (;;) {
                 bool ok = false;
-                next = smp.spec(e.logits_v_h + (size_t) n_acc * e.h.vocab, e.h.vocab, n_acc < D ? toks[n_acc + 1] : -1, ok);
+                next = smp.spec(e.logits_v_h + (size_t) n_acc * V, V, n_acc < D ? toks[n_acc + 1] : -1, ok);
                 if (!ok) break;
+                smp.note(toks[n_acc + 1]);
                 ++n_acc;
             }
-            e.accept(n_acc + 1);
+            smp.note(next);
             ++st.rounds; st.drafted += D; st.accepted += n_acc;
             if (from_ngram) { st.ngram_drafted += D; st.ngram_accepted += n_acc; }
-            for (int i = 0; i < n_acc && go; ++i) go = emit(toks[i + 1]);
-            if (go) go = emit(next);
+            // the kept drafts, then the new token; a stop among the drafts keeps the rows up to it
+            int keep = n_acc + 1;
+            for (int i = 0; i < n_acc; ++i)
+                if (!emit(e.logits_v_h + (size_t) i * V, toks[i + 1])) { keep = i + 2; go = false; break; }
+            e.accept(keep);
+            if (!go) break;
+            go = emit(e.logits_v_h + (size_t) n_acc * V, next);
             if (!go) break;
             t = next;
             cu.assign(toks.begin() + 1, toks.begin() + 1 + n_acc);

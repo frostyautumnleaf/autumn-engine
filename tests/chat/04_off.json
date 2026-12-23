@@ -1,0 +1,9 @@
+{
+ "enable_thinking": false,
+ "messages": [
+  {
+   "role": "user",
+   "content": "Short answer: 2+2?"
+  }
+ ]
+}

@@ -1,0 +1,90 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Get the weather for a city — «quoted» ünïcode",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string",
+       "description": "City name"
+      },
+      "days": {
+       "type": "integer"
+      },
+      "metric": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "search",
+    "description": "Search the web",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string"
+      },
+      "filters": {
+       "type": "object"
+      }
+     }
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "system",
+   "content": "Use tools when useful."
+  },
+  {
+   "role": "user",
+   "content": "Weather in Paris and Tokyo for 3 days?"
+  },
+  {
+   "role": "assistant",
+   "content": "Let me check.",
+   "reasoning_content": "Two calls needed.",
+   "tool_calls": [
+    {
+     "id": "call_1",
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Paris\", \"days\": 3, \"metric\": true}"
+     }
+    },
+    {
+     "id": "call_2",
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Tokyo\", \"days\": 3}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_1",
+   "content": "Sunny, 21C"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_2",
+   "content": "Rain, 17C"
+  }
+ ]
+}

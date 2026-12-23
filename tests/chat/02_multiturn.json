@@ -1,0 +1,17 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hi there"
+  },
+  {
+   "role": "assistant",
+   "content": "\nHello! How can I help?\n",
+   "reasoning_content": "\nThe user greets me.\n"
+  },
+  {
+   "role": "user",
+   "content": "Tell me a joke."
+  }
+ ]
+}

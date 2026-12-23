@@ -1131,8 +1131,7 @@ struct Lp {
         for (int l = 0; l < h.n_layer; ++l) {
             if (L[l].card == d.dev) continue;
             LpLayer& Y = L[l];
-            std::vector<int> mine;
-            for (int x = 0; x < h.n_expert; ++x) if (e.owner[l][x] == d.dev) mine.push_back(x);
+            const std::vector<int>& mine = e.at_slot[d.dev][l];   // the card's experts of the layer, slot by slot
             if (mine.empty()) continue;
             const DevMat* M[3] = {&k.L[l].eg, &k.L[l].eu, &k.L[l].ed};
             const size_t qo[3] = {Y.eg_q, Y.eu_q, Y.ed_q}, dof[3] = {Y.eg_d, Y.eu_d, Y.ed_d};
@@ -1261,7 +1260,7 @@ struct Lp {
                 LpLayer& Y = L[l];
                 LayerC& LC = e.cards[d.dev].L[l];
                 std::vector<int> idx(h.n_expert, -1);
-                for (int x = 0, c = 0; x < h.n_expert; ++x) if (e.owner[l][x] == d.dev) idx[x] = c++;
+                for (int x = 0; x < h.n_expert; ++x) if (e.owner[l][x] == d.dev) idx[x] = e.slot_of[l][x];
                 std::vector<uint8_t*> bp(Y.n_non, nullptr);
                 int r = Y.n_s;
                 for (auto& [q, cnt] : Y.bruns) for (int j = 0; j < cnt; ++j) bp[r++] = q + (size_t) j * Y.exp_stride;
@@ -1351,6 +1350,11 @@ struct Lp {
         for (int c = 0; c < cards; ++c) D[c].dev = c;
         for (int l = 0; l < h.n_layer; ++l) D[L[l].card].layers.push_back(l);
         build();
+        // the engine's rebalance leaves each layer's experts on the card that runs it here, and asks for the borrowable
+        // spans again after it moved others
+        e.lp_card.assign(h.n_layer, -1);
+        for (int l = 0; l < h.n_layer; ++l) e.lp_card[l] = L[l].card;
+        e.on_placement = [this]() { for (auto& d : D) spans_init(d); };
         for (auto& d : D) {
             alloc_dev(d);
             spans_init(d);
@@ -2086,11 +2090,13 @@ struct Lp {
                 for (int x = 0; x < h.n_expert; ++x) {
                     const unsigned v = pr[(size_t) l * h.n_expert + x];
                     e.counts[l][x] += v;
+                    e.recent[l][x] += (float) v;
                     e.picks += v;
                     e.cpu_picks += e.owner[l][x] == 3 ? v : 0;
                 }
         }
         e.pos = P;
+        e.recent_tokens += P;
         ms_handover = now_ms() - t1;
         if (std::getenv("AE_LP_VERBOSE"))
             std::fprintf(stderr, "layer-split prefill: %d tokens, chunks of %d, batches of %d: layers %.0f ms (carve %.0f ms, first input %.0f ms), hand-over, head and the experts back %.0f ms (back: %.0f ms at the end)\n",
@@ -2218,7 +2224,7 @@ static Lp* lp_make(Engine& e) {
     for (int c = 0; c < e.C; ++c) if (!e.cards[c].arena) return nullptr;
     const int cards = std::getenv("AE_LP_CARDS") ? std::max(1, std::min(e.C, std::atoi(std::getenv("AE_LP_CARDS")))) : e.C;
     Lp* lp = new Lp(e);
-    if (!lp->init(cards)) { delete lp; return nullptr; }
+    if (!lp->init(cards)) { delete lp; e.lp_card.clear(); e.on_placement = nullptr; return nullptr; }
     return lp;
 }
 static bool lp_run(Lp* lp, const std::vector<int>& toks, bool want_logits) { return lp && lp->run(toks, want_logits); }

@@ -1,0 +1,1153 @@
+// autumn-engine: the OpenAI-compatible HTTP server (`autumn-engine serve`).  One engine; requests run one at a time in
+// arrival order.  Streams (SSE) carry each round's tokens as they are decoded, with the speed so far; every response
+// ends with full timings.  The prompt cache: a new request continues the last sequence where its tokens match, or
+// restarts from a snapshot of the recurrent state (taken at each prompt's end and after a long system part).
+#pragma once
+#include "chat.h"
+#include "gen.cuh"
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <condition_variable>
+#include <ctime>
+#include <deque>
+#include <mutex>
+
+namespace srv {
+
+using js::Value;
+
+static std::atomic<bool> g_stop{false};
+static std::atomic<int> g_state{0};   // 0 loading, 1 ready
+
+// ---- HTTP/1.1 ------------------------------------------------------------------------------------------------------
+
+struct Request {
+    std::string method, target, path, query, version, body;
+    std::vector<std::pair<std::string, std::string>> headers;   // names in lower case
+    bool keep_alive = true;
+    std::string header(const std::string& name) const {
+        for (auto& h : headers) if (h.first == name) return h.second;
+        return "";
+    }
+};
+
+static const char* reason(int s) {
+    switch (s) {
+        case 100: return "Continue";
+        case 200: return "OK";
+        case 204: return "No Content";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
+        case 411: return "Length Required";
+        case 413: return "Payload Too Large";
+        case 431: return "Request Header Fields Too Large";
+        case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
+        case 503: return "Service Unavailable";
+        default: return "Status";
+    }
+}
+
+static const char* kCors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+
+struct Conn {
+    int fd = -1;
+    std::string buf;   // bytes read past the last request
+    static constexpr size_t kMaxBody = 512ull << 20;
+
+    bool send_all(const char* p, size_t n) {
+        while (n > 0) {
+            const ssize_t w = ::send(fd, p, n, MSG_NOSIGNAL);
+            if (w < 0) { if (errno == EINTR) continue; return false; }
+            p += w;
+            n -= (size_t) w;
+        }
+        return true;
+    }
+    bool send(const std::string& s) { return send_all(s.data(), s.size()); }
+    // the peer has closed its end (a request's wait is cancelled then)
+    bool peer_closed() {
+        pollfd p{fd, POLLIN | POLLRDHUP, 0};
+        if (::poll(&p, 1, 0) <= 0) return false;
+        if (p.revents & (POLLHUP | POLLERR | POLLRDHUP)) return true;
+        if (p.revents & POLLIN) {
+            char c;
+            const ssize_t n = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+            return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+        }
+        return false;
+    }
+    bool fill() {
+        char tmp[65536];
+        for (;;) {
+            const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            buf.append(tmp, (size_t) n);
+            return true;
+        }
+    }
+    // 1: a request; 0: the connection ended before one; -1: malformed (status and err set)
+    int read_request(Request& r, int& status, std::string& err) {
+        size_t he;
+        while ((he = buf.find("\r\n\r\n")) == std::string::npos) {
+            if (buf.size() > 65536) { status = 431; err = "the request's headers are too large"; return -1; }
+            if (!fill()) return 0;
+        }
+        const std::string head = buf.substr(0, he);
+        buf.erase(0, he + 4);
+        size_t le = head.find("\r\n");
+        const std::string line = head.substr(0, le);
+        const size_t s1 = line.find(' '), s2 = line.rfind(' ');
+        if (s1 == std::string::npos || s2 == s1) { status = 400; err = "a malformed request line"; return -1; }
+        r.method = line.substr(0, s1);
+        r.target = line.substr(s1 + 1, s2 - s1 - 1);
+        r.version = line.substr(s2 + 1);
+        const size_t q = r.target.find('?');
+        r.path = r.target.substr(0, q);
+        r.query = q == std::string::npos ? "" : r.target.substr(q + 1);
+        r.headers.clear();
+        while (le != std::string::npos) {
+            const size_t st = le + 2;
+            le = head.find("\r\n", st);
+            const std::string h = head.substr(st, le == std::string::npos ? std::string::npos : le - st);
+            const size_t c = h.find(':');
+            if (c == std::string::npos) continue;
+            std::string k = h.substr(0, c);
+            for (auto& ch : k) ch = (char) std::tolower((unsigned char) ch);
+            r.headers.push_back({k, chat::trim(h.substr(c + 1))});
+        }
+        std::string con = r.header("connection");
+        for (auto& ch : con) ch = (char) std::tolower((unsigned char) ch);
+        r.keep_alive = r.version == "HTTP/1.1" ? con.find("close") == std::string::npos : con.find("keep-alive") != std::string::npos;
+        std::string te = r.header("transfer-encoding");
+        for (auto& ch : te) ch = (char) std::tolower((unsigned char) ch);
+        const std::string cl = r.header("content-length");
+        std::string expect = r.header("expect");
+        for (auto& ch : expect) ch = (char) std::tolower((unsigned char) ch);
+        r.body.clear();
+        if (te.find("chunked") != std::string::npos) {
+            if (expect == "100-continue" && !send("HTTP/1.1 100 Continue\r\n\r\n")) return 0;
+            for (;;) {
+                size_t e2;
+                while ((e2 = buf.find("\r\n")) == std::string::npos) if (!fill()) return 0;
+                const size_t n = std::strtoull(buf.substr(0, e2).c_str(), nullptr, 16);
+                buf.erase(0, e2 + 2);
+                if (r.body.size() + n > kMaxBody) { status = 413; err = "the request body is too large"; return -1; }
+                while (buf.size() < n + 2) if (!fill()) return 0;
+                r.body.append(buf, 0, n);
+                buf.erase(0, n + 2);
+                if (n == 0) break;
+            }
+        } else if (!cl.empty()) {
+            const size_t n = std::strtoull(cl.c_str(), nullptr, 10);
+            if (n > kMaxBody) { status = 413; err = "the request body is too large"; return -1; }
+            if (buf.size() < n && expect == "100-continue" && !send("HTTP/1.1 100 Continue\r\n\r\n")) return 0;
+            while (buf.size() < n) if (!fill()) return 0;
+            r.body = buf.substr(0, n);
+            buf.erase(0, n);
+        } else if (r.method == "POST") {
+            status = 411;
+            err = "a POST needs a Content-Length";
+            return -1;
+        }
+        return 1;
+    }
+    bool respond(int status, const std::string& ctype, const std::string& body, bool keep) {
+        std::string h = "HTTP/1.1 " + std::to_string(status) + " " + reason(status) + "\r\nServer: autumn-engine\r\n";
+        if (!ctype.empty()) h += "Content-Type: " + ctype + "\r\n";
+        h += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        h += kCors;
+        h += keep ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
+        return send(h + body);
+    }
+    bool json(int status, const Value& v, bool keep) { return respond(status, "application/json; charset=utf-8", js::dump(v), keep); }
+    bool sse_begin(bool keep) {
+        std::string h = "HTTP/1.1 200 OK\r\nServer: autumn-engine\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\n"
+                        "X-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n";
+        h += kCors;
+        h += keep ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
+        return send(h);
+    }
+    // one chunk of the chunked body
+    bool chunk(const std::string& payload) {
+        char hx[32];
+        std::snprintf(hx, sizeof hx, "%zx\r\n", payload.size());
+        return send(std::string(hx) + payload + "\r\n");
+    }
+    bool sse(const Value& v) { return chunk("data: " + js::dump(v) + "\n\n"); }
+    bool sse_end() { return chunk("data: [DONE]\n\n") && send("0\r\n\r\n"); }
+};
+
+static Value error_body(int status, const std::string& msg) {
+    Value e = Value::object();
+    e.set("message", msg);
+    e.set("type", status == 401 ? "authentication_error" : status == 503 ? "unavailable_error" : status >= 500 ? "server_error" : "invalid_request_error");
+    e.set("param", Value());
+    e.set("code", status);
+    Value o = Value::object();
+    o.set("error", e);
+    return o;
+}
+
+// ---- a request on the engine ---------------------------------------------------------------------------------------
+
+struct Stats {
+    int cache_n = 0, prompt_n = 0, n_gen = 0;
+    double t_recv = 0, t_start = 0, t_prompt = 0, t_first = 0, t_last = 0;
+    double restore_ms = 0, prefill_ms = 0, snapshot_ms = 0, catchup_ms = 0;
+    std::string path;
+    long long rounds = 0, drafted = 0, accepted = 0, ngram_rounds = 0;
+    double recent_tps = 0;
+    double cpu_prefill_ms = 0, cpu_share = 0;   // the CPU's experts: its time in the prefill, its share of the decode's picks
+    long long cpu_items = 0;
+    int swaps = 0;                              // experts moved from the CPU to the cards during the answer
+};
+
+struct Job {
+    bool chat = true;
+    std::string id, model;
+    long long created = 0;
+    std::vector<int> prompt;
+    size_t static_tokens = 0;
+    bool cache_prompt = true;
+    int max_tokens = -1;
+    eng::Sampler smp;
+    chat::OutParser parser;   // the engine thread's, until done
+    Value tools;
+    int logprobs = -1;        // -1: none; else how many alternatives
+    bool stream = false, include_usage = false, timings_per_token = true, return_tokens = false;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    // released and not yet sent (under mu)
+    chat::Delta pend;
+    std::vector<int> pend_tok;
+    Value pend_lp = Value::array();
+    bool started = false, done = false;
+    int err_status = 0;
+    std::string err_msg, finish;
+    Stats s;
+    // the whole answer, once done
+    std::string reasoning, content;
+    std::vector<chat::ToolCall> calls;
+    std::vector<int> tokens;
+    Value logprob_list = Value::array();
+    std::atomic<bool> cancel{false};
+};
+
+// the recurrent state of every card (DeltaNet states and conv rings, the indexer's open block, the PLE ring), copied to
+// pinned host memory at given positions; with the KV cache (position-indexed) that is the whole sequence state
+struct Snapshots {
+    eng::Engine& e;
+    struct Region { void* dev; size_t bytes, off; };
+    std::vector<std::vector<Region>> regions;   // per card
+    std::vector<size_t> bytes;                  // per card
+    struct Slot {
+        int pos = -1;
+        bool has_logits = false;
+        std::vector<float> logits;
+        std::vector<uint8_t*> host;
+        long long used = 0;
+    };
+    std::vector<Slot> slots;
+    long long tick = 0;
+
+    explicit Snapshots(eng::Engine& en) : e(en) {}
+    void init(int n) {
+        const auto& h = e.h;
+        regions.assign(e.C, {});
+        bytes.assign(e.C, 0);
+        for (int c = 0; c < e.C; ++c)
+            for (auto& L : e.cards[c].L) {
+                auto add = [&](void* p, size_t b) { if (p && b) { regions[c].push_back({p, b, bytes[c]}); bytes[c] += (b + 255) / 256 * 256; } };
+                add(L.state, (size_t) L.nv_l * h.sd * h.sd * 4);
+                add(L.ring, (size_t) (h.conv_k - 1) * L.ch * 4);
+                add(L.raw, (size_t) h.kpool * h.idx_dim * 2);
+                add(L.pring, (size_t) (h.ple_k - 1) * h.ngram * h.HD * 4);
+            }
+        slots.resize(n);
+        for (auto& s : slots) {
+            s.host.assign(e.C, nullptr);
+            for (int c = 0; c < e.C; ++c) {
+                CK(cudaSetDevice(c));
+                CK(cudaHostAlloc(&s.host[c], std::max<size_t>(bytes[c], 1), cudaHostAllocDefault));
+            }
+        }
+    }
+    size_t total() const { size_t t = 0; for (auto b : bytes) t += b; return t; }
+    void clear() { for (auto& s : slots) { s.pos = -1; s.has_logits = false; } }
+    void drop_above(int p) { for (auto& s : slots) if (s.pos > p) { s.pos = -1; s.has_logits = false; } }
+    bool has(int p) const { for (auto& s : slots) if (s.pos == p) return true; return false; }
+    // the latest usable snapshot for a prompt of n tokens that matches the sequence for k: before the prompt's end, or
+    // at it with the logits
+    Slot* best(int k, int n) {
+        Slot* b = nullptr;
+        for (auto& s : slots) {
+            if (s.pos < 0 || s.pos > k || s.pos > e.pos) continue;
+            if (s.pos == n && !s.has_logits) continue;
+            if (s.pos > n) continue;
+            if (!b || s.pos > b->pos) b = &s;
+        }
+        return b;
+    }
+    void save(bool with_logits) {
+        if (slots.empty()) return;
+        Slot* s = nullptr;
+        for (auto& x : slots) if (x.pos == e.pos) s = &x;
+        if (!s) for (auto& x : slots) if (x.pos < 0) { s = &x; break; }
+        if (!s) { s = &slots[0]; for (auto& x : slots) if (x.used < s->used) s = &x; }
+        for (int c = 0; c < e.C; ++c) {
+            CK(cudaSetDevice(c));
+            for (auto& r : regions[c]) CK(cudaMemcpyAsync(s->host[c] + r.off, r.dev, r.bytes, cudaMemcpyDeviceToHost, e.cards[c].s));
+        }
+        for (int c = 0; c < e.C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(e.cards[c].s)); }
+        s->pos = e.pos;
+        s->has_logits = with_logits;
+        if (with_logits) s->logits.assign(e.logits_h, e.logits_h + e.h.vocab);
+        s->used = ++tick;
+    }
+    void restore(Slot& s) {
+        for (int c = 0; c < e.C; ++c) {
+            CK(cudaSetDevice(c));
+            for (auto& r : regions[c]) CK(cudaMemcpyAsync(r.dev, s.host[c] + r.off, r.bytes, cudaMemcpyHostToDevice, e.cards[c].s));
+        }
+        for (int c = 0; c < e.C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(e.cards[c].s)); }
+        e.pos = s.pos;
+        e.history.resize(s.pos);
+        e.h_lo = s.pos;   // the h ring holds nothing of this sequence's end
+        s.used = ++tick;
+    }
+};
+
+struct Metrics {
+    std::atomic<long long> requests{0}, errors{0}, prompt_tokens{0}, cached_tokens{0}, gen_tokens{0}, drafted{0}, accepted{0};
+    std::atomic<long long> prompt_us{0}, gen_us{0};
+    std::atomic<int> busy{0};
+};
+
+struct Server {
+    const Model& m;
+    eng::Engine* e = nullptr;
+    eng::Mtp* mtp = nullptr;
+    eng::Lp* lp = nullptr;
+    const ae::Tokenizer& tok;
+    chat::Fmt fmt;
+    std::string model_name, mtp_desc = "off", api_key, effort = "high", host = "127.0.0.1";
+    int port = 8080, draft = 3, ngram = 3, max_queue = 64, n_snap = 4;
+    // moving experts the requests pick from the CPU to the cards: every rb_every tokens of an answer (0: never) at most
+    // rb_swaps, and between requests while none waits
+    int rb_every = 64, rb_swaps = 24;
+    bool rb_idle = true;
+    float draft_min_p = 0.3f;
+    // sampling defaults (negative: the Qwen recommendation for the mode)
+    float d_temp = -1, d_top_p = -1, d_min_p = 0;
+    int d_top_k = -1;
+    int eos = -1, im_end = -1, eot = -1;
+    std::vector<std::string> pieces;   // every token's bytes (a required tool call's name is spelled from them)
+    std::unique_ptr<Snapshots> snaps;
+    std::deque<std::shared_ptr<Job>> q;
+    mutable std::mutex qm;
+    std::condition_variable qcv;
+    Metrics met;
+    long long seq = 0;
+    double t_ready = 0;
+
+    Server(const Model& model, const ae::Tokenizer& t) : m(model), tok(t), fmt(chat::detect(model.s("tokenizer.chat_template"))) {
+        eos = tok.eos;
+        im_end = tok.id_of("<|im_end|>");
+        pieces.resize(tok.n_vocab());
+        for (int i = 0; i < tok.n_vocab(); ++i) pieces[i] = tok.piece(i);
+        eot = tok.id_of("<|endoftext|>");
+    }
+
+    // ---- the engine thread -----------------------------------------------------------------------------------------
+
+    void fail(Job& j, int status, const std::string& msg) {
+        std::lock_guard<std::mutex> lk(j.mu);
+        j.err_status = status;
+        j.err_msg = msg;
+        j.done = true;
+        j.cv.notify_all();
+        ++met.errors;
+    }
+
+    std::string prefill(const std::vector<int>& T, int a, int b, bool want) {
+        std::vector<int> part(T.begin() + a, T.begin() + b);
+        if (e->pos == 0 && lp && (int) part.size() >= 2) {
+            if (eng::lp_run(lp, part, want)) return "layer-split";
+        }
+        e->prefill(part, want);
+        return "batched";
+    }
+
+    Value logprob_entry(const float* row, int tk, int top) {
+        const int V = e->h.vocab;
+        float mx = row[0];
+        for (int i = 1; i < V; ++i) mx = std::max(mx, row[i]);
+        double se = 0;
+        for (int i = 0; i < V; ++i) se += std::exp((double) row[i] - mx);
+        const double lse = mx + std::log(se);
+        auto item = [&](int id) {
+            Value o = Value::object();
+            const std::string p = tok.piece(id);
+            o.set("id", id);
+            o.set("token", p);
+            o.set("logprob", Value::fixed(row[id] - lse, 6));
+            Value by = Value::array();
+            for (unsigned char ch : p) by.push((int) ch);
+            o.set("bytes", by);
+            return o;
+        };
+        Value o = item(tk);
+        Value tl = Value::array();
+        if (top > 0) {
+            std::vector<std::pair<float, int>> best;
+            best.reserve(top + 1);
+            for (int i = 0; i < V; ++i) {
+                if ((int) best.size() < top) { best.push_back({row[i], i}); std::push_heap(best.begin(), best.end(), std::greater<>()); }
+                else if (row[i] > best.front().first) { std::pop_heap(best.begin(), best.end(), std::greater<>()); best.back() = {row[i], i}; std::push_heap(best.begin(), best.end(), std::greater<>()); }
+            }
+            std::sort(best.begin(), best.end(), std::greater<>());
+            for (auto& [v, id] : best) tl.push(item(id));
+        }
+        o.set("top_logprobs", tl);
+        return o;
+    }
+
+    void process(Job& j) {
+        Stats& s = j.s;
+        {
+            std::lock_guard<std::mutex> lk(j.mu);
+            j.started = true;
+            s.t_start = now_ms();
+        }
+        ++met.busy;
+        const int n = (int) j.prompt.size(), ctx = e->ctx_max, rows = std::max(1, e->MV);
+        const int V = e->h.vocab;
+        if (n == 0) { --met.busy; return fail(j, 400, "the prompt is empty"); }
+        for (int t : j.prompt) if (t < 0 || t >= V) { --met.busy; return fail(j, 400, "a token id is out of range"); }
+        if (n + rows + 1 >= ctx) {
+            --met.busy;
+            return fail(j, 400, "the prompt is " + std::to_string(n) + " tokens; the context holds " + std::to_string(ctx) +
+                                    " (the server's -c)");
+        }
+        const int room = ctx - n - rows - 1;
+        const int n_max = j.max_tokens < 0 ? room : std::min(j.max_tokens, room);
+        // the cache: the longest prefix of the prompt the sequence has, then where to start from
+        int k = 0;
+        if (j.cache_prompt) {
+            const int lim = std::min({(int) e->history.size(), e->pos, n});
+            while (k < lim && e->history[k] == j.prompt[k]) ++k;
+        }
+        int start = 0;
+        Snapshots::Slot* sn = nullptr;
+        if (j.cache_prompt) {
+            if (e->pos <= k && e->pos < n) start = e->pos;   // the live sequence continues into the prompt
+            Snapshots::Slot* b = snaps->best(k, n);
+            if (b && b->pos > start) { sn = b; start = b->pos; }
+        }
+        const double t0 = now_ms();
+        if (sn) snaps->restore(*sn);
+        else if (start == 0) { e->reset(); snaps->clear(); }
+        snaps->drop_above(start);
+        s.restore_ms = now_ms() - t0;
+        s.cache_n = start;
+        s.prompt_n = n - start;
+        const double t1 = now_ms();
+        const double cb0 = e->cpu_b_ms;
+        const long long ci0 = e->cpu_b_experts;
+        double snap_ms = 0;
+        auto snapshot = [&](bool logits) { const double a = now_ms(); snaps->save(logits); snap_ms += now_ms() - a; };
+        if (start == n) {
+            std::memcpy(e->logits_h, sn->logits.data(), (size_t) V * 4);
+            s.path = "cache";
+        } else {
+            const int sp = (int) j.static_tokens;
+            if (j.cache_prompt && sp >= start + 512 && sp < n && !snaps->has(sp)) {
+                s.path = prefill(j.prompt, start, sp, false);
+                snapshot(false);
+                s.path += "+" + prefill(j.prompt, sp, n, true);
+            } else s.path = prefill(j.prompt, start, n, true);
+            snapshot(true);
+        }
+        s.prefill_ms = now_ms() - t1 - snap_ms;
+        s.cpu_prefill_ms = e->cpu_b_ms - cb0;
+        s.cpu_items = e->cpu_b_experts - ci0;
+        const long long pk0 = e->picks, cp0 = e->cpu_picks;
+        s.snapshot_ms = snap_ms;
+        s.t_prompt = now_ms();
+        met.prompt_tokens += s.prompt_n;
+        met.cached_tokens += s.cache_n;
+        met.prompt_us += (long long) ((s.t_prompt - s.t_start) * 1000);
+
+        eng::Generator G(*e, mtp, j.smp);
+        G.draft = draft;
+        G.min_p = draft_min_p;
+        G.ngram = ngram;
+        G.rb_every = rb_every;
+        G.rb_swaps = rb_swaps;
+        Value lp_cur;
+        if (j.logprobs >= 0) G.on_logits = [&](const float* row, int tk) { lp_cur = logprob_entry(row, tk, j.logprobs); };
+        const double cu0 = mtp ? mtp->ms_catchup : 0;
+        double ring[32];
+        int ring_n = 0;
+        j.parser.start();
+        G.generate(n_max, [&](int tk) -> bool {
+            const double t = now_ms();
+            const bool stop_tok = tk == eos || tk == im_end || tk == eot;
+            if (!stop_tok) j.parser.feed(tok.piece(tk));
+            chat::Delta d = j.parser.take();
+            ring[ring_n % 32] = t;
+            ++ring_n;
+            {
+                std::lock_guard<std::mutex> lk(j.mu);
+                if (s.n_gen == 0) { s.t_first = t; s.catchup_ms = mtp ? mtp->ms_catchup - cu0 : 0; }
+                ++s.n_gen;
+                s.t_last = t;
+                const int w = std::min(ring_n, 32);
+                const double t_old = ring[(ring_n - w) % 32];
+                s.recent_tps = w > 1 && t > t_old ? (w - 1) * 1000.0 / (t - t_old) : 0;
+                s.rounds = G.st.rounds; s.drafted = G.st.drafted; s.accepted = G.st.accepted; s.ngram_rounds = G.st.ngram_rounds;
+                j.pend.append(std::move(d));
+                j.pend_tok.push_back(tk);
+                j.tokens.push_back(tk);
+                if (j.logprobs >= 0 && !stop_tok) { j.pend_lp.push(lp_cur); j.logprob_list.push(lp_cur); }
+                if (stop_tok || j.parser.stopped) j.finish = "stop";
+                else if (j.cancel || g_stop) j.finish = "cancelled";
+            }
+            j.cv.notify_all();
+            return j.finish.empty();
+        });
+        j.parser.finish();
+        chat::Delta d = j.parser.take();
+        {
+            std::lock_guard<std::mutex> lk(j.mu);
+            j.pend.append(std::move(d));
+            if (j.finish.empty()) j.finish = s.n_gen >= n_max ? "length" : "stop";
+            if (!j.parser.calls.empty() && j.finish == "stop") j.finish = "tool_calls";
+            j.reasoning = j.parser.full_reasoning;
+            j.content = j.parser.full_content;
+            j.calls = j.parser.calls;
+            s.rounds = G.st.rounds; s.drafted = G.st.drafted; s.accepted = G.st.accepted; s.ngram_rounds = G.st.ngram_rounds;
+            s.swaps = G.st.swaps;
+            if (s.n_gen == 0) s.t_first = s.t_last = now_ms();
+            s.cpu_share = e->picks > pk0 ? (double) (e->cpu_picks - cp0) / (double) (e->picks - pk0) : 0;
+            j.done = true;
+        }
+        j.cv.notify_all();
+        ++met.requests;
+        met.gen_tokens += s.n_gen;
+        met.drafted += s.drafted;
+        met.accepted += s.accepted;
+        met.gen_us += (long long) ((s.t_last - s.t_first) * 1000);
+        --met.busy;
+        const double dec = s.n_gen > 1 && s.t_last > s.t_first ? (s.n_gen - 1) * 1000.0 / (s.t_last - s.t_first) : 0;
+        std::fprintf(stderr, "[%s] prompt %d tokens (%d cached, %d new in %.0f ms%s%s; CPU experts %lld items, %.0f ms), %d generated at %.1f tok/s "
+                     "(CPU %.1f%% of the picks), TTFT %.0f ms",
+                     j.id.c_str(), n, s.cache_n, s.prompt_n, s.prefill_ms, s.path.empty() ? "" : ", ", s.path.c_str(), s.cpu_items, s.cpu_prefill_ms,
+                     s.n_gen, dec, 100 * s.cpu_share, s.t_first - s.t_recv);
+        if (s.drafted) std::fprintf(stderr, ", drafts %lld/%lld kept (%.0f%%)", s.accepted, s.drafted, 100.0 * s.accepted / s.drafted);
+        if (s.swaps) std::fprintf(stderr, ", %d experts moved to the cards", s.swaps);
+        std::fprintf(stderr, ", %s\n", j.finish.c_str());
+    }
+
+    void worker() {
+        while (!g_stop) {
+            std::shared_ptr<Job> j;
+            {
+                std::unique_lock<std::mutex> lk(qm);
+                qcv.wait_for(lk, std::chrono::milliseconds(200), [&] { return !q.empty() || g_stop; });
+                if (q.empty()) continue;
+                j = q.front();
+                q.pop_front();
+            }
+            if (j->cancel) { fail(*j, 499, "cancelled"); continue; }
+            process(*j);
+            // between requests, while none waits: the experts the last ones picked from the CPU go to the cards
+            if (rb_idle) {
+                const double t0 = now_ms();
+                int moved = 0;
+                for (;;) {
+                    {
+                        std::lock_guard<std::mutex> lk(qm);
+                        if (!q.empty() || g_stop) break;
+                    }
+                    const int n = e->rebalance(32, 60);
+                    moved += n;
+                    if (n == 0 || now_ms() - t0 > 3000) break;
+                }
+                if (moved) std::fprintf(stderr, "moved %d experts to the cards in %.0f ms (%lld in all)\n", moved, now_ms() - t0, e->n_swaps);
+            }
+        }
+    }
+
+    // ---- requests --------------------------------------------------------------------------------------------------
+
+    static int opt_bool(const Value& v) { return v.is_bool() ? (v.b ? 1 : 0) : -1; }
+
+    void sampling(const Value& b, Job& j, bool thinking) {
+        eng::Sampler& p = j.smp;
+        p.temp = d_temp >= 0 ? d_temp : thinking ? 0.6f : 0.7f;
+        p.top_p = d_top_p >= 0 ? d_top_p : thinking ? 0.95f : 0.8f;
+        p.top_k = d_top_k >= 0 ? d_top_k : 20;
+        p.min_p = d_min_p;
+        if (b["temperature"].is_num()) p.temp = (float) std::max(0.0, b["temperature"].num());
+        if (b["top_p"].is_num()) p.top_p = (float) std::min(1.0, std::max(0.0, b["top_p"].num()));
+        if (b["top_k"].is_num()) p.top_k = (int) b["top_k"].integer();
+        if (b["min_p"].is_num()) p.min_p = (float) std::min(1.0, std::max(0.0, b["min_p"].num()));
+        if (b["presence_penalty"].is_num()) p.presence = (float) b["presence_penalty"].num();
+        if (b["frequency_penalty"].is_num()) p.frequency = (float) b["frequency_penalty"].num();
+        for (const char* k : {"repetition_penalty", "repeat_penalty"})
+            if (b[k].is_num() && b[k].num() > 0) p.repetition = (float) b[k].num();
+        if (b["logit_bias"].is_obj())
+            for (auto& kv : b["logit_bias"].o)
+                if (kv.second.is_num()) p.bias.push_back({std::atoi(kv.first.c_str()), (float) std::max(-100.0, std::min(100.0, kv.second.num()))});
+        if (b["seed"].is_num()) p.rng.seed((uint64_t) b["seed"].integer());
+        else p.rng.seed(std::random_device{}() ^ ((uint64_t) std::random_device{}() << 32));
+        int mt = -1;
+        for (const char* k : {"max_completion_tokens", "max_tokens", "n_predict"})
+            if (b[k].is_num()) { mt = (int) b[k].integer(); break; }
+        j.max_tokens = mt < 0 ? -1 : mt;
+        const Value& st = b["stop"];
+        if (st.is_str() && !st.s.empty()) j.parser.stops.push_back(st.s);
+        else if (st.is_arr())
+            for (auto& x : st.a) if (x.is_str() && !x.s.empty() && j.parser.stops.size() < 16) j.parser.stops.push_back(x.s);
+        if (b["n"].is_num() && b["n"].integer() != 1) throw chat::Error("only n = 1 is supported");
+        j.stream = b["stream"].truthy();
+        j.include_usage = b["stream_options"]["include_usage"].truthy();
+        if (b["timings_per_token"].is_bool()) j.timings_per_token = b["timings_per_token"].b;
+        j.return_tokens = b["return_tokens"].truthy();
+        if (b["cache_prompt"].is_bool()) j.cache_prompt = b["cache_prompt"].b;
+    }
+
+    // a chat request's prompt and settings (throws chat::Error); returns the rendered prompt text
+    std::string build_chat(const Value& b, Job& j) {
+        Value tools = b["tools"];
+        const Value& tc = b["tool_choice"];
+        if (tc.is_str() && tc.s == "none") tools = Value();
+        const Value& kw = b["chat_template_kwargs"];
+        std::string er = b["reasoning_effort"].str();
+        if (er.empty()) er = kw["reasoning_effort"].str();
+        if (er.empty() && b["reasoning"].is_obj()) er = b["reasoning"]["effort"].str();
+        int et = -1;
+        for (const Value* v : {&b["enable_thinking"], &kw["enable_thinking"], &b["think"]}) if (opt_bool(*v) >= 0) { et = opt_bool(*v); break; }
+        const bool preserve = kw["preserve_thinking"].is_bool() ? kw["preserve_thinking"].b : true;
+        const std::string eff = chat::resolve_effort(fmt, er, et, effort);
+        const bool add_gen = !(b["add_generation_prompt"].is_bool() && !b["add_generation_prompt"].b);
+        chat::Prompt P = chat::render(fmt, b["messages"], tools, eff, preserve, add_gen);
+        if (P.images > 0) throw chat::Error("image input is not supported yet");
+        j.prompt = P.tokens(tok, &j.static_tokens);
+        j.tools = tools;
+        j.parser.schema = &j.tools;
+        j.parser.reasoning = eff != "off";
+        j.parser.tools = tools.is_arr() && !tools.a.empty();
+        j.parser.trim_text = true;
+        if (b["reasoning_format"].str() == "none") { j.parser.reasoning = false; j.parser.trim_text = false; }
+        sampling(b, j, eff != "off");
+        if (b["logprobs"].truthy()) j.logprobs = (int) std::max(0LL, std::min(20LL, b["top_logprobs"].integer(0)));
+        // tool_choice "required" or a named function: the call's start is forced once the reasoning is over (the
+        // template's own text: Qwen4 writes a call right after </think>, Qwen3.8 after "</think>\n\n")
+        std::string fname;
+        bool must = tc.is_str() && tc.s == "required";
+        if (tc.is_obj()) {
+            fname = tc["function"].is_obj() ? tc["function"]["name"].str() : tc["name"].str();
+            if (fname.empty()) throw chat::Error("tool_choice: a function's name is missing");
+            must = true;
+        }
+        if (must) {
+            if (!j.parser.tools) throw chat::Error("tool_choice requires a tool, and the request defines none");
+            std::vector<std::string> names;
+            for (const auto& t : tools.a) {
+                const Value& f = t["function"].is_obj() ? t["function"] : t;
+                if (!f["name"].str().empty()) names.push_back(f["name"].str());
+            }
+            if (!fname.empty() && std::find(names.begin(), names.end(), fname) == names.end())
+                throw chat::Error("tool_choice names \"" + fname + "\", which is not among the tools");
+            if (fname.empty() && names.size() == 1) fname = names[0];
+            const bool thinking = eff != "off";
+            std::string ft = (fmt == chat::Fmt::Qwen38 && thinking ? "\n\n" : "") + std::string("<tool_call>\n<function=");
+            std::vector<std::string> choices;   // "required" with several tools: the name is the model's pick among them
+            if (!fname.empty()) ft += fname + ">\n";
+            else for (const auto& nm : names) choices.push_back(nm + ">\n");
+            chat::Prompt F;
+            F.t(ft);
+            j.smp.pieces = &pieces;
+            j.smp.force(F.tokens(tok), thinking ? tok.id_of("</think>") : -1, std::move(choices));
+        }
+        return P.text;
+    }
+
+    void build_text(const Value& b, Job& j) {
+        const Value& p = b["prompt"];
+        if (p.is_str()) j.prompt = tok.encode(p.s);
+        else if (p.is_arr() && !p.a.empty() && p.a[0].is_num()) for (auto& x : p.a) j.prompt.push_back((int) x.integer());
+        else if (p.is_arr() && p.a.size() == 1 && p.a[0].is_str()) j.prompt = tok.encode(p.a[0].s);
+        else if (p.is_arr() && p.a.size() == 1 && p.a[0].is_arr()) for (auto& x : p.a[0].a) j.prompt.push_back((int) x.integer());
+        else throw chat::Error("prompt must be a string or an array of token ids (one prompt)");
+        j.parser.reasoning = false;
+        j.parser.tools = false;
+        j.parser.trim_text = false;
+        sampling(b, j, false);
+        if (b["logprobs"].is_num()) j.logprobs = (int) std::max(0LL, std::min(20LL, b["logprobs"].integer()));
+    }
+
+    Value timings(const Stats& s, bool final) const {
+        Value t = Value::object();
+        if (final || s.n_gen <= 1) {
+            t.set("cache_n", s.cache_n);
+            t.set("prompt_n", s.prompt_n);
+            t.set("prompt_ms", Value::fixed(s.prefill_ms, 3));
+            t.set("prompt_per_token_ms", Value::fixed(s.prompt_n ? s.prefill_ms / s.prompt_n : 0, 3));
+            t.set("prompt_per_second", Value::fixed(s.prompt_n && s.prefill_ms > 0 ? s.prompt_n * 1000.0 / s.prefill_ms : 0, 2));
+            t.set("prompt_path", s.path);
+            t.set("queue_ms", Value::fixed(s.t_start - s.t_recv, 3));
+            t.set("ttft_ms", Value::fixed(s.t_first - s.t_recv, 3));
+        }
+        const double pm = s.t_last - s.t_first;
+        t.set("predicted_n", s.n_gen);
+        t.set("predicted_ms", Value::fixed(pm, 3));
+        t.set("predicted_per_token_ms", Value::fixed(s.n_gen > 1 ? pm / (s.n_gen - 1) : 0, 3));
+        t.set("predicted_per_second", Value::fixed(s.n_gen > 1 && pm > 0 ? (s.n_gen - 1) * 1000.0 / pm : 0, 2));
+        if (!final) t.set("recent_per_second", Value::fixed(s.recent_tps, 2));
+        if (mtp) {
+            t.set("draft_n", s.drafted);
+            t.set("draft_n_accepted", s.accepted);
+            if (final) {
+                t.set("draft_acceptance", Value::fixed(s.drafted ? (double) s.accepted / s.drafted : 0, 4));
+                t.set("rounds", s.rounds);
+                t.set("tokens_per_round", Value::fixed(s.rounds ? (double) s.n_gen / s.rounds : 0, 3));
+                t.set("ngram_rounds", s.ngram_rounds);
+            }
+        }
+        if (final) {
+            t.set("restore_ms", Value::fixed(s.restore_ms, 3));
+            t.set("snapshot_ms", Value::fixed(s.snapshot_ms, 3));
+            t.set("mtp_catchup_ms", Value::fixed(s.catchup_ms, 3));
+            t.set("cpu_experts_prefill_ms", Value::fixed(s.cpu_prefill_ms, 3));
+            t.set("cpu_experts_share", Value::fixed(s.cpu_share, 4));
+            t.set("experts_moved", s.swaps);
+            t.set("total_ms", Value::fixed(s.t_last - s.t_recv, 3));
+        }
+        return t;
+    }
+
+    Value usage(const Job& j) const {
+        Value u = Value::object();
+        const int pt = (int) j.prompt.size();
+        u.set("prompt_tokens", pt);
+        u.set("completion_tokens", j.s.n_gen);
+        u.set("total_tokens", pt + j.s.n_gen);
+        Value pd = Value::object();
+        pd.set("cached_tokens", j.s.cache_n);
+        u.set("prompt_tokens_details", pd);
+        if (j.chat) {
+            Value cd = Value::object();
+            cd.set("reasoning_tokens", reasoning_tokens(j));
+            u.set("completion_tokens_details", cd);
+        }
+        return u;
+    }
+    // the generated tokens before </think> (when the answer started inside the think block)
+    int reasoning_tokens(const Job& j) const {
+        if (!j.parser.reasoning) return 0;
+        const int te = tok.id_of("</think>");
+        for (size_t i = 0; i < j.tokens.size(); ++i) if (j.tokens[i] == te) return (int) i;
+        return (int) j.tokens.size();
+    }
+
+    Value tool_calls_json(const std::vector<chat::ToolCall>& calls, size_t base, bool stream) const {
+        Value a = Value::array();
+        for (size_t i = 0; i < calls.size(); ++i) {
+            Value c = Value::object();
+            if (stream) c.set("index", (int) (base + i));
+            c.set("id", calls[i].id);
+            c.set("type", "function");
+            Value f = Value::object();
+            f.set("name", calls[i].name);
+            f.set("arguments", calls[i].args);
+            c.set("function", f);
+            a.push(c);
+        }
+        return a;
+    }
+
+    Value base_obj(const Job& j, const char* object) const {
+        Value o = Value::object();
+        o.set("id", j.id);
+        o.set("object", object);
+        o.set("created", j.created);
+        o.set("model", j.model);
+        o.set("system_fingerprint", "autumn-engine");
+        return o;
+    }
+
+    // wait for the job; true when done, false when the client went away (the job is cancelled)
+    template <class F>
+    bool wait(Conn& c, Job& j, F ready) {
+        std::unique_lock<std::mutex> lk(j.mu);
+        for (;;) {
+            if (j.cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return ready(); })) return true;
+            lk.unlock();
+            const bool gone = c.peer_closed();
+            lk.lock();
+            if (gone) { j.cancel = true; return false; }
+        }
+    }
+
+    bool enqueue(const std::shared_ptr<Job>& j) {
+        std::lock_guard<std::mutex> lk(qm);
+        if ((int) q.size() >= max_queue) return false;
+        q.push_back(j);
+        qcv.notify_one();
+        return true;
+    }
+
+    bool run_job(Conn& c, const Request& r, const std::shared_ptr<Job>& jp) {
+        Job& j = *jp;
+        if (!enqueue(jp)) return c.json(503, error_body(503, "too many requests waiting"), r.keep_alive);
+        if (!j.stream) {
+            if (!wait(c, j, [&] { return j.done; })) return false;
+            std::lock_guard<std::mutex> lk(j.mu);
+            if (j.err_status) return c.json(j.err_status == 499 ? 400 : j.err_status, error_body(j.err_status, j.err_msg), r.keep_alive);
+            Value o = base_obj(j, j.chat ? "chat.completion" : "text_completion");
+            Value ch = Value::object();
+            ch.set("index", 0);
+            if (j.chat) {
+                Value msg = Value::object();
+                msg.set("role", "assistant");
+                msg.set("content", j.calls.empty() || !j.content.empty() ? Value(j.content) : Value());
+                if (!j.reasoning.empty()) msg.set("reasoning_content", j.reasoning);
+                if (!j.calls.empty()) msg.set("tool_calls", tool_calls_json(j.calls, 0, false));
+                ch.set("message", msg);
+            } else ch.set("text", j.content);
+            if (j.logprobs >= 0) {
+                Value lpv = Value::object();
+                lpv.set("content", j.logprob_list);
+                ch.set("logprobs", lpv);
+            } else ch.set("logprobs", Value());
+            ch.set("finish_reason", j.finish == "cancelled" ? "stop" : j.finish);
+            Value chs = Value::array();
+            chs.push(ch);
+            o.set("choices", chs);
+            o.set("usage", usage(j));
+            o.set("timings", timings(j.s, true));
+            if (j.return_tokens) { Value t = Value::array(); for (int x : j.tokens) t.push(x); o.set("tokens", t); }
+            return c.json(200, o, r.keep_alive);
+        }
+        // streaming: each wake sends what was released since the last one
+        bool begun = false, role_sent = false;
+        size_t n_calls = 0;
+        for (;;) {
+            chat::Delta d;
+            std::vector<int> toks;
+            Value lps;
+            bool done;
+            {
+                if (!wait(c, j, [&] { return j.done || !j.pend.empty() || !j.pend_tok.empty(); })) return false;
+                std::lock_guard<std::mutex> lk(j.mu);
+                d = std::move(j.pend);
+                j.pend = chat::Delta{};
+                toks.swap(j.pend_tok);
+                lps = std::move(j.pend_lp);
+                j.pend_lp = Value::array();
+                done = j.done;
+                if (j.err_status && !begun) return c.json(j.err_status == 499 ? 400 : j.err_status, error_body(j.err_status, j.err_msg), r.keep_alive);
+            }
+            if (!begun) { if (!c.sse_begin(r.keep_alive)) { j.cancel = true; return false; } begun = true; }
+            if (j.err_status) {   // after the stream began (not reached today: errors come before the first token)
+                c.sse(error_body(j.err_status, j.err_msg));
+                c.sse_end();
+                return r.keep_alive;
+            }
+            Value o = base_obj(j, j.chat ? "chat.completion.chunk" : "text_completion");
+            Value ch = Value::object();
+            ch.set("index", 0);
+            const bool has = !d.empty() || (j.chat && !role_sent) || (j.return_tokens && !toks.empty()) || lps.size() > 0;
+            if (j.chat) {
+                Value delta = Value::object();
+                if (!role_sent) { delta.set("role", "assistant"); role_sent = true; }
+                if (!d.reasoning.empty()) delta.set("reasoning_content", d.reasoning);
+                if (!d.content.empty() || (delta.has("role") && d.reasoning.empty() && d.calls.empty())) delta.set("content", d.content);
+                if (!d.calls.empty()) { delta.set("tool_calls", tool_calls_json(d.calls, n_calls, true)); n_calls += d.calls.size(); }
+                ch.set("delta", delta);
+            } else ch.set("text", d.content);
+            if (j.logprobs >= 0 && lps.size()) { Value lpv = Value::object(); lpv.set("content", lps); ch.set("logprobs", lpv); }
+            else ch.set("logprobs", Value());
+            Value fin;
+            Stats snap;
+            {
+                std::lock_guard<std::mutex> lk(j.mu);
+                snap = j.s;
+                if (done) fin = Value(j.finish == "cancelled" ? std::string("stop") : j.finish);
+            }
+            if (has) {
+                ch.set("finish_reason", Value());
+                Value chs = Value::array();
+                chs.push(ch);
+                o.set("choices", chs);
+                if (j.timings_per_token) o.set("timings", timings(snap, false));
+                if (j.return_tokens) { Value t = Value::array(); for (int x : toks) t.push(x); o.set("tokens", t); }
+                if (!c.sse(o)) { j.cancel = true; return false; }
+            }
+            if (done) {
+                Value f = base_obj(j, j.chat ? "chat.completion.chunk" : "text_completion");
+                Value fc = Value::object();
+                fc.set("index", 0);
+                if (j.chat) fc.set("delta", Value::object()); else fc.set("text", "");
+                fc.set("logprobs", Value());
+                fc.set("finish_reason", fin);
+                Value chs = Value::array();
+                chs.push(fc);
+                f.set("choices", chs);
+                f.set("timings", timings(snap, true));
+                if (!c.sse(f)) return false;
+                if (j.include_usage) {
+                    Value u = base_obj(j, j.chat ? "chat.completion.chunk" : "text_completion");
+                    u.set("choices", Value::array());
+                    std::lock_guard<std::mutex> lk(j.mu);
+                    u.set("usage", usage(j));
+                    if (!c.sse(u)) return false;
+                }
+                if (!c.sse_end()) return false;
+                return r.keep_alive;
+            }
+        }
+    }
+    Value models() const {
+        Value d = Value::object();
+        d.set("id", model_name);
+        d.set("object", "model");
+        d.set("created", (long long) std::time(nullptr));
+        d.set("owned_by", "autumn-engine");
+        Value meta = Value::object();
+        meta.set("n_ctx", e ? e->ctx_max : 0);
+        meta.set("n_vocab", tok.n_vocab());
+        meta.set("arch", m.arch);
+        meta.set("mtp", mtp_desc);
+        d.set("meta", meta);
+        Value a = Value::array();
+        a.push(d);
+        Value o = Value::object();
+        o.set("object", "list");
+        o.set("data", a);
+        return o;
+    }
+
+    Value props() const {
+        Value o = Value::object();
+        o.set("model", model_name);
+        o.set("model_path", m.paths.empty() ? "" : m.paths[0]);
+        o.set("arch", m.arch);
+        o.set("chat_format", fmt == chat::Fmt::Qwen4 ? "qwen4" : "qwen3.5/3.8");
+        o.set("n_ctx", e ? e->ctx_max : 0);
+        o.set("default_reasoning_effort", effort);
+        Value sp = Value::object();
+        sp.set("mtp", mtp_desc);
+        sp.set("draft_max", mtp ? draft : 0);
+        sp.set("draft_min_p", Value::fixed(draft_min_p, 3));
+        sp.set("ngram_draft_max", mtp ? ngram : 0);
+        o.set("speculative", sp);
+        Value d = Value::object();
+        d.set("temperature", d_temp >= 0 ? Value::fixed(d_temp, 3) : Value("0.6 thinking, 0.7 otherwise"));
+        d.set("top_p", d_top_p >= 0 ? Value::fixed(d_top_p, 3) : Value("0.95 thinking, 0.8 otherwise"));
+        d.set("top_k", d_top_k >= 0 ? d_top_k : 20);
+        d.set("min_p", Value::fixed(d_min_p, 3));
+        o.set("default_generation_settings", d);
+        o.set("prompt_cache_snapshots", n_snap);
+        o.set("snapshot_mib", Value::fixed(snaps ? snaps->total() / 1048576.0 : 0, 1));
+        if (e) {
+            Value cards = Value::array();
+            for (int c = 0; c < e->C; ++c) cards.push(c);
+            o.set("cards", cards);
+        }
+        o.set("state", g_state == 1 ? "ready" : "loading");
+        return o;
+    }
+
+    std::string metrics() const {
+        std::string o;
+        auto line = [&](const char* name, const char* help, const char* type, double v) {
+            char buf[256];
+            std::snprintf(buf, sizeof buf, "# HELP autumn_%s %s\n# TYPE autumn_%s %s\nautumn_%s %.6g\n", name, help, name, type, name, v);
+            o += buf;
+        };
+        line("requests_total", "requests completed", "counter", (double) met.requests);
+        line("request_errors_total", "requests refused or failed", "counter", (double) met.errors);
+        line("prompt_tokens_total", "prompt tokens computed", "counter", (double) met.prompt_tokens);
+        line("prompt_tokens_cached_total", "prompt tokens taken from the cache", "counter", (double) met.cached_tokens);
+        line("tokens_predicted_total", "tokens generated", "counter", (double) met.gen_tokens);
+        line("prompt_seconds_total", "time in prompt processing", "counter", met.prompt_us / 1e6);
+        line("tokens_predicted_seconds_total", "time generating (first token to last)", "counter", met.gen_us / 1e6);
+        line("drafts_total", "draft tokens verified", "counter", (double) met.drafted);
+        line("drafts_accepted_total", "draft tokens kept", "counter", (double) met.accepted);
+        line("requests_processing", "requests on the engine", "gauge", (double) met.busy);
+        {
+            std::lock_guard<std::mutex> lk(qm);
+            line("requests_deferred", "requests waiting", "gauge", (double) q.size());
+        }
+        line("n_ctx", "context size", "gauge", e ? e->ctx_max : 0);
+        line("sequence_position", "tokens in the cached sequence", "gauge", e ? e->pos : 0);
+        return o;
+    }
+
+    // ---- a connection ----------------------------------------------------------------------------------------------
+
+    bool authorized(const Request& r) const {
+        if (api_key.empty()) return true;
+        std::string a = r.header("authorization");
+        if (a.rfind("Bearer ", 0) == 0) a = a.substr(7);
+        return a == api_key || r.header("x-api-key") == api_key;
+    }
+
+    std::shared_ptr<Job> new_job(bool is_chat) {
+        auto j = std::make_shared<Job>();
+        j->chat = is_chat;
+        std::lock_guard<std::mutex> lk(qm);
+        char b[32];
+        std::snprintf(b, sizeof b, "%lld", ++seq);
+        j->id = chat::rand_id(is_chat ? "chatcmpl-" : "cmpl-", 16) + "-" + b;
+        j->model = model_name;
+        j->created = (long long) std::time(nullptr);
+        return j;
+    }
+
+    // one request; false: close the connection
+    bool handle(Conn& c, Request& r) {
+        const double t_recv = now_ms();
+        const bool keep = r.keep_alive;
+        if (r.method == "OPTIONS") return c.respond(204, "", "", keep);
+        const std::string& p = r.path;
+        if (p == "/health" || p == "/v1/health") {
+            if (g_state != 1) return c.json(503, error_body(503, "Loading model"), keep);
+            Value o = Value::object();
+            o.set("status", "ok");
+            return c.json(200, o, keep);
+        }
+        if (!authorized(r)) return c.json(401, error_body(401, "Invalid API Key"), keep);
+        if (r.method == "GET" && (p == "/v1/models" || p == "/models")) return c.json(200, models(), keep);
+        if (r.method == "GET" && (p == "/props" || p == "/v1/props")) return c.json(200, props(), keep);
+        if (r.method == "GET" && p == "/metrics") return c.respond(200, "text/plain; version=0.0.4", metrics(), keep);
+        if (r.method == "GET" && p == "/") {
+            return c.respond(200, "text/plain; charset=utf-8",
+                             "autumn-engine: an OpenAI-compatible API (no UI). POST /v1/chat/completions, /v1/completions; GET /v1/models, "
+                             "/health, /props, /metrics; POST /tokenize, /detokenize, /apply-template\n",
+                             keep);
+        }
+        const bool chat_ep = p == "/v1/chat/completions" || p == "/chat/completions";
+        const bool text_ep = p == "/v1/completions" || p == "/completions" || p == "/completion";
+        const bool tok_ep = p == "/tokenize" || p == "/detokenize" || p == "/apply-template";
+        if (!chat_ep && !text_ep && !tok_ep) return c.json(404, error_body(404, "no such endpoint: " + p), keep);
+        if (r.method != "POST") return c.json(405, error_body(405, "use POST"), keep);
+        Value b;
+        std::string perr;
+        if (!js::parse(r.body, b, &perr) || !b.is_obj()) return c.json(400, error_body(400, "the body is not a JSON object: " + perr), keep);
+        try {
+            if (p == "/tokenize") {
+                const std::string text = b["content"].str();
+                const bool special = !(b["parse_special"].is_bool() && !b["parse_special"].b);
+                const std::vector<int> ids = special ? tok.encode(text) : tok.encode_plain(text);
+                Value t = Value::array();
+                const bool pieces = b["with_pieces"].truthy();
+                for (int id : ids) {
+                    if (!pieces) { t.push(id); continue; }
+                    Value o = Value::object();
+                    o.set("id", id);
+                    o.set("piece", tok.piece(id));
+                    t.push(o);
+                }
+                Value o = Value::object();
+                o.set("tokens", t);
+                return c.json(200, o, keep);
+            }
+            if (p == "/detokenize") {
+                std::string s;
+                for (auto& x : b["tokens"].a) s += tok.piece((int) x.integer());
+                Value o = Value::object();
+                o.set("content", s);
+                return c.json(200, o, keep);
+            }
+            if (p == "/apply-template") {
+                Job tmp;
+                const std::string text = build_chat(b, tmp);
+                Value o = Value::object();
+                o.set("prompt", text);
+                o.set("n_tokens", (int) tmp.prompt.size());
+                o.set("static_tokens", (int) tmp.static_tokens);
+                return c.json(200, o, keep);
+            }
+            if (g_state != 1) return c.json(503, error_body(503, "Loading model"), keep);
+            auto j = new_job(chat_ep);
+            j->s.t_recv = t_recv;
+            if (chat_ep) build_chat(b, *j);
+            else build_text(b, *j);
+            return run_job(c, r, j);
+        } catch (const chat::Error& ex) {
+            ++met.errors;
+            return c.json(400, error_body(400, ex.what()), keep);
+        }
+    }
+
+    void connection(int fd) {
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        timeval tv{600, 0};   // an idle keep-alive connection is closed after 10 minutes
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        Conn c;
+        c.fd = fd;
+        for (;;) {
+            Request r;
+            int status = 0;
+            std::string err;
+            const int got = c.read_request(r, status, err);
+            if (got == 0) break;
+            if (got < 0) { c.json(status, error_body(status, err), false); break; }
+            if (!handle(c, r) || !r.keep_alive) break;
+        }
+        ::shutdown(fd, SHUT_RDWR);
+        ::close(fd);
+    }
+
+    int listen_fd = -1;
+    bool open_listener() {
+        addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_PASSIVE;
+        const std::string ps = std::to_string(port);
+        if (getaddrinfo(host.c_str(), ps.c_str(), &hints, &res) != 0 || !res) { std::fprintf(stderr, "serve: cannot resolve %s\n", host.c_str()); return false; }
+        for (addrinfo* a = res; a; a = a->ai_next) {
+            const int fd = ::socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+            if (fd < 0) continue;
+            int one = 1;
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            if (::bind(fd, a->ai_addr, a->ai_addrlen) == 0 && ::listen(fd, 128) == 0) { listen_fd = fd; break; }
+            ::close(fd);
+        }
+        freeaddrinfo(res);
+        if (listen_fd < 0) { std::fprintf(stderr, "serve: cannot listen on %s:%d (%s)\n", host.c_str(), port, std::strerror(errno)); return false; }
+        return true;
+    }
+    void accept_loop() {
+        while (!g_stop) {
+            sockaddr_storage sa;
+            socklen_t sl = sizeof sa;
+            const int fd = ::accept(listen_fd, (sockaddr*) &sa, &sl);
+            if (fd < 0) { if (errno == EINTR) continue; if (g_stop) break; usleep(10000); continue; }
+            std::thread([this, fd] { connection(fd); }).detach();
+        }
+    }
+};
+
+}  // namespace srv

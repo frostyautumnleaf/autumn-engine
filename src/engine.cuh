@@ -20,6 +20,8 @@
 
 #include <fstream>
 #include <functional>
+#include <unordered_map>
+#include <mutex>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
@@ -271,6 +273,16 @@ struct Engine {
     int ctx_max = 0, max_blocks = 0, local_cap = 0;
     std::vector<std::vector<int>> owner;      // [layer][expert]: card 0..2, or 3 for the CPU
     std::vector<std::vector<uint32_t>> counts;
+    // the placement as it moves (rebalance): each expert's slot on its card (-1 on the CPU), each card's slots' experts
+    std::vector<std::vector<int>> slot_of;                   // [layer][expert]
+    std::vector<std::vector<std::vector<int>>> at_slot;      // [card][layer][slot]
+    // recent routing, decayed by half every rb_half_life tokens: what the rebalance goes by
+    std::vector<std::vector<float>> recent;
+    double recent_tokens = 0, rb_half_life = 2048;
+    std::vector<int> lp_card;                    // the card the layer-split prefill runs each layer on (empty: none)
+    std::function<void()> on_placement;          // after a rebalance moved experts (the layer-split prefill's tables)
+    long long n_swaps = 0;
+    double swap_ms = 0, rb_t_host = 0, rb_t_up = 0;
     std::string profile_path, strata_profile;
     CpuExperts cpu;
     std::unique_ptr<SockPool> pool[2];
@@ -341,6 +353,7 @@ struct Engine {
         base = base.substr(base.find_last_of('/') + 1);
         profile_path = dir + "/" + base + ".experts";
         counts.assign(h.n_layer, std::vector<uint32_t>(h.n_expert, 0));
+        recent.assign(h.n_layer, std::vector<float>(h.n_expert, 0.f));
         std::ifstream f(profile_path, std::ios::binary);
         if (f) {
             for (auto& v : counts) f.read(reinterpret_cast<char*>(v.data()), (std::streamsize) (v.size() * 4));
@@ -682,14 +695,27 @@ struct Engine {
         for (int l = 0; l < h.n_layer; ++l) {
             LayerC& L = k.L[l];
             std::vector<int> mine;
-            std::vector<int> place(h.n_expert);
-            // slots on every card in expert order; the table is the same on every card
+            // slots on every card in expert order at the start (a rebalance moves them); the table is the same on every card
             std::vector<int> next(4, 0);
             for (int e = 0; e < h.n_expert; ++e) {
                 const int o = owner[l][e];
-                place[e] = (o << 24) | next[o]++;
                 if (o == c) mine.push_back(e);
             }
+            {
+                std::lock_guard<std::mutex> g(place_mu);
+                if (slot_of.empty()) {
+                    slot_of.assign(h.n_layer, std::vector<int>(h.n_expert, -1));
+                    at_slot.assign(C, std::vector<std::vector<int>>(h.n_layer));
+                    for (int l2 = 0; l2 < h.n_layer; ++l2) {
+                        std::vector<int> nx(4, 0);
+                        for (int e = 0; e < h.n_expert; ++e) {
+                            const int o = owner[l2][e];
+                            if (o < 3) { slot_of[l2][e] = nx[o]++; at_slot[o][l2].push_back(e); }
+                        }
+                    }
+                }
+            }
+            const std::vector<int> place = place_table(l);
             L.place = dalloc<int>(h.n_expert);
             CK(cudaMemcpy(L.place, place.data(), place.size() * 4, cudaMemcpyHostToDevice));
             L.n_loc = (int) mine.size();
@@ -712,12 +738,183 @@ struct Engine {
         g_arena = Arena{};
     }
 
+    std::mutex place_mu;
+    static constexpr int RB_W = 12;              // swaps a group (the host side on this many threads)
+    uint8_t* rb_stage = nullptr;
+    size_t rb_stage_bytes = 0;
+    cudaStream_t rb_s[3] = {};
+    // a layer's placement table (owner << 24 | slot on the owner; the CPU's experts slot 0)
+    std::vector<int> place_table(int l) const {
+        std::vector<int> place(h.n_expert);
+        for (int e = 0; e < h.n_expert; ++e) place[e] = (owner[l][e] << 24) | std::max(0, owner[l][e] < 3 ? slot_of[l][e] : 0);
+        return place;
+    }
+
+    // ---- moving experts (the server, between requests and during long answers) --------------------------------------
+    // The CPU's most-picked experts of late go to the cards in place of the cards' least-picked: each swap writes the
+    // incoming expert into the outgoing one's slot (on the card) and the outgoing one into the incoming one's record (in
+    // RAM), so neither side changes size.  The cards hold about 4/5 of Swift's experts at a 64K context, and a kind of
+    // text (prose, code) uses mostly its own set, so the placement the profile gave suits one kind and not the other:
+    // the story prompt picked 22% of its experts from the CPU with a profile built mostly on code, 0.3% with one built on
+    // prose.  Only while the engine is idle.  A layer the layer-split prefill runs on a card keeps that card's experts
+    // (the prefill reads them where the decode keeps them; its copy holds the rest).  Returns the number of swaps.
+    int rebalance(int max_swaps, double max_ms, bool verbose = false) {
+        if (!cpu_active || max_swaps <= 0 || slot_of.empty()) return 0;
+        const double t0 = now_ms();
+        // decay: half every rb_half_life tokens since the last time
+        if (recent_tokens > 0) {
+            const float f = (float) std::pow(0.5, recent_tokens / rb_half_life);
+            for (auto& v : recent) for (auto& x : v) x *= f;
+            recent_tokens = 0;
+        }
+        struct Sw { int l, x, b, c; float gain; };
+        std::vector<Sw> plan;
+        const float min_in = 3.f;   // an incoming expert picked at least this often of late
+        for (int l = 0; l < h.n_layer; ++l) {
+            const Tensor* tg = T(l, "ffn_gate_exps.weight");
+            const Tensor* tu = T(l, "ffn_up_exps.weight");
+            const Tensor* td = T(l, "ffn_down_exps.weight");
+            if (!tg || !tu || !td || tg->type != T_Q8_0 || tu->type != T_Q8_0 || td->type != T_Q8_0) continue;
+            std::vector<int> in;
+            for (int e = 0; e < h.n_expert; ++e) if (owner[l][e] == 3 && recent[l][e] >= min_in) in.push_back(e);
+            if (in.empty()) continue;
+            std::sort(in.begin(), in.end(), [&](int a, int b) { return recent[l][a] != recent[l][b] ? recent[l][a] > recent[l][b] : counts[l][a] > counts[l][b]; });
+            // each card's candidates to leave, the least picked first; the card's load in the layer
+            std::vector<std::vector<int>> out(C);
+            std::vector<double> load(C, 0.0);
+            std::vector<size_t> nx(C, 0);
+            for (int c = 0; c < C; ++c) {
+                if (!cards[c].L[l].eg.w || cards[c].L[l].eg.type != W_Q8 || cards[c].L[l].eu.type != W_Q8 || cards[c].L[l].ed.type != W_Q8) continue;
+                if (!lp_card.empty() && lp_card[l] == c) continue;
+                for (int e : at_slot[c][l]) { out[c].push_back(e); load[c] += recent[l][e]; }
+                std::sort(out[c].begin(), out[c].end(), [&](int a, int b) { return recent[l][a] != recent[l][b] ? recent[l][a] < recent[l][b] : counts[l][a] < counts[l][b]; });
+            }
+            for (int x : in) {
+                // the card with the least load whose next candidate is worth replacing
+                int best = -1;
+                for (int c = 0; c < C; ++c) {
+                    if (nx[c] >= out[c].size()) continue;
+                    const int b = out[c][nx[c]];
+                    if (recent[l][x] < 2.f * recent[l][b] + 1.f) continue;
+                    if (best < 0 || load[c] < load[best]) best = c;
+                }
+                if (best < 0) break;
+                const int b = out[best][nx[best]++];
+                load[best] += recent[l][x] - recent[l][b];
+                plan.push_back({l, x, b, best, recent[l][x] - recent[l][b]});
+            }
+        }
+        if (plan.empty()) return 0;
+        // the cards' streams do not wait on plain copies: nothing may still run on them
+        for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaDeviceSynchronize()); }
+        std::sort(plan.begin(), plan.end(), [](const Sw& a, const Sw& b) { return a.gain > b.gain; });
+        if ((int) plan.size() > max_swaps) plan.resize(max_swaps);
+        // the swaps in groups: the host side (the incoming expert in the cards' form, the outgoing one copied into its
+        // record) on several threads, then the uploads
+        const int P = cpu.parts, hf = h.ff / P, hn = h.E / P;
+        const int W = RB_W;
+        const size_t qg = (size_t) h.ff * h.E, dg = (size_t) h.ff * (h.E / 32), qd = (size_t) h.E * h.ff, dd = (size_t) h.E * (h.ff / 32);
+        const size_t qn[3] = {qg, qg, qd}, dn[3] = {dg, dg, dd};
+        if (!rb_stage) {   // pinned staging, one expert in the cards' form per worker
+            rb_stage_bytes = (qg * 2 + qd) + (dg * 2 + dd) * 2;
+            CK(cudaHostAlloc(&rb_stage, rb_stage_bytes * W, cudaHostAllocPortable));
+            for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamCreateWithFlags(&rb_s[c], cudaStreamNonBlocking)); }
+        }
+        auto stage_q = [&](int w, int i) { size_t o = 0; for (int k2 = 0; k2 < i; ++k2) o += qn[k2]; return reinterpret_cast<int8_t*>(rb_stage + rb_stage_bytes * w + o); };
+        auto stage_d = [&](int w, int i) { size_t o = qg * 2 + qd; for (int k2 = 0; k2 < i; ++k2) o += dn[k2] * 2; return reinterpret_cast<uint16_t*>(rb_stage + rb_stage_bytes * w + o); };
+        std::vector<int> touched(h.n_layer, 0);
+        int done = 0;
+        for (size_t g0 = 0; g0 < plan.size(); g0 += W) {
+            if (now_ms() - t0 > max_ms) break;
+            const int n = (int) std::min<size_t>(W, plan.size() - g0);
+            const double tg0 = now_ms();
+            std::vector<std::thread> th;
+            for (int w = 0; w < n; ++w)
+                th.emplace_back([&, w]() {
+                    const Sw& sw = plan[g0 + w];
+                    const int l = sw.l;
+                    const Tensor* t3[3] = {T(l, "ffn_gate_exps.weight"), T(l, "ffn_up_exps.weight"), T(l, "ffn_down_exps.weight")};
+                    // the incoming expert's rows, from the file, in the cards' form (quants, fp16 scales; a block with a
+                    // zero scale gets zero quants, as the loader does)
+                    for (int i = 0; i < 3; ++i) {
+                        const Tensor* t = t3[i];
+                        const int64_t rows = i == 2 ? h.E : h.ff, cols = t->ne[0], nb = cols / 32;
+                        const size_t rb = t->row_bytes();
+                        for (int64_t r = 0; r < rows; ++r) {
+                            const uint8_t* p = t->data + ((size_t) sw.x * rows + r) * rb;
+                            int8_t* q = stage_q(w, i) + r * cols;
+                            uint16_t* dsc = stage_d(w, i) + r * nb;
+                            for (int64_t bk = 0; bk < nb; ++bk) {
+                                uint16_t sc;
+                                std::memcpy(&sc, p + 34 * bk, 2);
+                                dsc[bk] = sc;
+                                if ((sc & 0x7fff) == 0) std::memset(q + 32 * bk, 0, 32);
+                                else std::memcpy(q + 32 * bk, p + 34 * bk + 2, 32);
+                            }
+                        }
+                    }
+                    // the outgoing expert into the incoming one's record, part by part as the loader lays them
+                    const int64_t off = cpu.off[l][sw.x];
+                    const size_t rg = t3[0]->row_bytes(), rd = t3[2]->row_bytes();
+                    for (int p = 0; p < P; ++p) {
+                        uint8_t* dst = cpu.buf[p] + off;
+                        const int64_t g0r = (int64_t) sw.b * h.ff + (int64_t) p * hf, d0r = (int64_t) sw.b * h.E + (int64_t) p * hn;
+                        std::memcpy(dst, t3[0]->data + g0r * rg, (size_t) hf * rg);
+                        std::memcpy(dst + (size_t) hf * rg, t3[1]->data + g0r * rg, (size_t) hf * rg);
+                        std::memcpy(dst + 2 * (size_t) hf * rg, t3[2]->data + d0r * rd, (size_t) hn * rd);
+                    }
+                });
+            for (auto& t : th) t.join();
+            const double th0 = now_ms();
+            rb_t_host += th0 - tg0;
+            // the uploads, each card's on its own stream (the three at once)
+            for (int w = 0; w < n; ++w) {
+                const Sw& sw = plan[g0 + w];
+                const int l = sw.l, c = sw.c, sl = slot_of[l][sw.b];
+                LayerC& L = cards[c].L[l];
+                CK(cudaSetDevice(c));
+                DevMat* M[3] = {&L.eg, &L.eu, &L.ed};
+                for (int i = 0; i < 3; ++i) {
+                    CK(cudaMemcpyAsync(M[i]->w + (size_t) sl * M[i]->w_stride, stage_q(w, i), qn[i], cudaMemcpyHostToDevice, rb_s[c]));
+                    CK(cudaMemcpyAsync(M[i]->d + (size_t) sl * M[i]->d_stride, stage_d(w, i), dn[i] * 2, cudaMemcpyHostToDevice, rb_s[c]));
+                }
+            }
+            for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(rb_s[c])); }
+            rb_t_up += now_ms() - th0;
+            for (int w = 0; w < n; ++w) {
+                const Sw& sw = plan[g0 + w];
+                const int l = sw.l, c = sw.c, sl = slot_of[l][sw.b];
+                cpu.off[l][sw.b] = cpu.off[l][sw.x];
+                cpu.off[l][sw.x] = -1;
+                owner[l][sw.x] = c; owner[l][sw.b] = 3;
+                slot_of[l][sw.x] = sl; slot_of[l][sw.b] = -1;
+                at_slot[c][l][sl] = sw.x;
+                touched[l] = 1;
+                ++done;
+            }
+        }
+        for (int l = 0; l < h.n_layer; ++l) {
+            if (!touched[l]) continue;
+            const std::vector<int> place = place_table(l);
+            for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaMemcpy(cards[c].L[l].place, place.data(), place.size() * 4, cudaMemcpyHostToDevice)); }
+        }
+        if (done && on_placement) on_placement();
+        n_swaps += done;
+        swap_ms += now_ms() - t0;
+        if (verbose) std::fprintf(stderr, "rebalance: %d swaps (of %zu planned) in %.1f ms\n", done, plan.size(), now_ms() - t0);
+        return done;
+    }
+
     // the CPU's copies as the placement makes them: how many parts (one pool on socket 1, or the rows halved over both
     // sockets above 40% of the experts) and the bytes of all parts together
     std::pair<int, size_t> cpu_layout() const {
         int count = 0;
         for (int l = 0; l < h.n_layer; ++l) for (int e = 0; e < h.n_expert; ++e) count += owner[l][e] == 3;
-        const int P = (double) count / ((double) h.n_layer * h.n_expert) > 0.40 ? 2 : 1;
+        // both sockets' memory and cores when the CPU holds many experts, or when tokens come in verify batches (MTP: a
+        // batch's experts read at twice the bandwidth; 110 -> 124 tok/s on Swift), one socket for one-token decoding (two
+        // pools' syncs cost more there: 74.6 -> 62.9 tok/s); AE_CPU_PARTS=1|2 to choose
+        int P = (double) count / ((double) h.n_layer * h.n_expert) > 0.40 || MV > 1 ? 2 : 1;
+        if (const char* v = std::getenv("AE_CPU_PARTS")) P = std::atoi(v) == 2 ? 2 : 1;
         size_t total = 0;
         for (int l = 0; l < h.n_layer; ++l) {
             const size_t per = 2 * (size_t) (h.ff / P) * T(l, "ffn_gate_exps.weight")->row_bytes() + (size_t) (h.E / P) * T(l, "ffn_down_exps.weight")->row_bytes();
@@ -777,9 +974,8 @@ struct Engine {
                 m.release_bytes(*cpu.tu[l], (size_t) e * h.ff * rg, (size_t) h.ff * rg, lean);
                 m.release_bytes(*cpu.td[l], (size_t) e * h.E * rd, (size_t) h.E * rd, lean);
             }
-        std::vector<int> c0, c1;
         const int threads = std::getenv("AE_CPU_THREADS") ? std::atoi(std::getenv("AE_CPU_THREADS")) : 10;
-        for (int i = 0; i < threads; ++i) { c0.push_back(3 + i); c1.push_back(17 + i); }
+        const std::vector<int> c0 = pool_cores(0, threads), c1 = pool_cores(1, threads);
         if (P == 1) pool[0] = std::make_unique<SockPool>(c1);
         else { pool[0] = std::make_unique<SockPool>(c0); pool[1] = std::make_unique<SockPool>(c1); }
         cpu_active = true;
@@ -847,10 +1043,14 @@ struct Engine {
                         }
                     };
                 };
+                const double ta = now_ms();
                 for (int p = 0; p < P; ++p) pool[p]->start(gu(p));
                 for (int p = 0; p < P; ++p) pool[p]->wait();
+                const double tb = now_ms();
                 for (int p = 0; p < P; ++p) pool[p]->start(dn(p));
                 for (int p = 0; p < P; ++p) pool[p]->wait();
+                const double tcc = now_ms();
+                cpu_ph[0] += ta - tc0; cpu_ph[1] += tb - ta; cpu_ph[2] += tcc - tb;
                 for (int i = 0; i < E; ++i) { float v = 0.f; for (int j = 0; j < cnt; ++j) v += wv[j] * yd[(size_t) j * E + i]; y[i] = v; }
             } else {
                 std::fill(y.begin(), y.end(), 0.f);
@@ -863,7 +1063,7 @@ struct Engine {
             cpu_experts_done += cnt;
         }
     }
-    double cpu_ms = 0;
+    double cpu_ms = 0, cpu_ph[3] = {0, 0, 0};   // the token path's time: input, gate/up, down (the rest: the sum and the hand-over)
     long long cpu_calls = 0, cpu_experts_done = 0;
     bool lean = false;
 
@@ -891,20 +1091,41 @@ struct Engine {
         if (G > 0) {
             const Tensor *tg = cpu.tg[l], *td = cpu.td[l];
             const size_t rg = tg->row_bytes(), rd = td->row_bytes();
+            // the threads' shares by work, not by rows: a row of a group costs its tokens plus about one for reading
+            // the row (an even split by rows left the threads that drew a many-token group the last to finish)
+            std::vector<int64_t> cw(G + 1, 0);
+            for (int g = 0; g < G; ++g) cw[g + 1] = cw[g] + (int64_t) gpick[g].size() + 1;
+            auto share = [&](int64_t rows, int t, int TT) {
+                auto at = [&](int k) -> int64_t {
+                    if (k >= TT) return (int64_t) G * rows;
+                    const int64_t W = cw[G] * rows * k / TT;   // in row-weight units: group g's rows weigh cw[g+1]-cw[g] each
+                    int lo = 0, hi = G;   // the group whose rows hold weight W
+                    while (hi - lo > 1) { const int mid = (lo + hi) / 2; if (cw[mid] * rows <= W) lo = mid; else hi = mid; }
+                    const int64_t c = cw[lo + 1] - cw[lo];
+                    const int64_t r = std::min<int64_t>(rows, (W - cw[lo] * rows + c - 1) / c);
+                    return (int64_t) lo * rows + r;
+                };
+                return std::pair<int64_t, int64_t>(at(t), at(t + 1));
+            };
             auto gu = [&](int p) {
                 return [&, p](int t) {
                     const int TT = pool[p]->n;
-                    const int64_t tot = (int64_t) G * hf;
-                    for (int64_t i = tot * t / TT; i < tot * (t + 1) / TT; ++i) {
+                    const auto [i0, i1] = share(hf, t, TT);
+                    for (int64_t i = i0; i < i1; ++i) {
                         const int g = (int) (i / hf), rr = (int) (i % hf);
                         const uint8_t* b = cpu.buf[p] + cpu.off[l][gexp[g]];
                         const uint8_t* rowg = b + (size_t) rr * rg;
                         const uint8_t* rowu = b + (size_t) hf * rg + (size_t) rr * rg;
-                        for (int pk : gpick[g]) {
-                            const float* xt = cb_x.data() + (size_t) (pk / K) * E;
-                            const float gv = dot_row(tg->type, rowg, xt, E);
-                            const float uv = dot_row(tg->type, rowu, xt, E);
-                            cb_h[(size_t) pk * ff + (size_t) p * hf + rr] = gv / (1.f + std::exp(-gv)) * uv;
+                        // the row against all the tokens that picked the expert at once (each result as one alone)
+                        const std::vector<int>& pks = gpick[g];
+                        const float* xs[64];
+                        float gv[64], uv[64];
+                        for (size_t c0 = 0; c0 < pks.size(); c0 += 64) {
+                            const int n = (int) std::min<size_t>(64, pks.size() - c0);
+                            for (int t2 = 0; t2 < n; ++t2) xs[t2] = cb_x.data() + (size_t) (pks[c0 + t2] / K) * E;
+                            dot_rows(tg->type, rowg, xs, n, E, gv);
+                            dot_rows(tg->type, rowu, xs, n, E, uv);
+                            for (int t2 = 0; t2 < n; ++t2) cb_h[(size_t) pks[c0 + t2] * ff + (size_t) p * hf + rr] = gv[t2] / (1.f + std::exp(-gv[t2])) * uv[t2];
                         }
                     }
                 };
@@ -912,11 +1133,19 @@ struct Engine {
             auto dn = [&](int p) {
                 return [&, p](int t) {
                     const int TT = pool[p]->n;
-                    const int64_t tot = (int64_t) G * hn;
-                    for (int64_t i = tot * t / TT; i < tot * (t + 1) / TT; ++i) {
+                    const auto [i0, i1] = share(hn, t, TT);
+                    for (int64_t i = i0; i < i1; ++i) {
                         const int g = (int) (i / hn), rr = (int) (i % hn);
                         const uint8_t* row = cpu.buf[p] + cpu.off[l][gexp[g]] + 2 * (size_t) hf * rg + (size_t) rr * rd;
-                        for (int pk : gpick[g]) cb_y[(size_t) pk * E + (size_t) p * hn + rr] = dot_row(td->type, row, cb_h.data() + (size_t) pk * ff, ff);
+                        const std::vector<int>& pks = gpick[g];
+                        const float* xs[64];
+                        float yv[64];
+                        for (size_t c0 = 0; c0 < pks.size(); c0 += 64) {
+                            const int n = (int) std::min<size_t>(64, pks.size() - c0);
+                            for (int t2 = 0; t2 < n; ++t2) xs[t2] = cb_h.data() + (size_t) pks[c0 + t2] * ff;
+                            dot_rows(td->type, row, xs, n, ff, yv);
+                            for (int t2 = 0; t2 < n; ++t2) cb_y[(size_t) pks[c0 + t2] * E + (size_t) p * hn + rr] = yv[t2];
+                        }
                     }
                 };
             };
@@ -1607,6 +1836,7 @@ struct Engine {
                     const int e = ids_b_h[((size_t) l * MB + t) * h.k + j];
                     if (e < 0 || e >= h.n_expert) continue;
                     ++counts[l][e];
+                    recent[l][e] += 1.f;
                     ++picks;
                     cpu_picks += owner[l][e] == 3;
                     ++own_picks[owner[l][e]];
@@ -1616,6 +1846,7 @@ struct Engine {
             for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaGraphLaunch(cards[c].groll, cards[c].s)); }
         }
         pos += n_keep;
+        recent_tokens += n_keep;
         history.resize(pos);
         v_nb = 0;
     }
@@ -1651,12 +1882,14 @@ struct Engine {
                         const int e = ids_b_h[((size_t) l * MB + t) * h.k + j];
                         if (e < 0 || e >= h.n_expert) continue;
                         ++counts[l][e];
+                        recent[l][e] += 1.f;
                         ++picks;
                         cpu_picks += owner[l][e] == 3;
                         ++own_picks[owner[l][e]];
                     }
             pos += nb;
             i += nb;
+            recent_tokens += nb;
             // a line every 16,384 tokens on long prompts
             if (toks.size() >= 32768 && (i / MB) % std::max(1, 16384 / MB) == 0 && i < toks.size())
                 std::fprintf(stderr, "prefill: %zu of %zu tokens, %.0f s\n", i, toks.size(), (now_ms() - t_start) / 1000.0);
@@ -1724,11 +1957,13 @@ struct Engine {
                 const int e = ids_h[l * h.k + j];
                 if (e < 0 || e >= h.n_expert) continue;
                 ++counts[l][e];
+                recent[l][e] += 1.f;
                 ++picks;
                 cpu_picks += owner[l][e] == 3;
                     ++own_picks[owner[l][e]];
             }
         ++pos;
+        recent_tokens += 1;
     }
 
     // a new sequence: positions from 0, the recurrent states and conv histories cleared (the KV cache is overwritten)
@@ -1748,27 +1983,97 @@ struct Engine {
 // ---- sampling ---------------------------------------------------------------------------------------------------
 
 struct Sampler {
-    float temp = 0.f, top_p = 0.95f;
+    float temp = 0.f, top_p = 0.95f, min_p = 0.f;
     int top_k = 20;
+    // penalties over the tokens generated so far (note()): OpenAI's presence and frequency penalties, the
+    // multiplicative repetition penalty (> 1 discourages); a bias added to given tokens' logits
+    float presence = 0.f, frequency = 0.f, repetition = 1.f;
+    std::vector<std::pair<int, float>> bias;
+    std::unordered_map<int, int> seen;
     std::mt19937_64 rng{42};
-    // the tokens that can be drawn (top k, then top p) and their weights (unnormalised), most likely first
+    bool adjusts() const { return presence != 0.f || frequency != 0.f || repetition != 1.f || !bias.empty(); }
+    // forced tokens (the start of a tool call a request requires): once the token `force_after` is noted (-1: from the
+    // first token on), the next tokens are force_seq's whatever the logits say; a draft stays only if it is the forced one
+    // After them, with one_of: the next tokens must spell one of those strings (a tool's name and ">\n"), each token
+    // the likeliest that keeps the text on one of them (pieces: every token's bytes).
+    std::vector<int> force_seq;
+    int force_after = -1, force_at = -1;   // force_at: the next forced token's index once armed, -1 before
+    std::vector<std::string> one_of;
+    const std::vector<std::string>* pieces = nullptr;
+    std::string typed;
+    bool choosing = false;
+    void force(std::vector<int> seq, int after, std::vector<std::string> choices = {}) {
+        force_seq = std::move(seq);
+        force_after = after;
+        one_of = std::move(choices);
+        force_at = after < 0 && !force_seq.empty() ? 0 : -1;
+    }
+    int forced() const { return force_at >= 0 && force_at < (int) force_seq.size() ? force_seq[force_at] : -1; }
+    void note(int tok) {
+        if (forced() >= 0) {
+            if (++force_at == (int) force_seq.size() && !one_of.empty() && pieces) { choosing = true; typed.clear(); }
+        } else if (choosing) {
+            typed += (*pieces)[tok];
+            for (const auto& c : one_of) if (typed == c) choosing = false;   // a whole one (the mask keeps it on them)
+        } else if (force_at < 0 && !force_seq.empty() && tok == force_after) force_at = 0;
+        if (presence != 0.f || frequency != 0.f || repetition != 1.f) ++seen[tok];
+    }
+    // the choice's mask: a token stays if its bytes continue the text typed so far along one of the strings
+    void mask(float* logits, int n) const {
+        const int nv = std::min(n, (int) pieces->size());
+        for (int i = 0; i < n; ++i) {
+            bool ok = false;
+            if (i < nv) {
+                const std::string& p = (*pieces)[i];
+                if (!p.empty())
+                    for (const auto& c : one_of)
+                        if (typed.size() + p.size() <= c.size() && c.compare(0, typed.size(), typed) == 0 && c.compare(typed.size(), p.size(), p) == 0) { ok = true; break; }
+            }
+            if (!ok) logits[i] = -INFINITY;
+        }
+    }
+    void apply(float* logits, int n) const {
+        for (const auto& [id, c] : seen) {
+            if (id < 0 || id >= n) continue;
+            float& l = logits[id];
+            if (repetition != 1.f) l = l > 0 ? l / repetition : l * repetition;
+            l -= frequency * (float) c + (c > 0 ? presence : 0.f);
+        }
+        for (const auto& [id, b] : bias) if (id >= 0 && id < n) logits[id] += b;
+    }
+    // the tokens that can be drawn (top k, then top p, then min p) and their weights (unnormalised), most likely first
     void cands(const float* logits, int n, std::vector<std::pair<float, int>>& c, std::vector<double>& p) {
-        const int kk = top_k > 0 ? std::min(top_k, n) : n;
         auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; };
         c.clear();
-        c.reserve(kk);
-        for (int i = 0; i < n; ++i) {
-            if ((int) c.size() < kk) { c.push_back({logits[i], i}); std::push_heap(c.begin(), c.end(), cmp); }
-            else if (logits[i] > c.front().first) { std::pop_heap(c.begin(), c.end(), cmp); c.back() = {logits[i], i}; std::push_heap(c.begin(), c.end(), cmp); }
+        if (top_k > 0 && top_k <= 4096) {
+            const int kk = std::min(top_k, n);
+            c.reserve(kk);
+            for (int i = 0; i < n; ++i) {
+                if ((int) c.size() < kk) { c.push_back({logits[i], i}); std::push_heap(c.begin(), c.end(), cmp); }
+                else if (logits[i] > c.front().first) { std::pop_heap(c.begin(), c.end(), cmp); c.back() = {logits[i], i}; std::push_heap(c.begin(), c.end(), cmp); }
+            }
+        } else {
+            // no top k (or a large one): every token whose weight is above e^-30 of the best one's (the rest hold
+            // less than 1e-8 of the mass in all), then the top k of those
+            float mx = logits[0];
+            for (int i = 1; i < n; ++i) mx = std::max(mx, logits[i]);
+            const float cut = mx - 30.f * std::max(temp, 1e-3f);
+            for (int i = 0; i < n; ++i) if (logits[i] >= cut) c.push_back({logits[i], i});
+            if (top_k > 0 && (int) c.size() > top_k) { std::partial_sort(c.begin(), c.begin() + top_k, c.end(), cmp); c.resize(top_k); }
         }
         std::sort(c.begin(), c.end(), cmp);
         const float mx = c[0].first;
         double sum = 0;
-        p.assign(kk, 0.0);
-        for (int i = 0; i < kk; ++i) { p[i] = std::exp((c[i].first - mx) / temp); sum += p[i]; }
+        p.assign(c.size(), 0.0);
+        for (size_t i = 0; i < c.size(); ++i) { p[i] = std::exp((c[i].first - mx) / temp); sum += p[i]; }
         double acc = 0;
-        int keep = kk;
-        for (int i = 0; i < kk; ++i) { acc += p[i] / sum; if (acc >= top_p) { keep = i + 1; break; } }
+        size_t keep = c.size();
+        for (size_t i = 0; i < c.size(); ++i) { acc += p[i] / sum; if (acc >= top_p) { keep = i + 1; break; } }
+        if (min_p > 0.f) {
+            size_t m = 1;
+            while (m < keep && p[m] >= min_p * p[0]) ++m;
+            keep = m;
+        }
         c.resize(keep);
         p.resize(keep);
     }
@@ -1780,7 +2085,10 @@ struct Sampler {
         for (size_t i = p.size(); i-- > 0;) if (p[i] > 0) return c[i].second;
         return c[0].second;
     }
-    int operator()(const float* logits, int n) {
+    int operator()(float* logits, int n) {
+        if (adjusts()) apply(logits, n);
+        if (const int f = forced(); f >= 0) return f;
+        if (choosing) mask(logits, n);
         int best = 0;
         for (int i = 1; i < n; ++i) if (logits[i] > logits[best]) best = i;
         if (temp <= 0.f) return best;
@@ -1792,8 +2100,11 @@ struct Sampler {
     // speculative decoding with a draft that is the draft model's most likely token (draft < 0: none): greedy, the
     // draft stays when it is the most likely token; sampling, it stays with the probability the distribution gives it,
     // else the token is drawn from the distribution without it (so the tokens are drawn as without drafts)
-    int spec(const float* logits, int n, int draft, bool& ok) {
+    int spec(float* logits, int n, int draft, bool& ok) {
         ok = false;
+        if (adjusts()) apply(logits, n);
+        if (const int f = forced(); f >= 0) { ok = draft == f; return f; }
+        if (choosing) mask(logits, n);
         if (temp <= 0.f) {
             int best = 0;
             for (int i = 1; i < n; ++i) if (logits[i] > logits[best]) best = i;

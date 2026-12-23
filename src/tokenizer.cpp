@@ -223,6 +223,35 @@ std::vector<int> Tokenizer::encode(const std::string& text) const {
     return out;
 }
 
+void Tokenizer::encode_plain(const std::string& text, std::vector<int>& out) const {
+    size_t pos = 0;
+    auto plain = [&](const std::string& part) {
+        if (part.empty()) return;
+        Cps cs = decode(part);
+        for (auto [b, e] : presplit(cs.cp)) bpe(part.substr(cs.off[b], cs.off[e] - cs.off[b]), out);
+    };
+    while (pos < text.size()) {
+        size_t best_at = std::string::npos;
+        int best_id = -1;
+        size_t best_len = 0;
+        for (const auto& [s, id] : specials_) {
+            if (types_[id] != 4) continue;
+            size_t f = text.find(s, pos);
+            if (f != std::string::npos && (f < best_at || (f == best_at && s.size() > best_len))) { best_at = f; best_id = id; best_len = s.size(); }
+        }
+        if (best_id < 0) { plain(text.substr(pos)); break; }
+        plain(text.substr(pos, best_at - pos));
+        out.push_back(best_id);
+        pos = best_at + best_len;
+    }
+}
+
+std::vector<int> Tokenizer::encode_plain(const std::string& text) const {
+    std::vector<int> out;
+    encode_plain(text, out);
+    return out;
+}
+
 std::string Tokenizer::piece(int id) const {
     if (id < 0 || id >= (int) tokens_.size()) return "";
     const std::string& t = tokens_[id];

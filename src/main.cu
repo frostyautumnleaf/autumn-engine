@@ -25,6 +25,7 @@
 #include <thread>
 #include <memory>
 #include <atomic>
+#include <csignal>
 #include <functional>
 #include <immintrin.h>
 #include <pthread.h>
@@ -48,6 +49,58 @@ static void pin_core(int core) {
     CPU_ZERO(&set);
     CPU_SET(core, &set);
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
+
+// a float (or other) buffer that starts on a cache line and owns whole cache lines, so no other data shares them
+template <class T>
+struct AlignedBuf {
+    T* p = nullptr;
+    size_t n = 0;
+    AlignedBuf() = default;
+    explicit AlignedBuf(size_t count) { resize(count); }
+    AlignedBuf(const AlignedBuf&) = delete;
+    AlignedBuf& operator=(const AlignedBuf&) = delete;
+    ~AlignedBuf() { std::free(p); }
+    void resize(size_t count) {
+        if (count <= n) return;
+        std::free(p);
+        const size_t bytes = (count * sizeof(T) + 127) / 64 * 64;   // whole lines, one spare
+        p = (T*) std::aligned_alloc(64, bytes);
+        std::memset((void*) p, 0, bytes);
+        n = count;
+    }
+    T* data() { return p; }
+    const T* data() const { return p; }
+    T& operator[](size_t i) { return p[i]; }
+    const T& operator[](size_t i) const { return p[i]; }
+    size_t size() const { return n; }
+};
+
+// "1-7,33" -> {1,2,...,7,33}
+static std::vector<int> parse_cores(const char* s) {
+    std::vector<int> v;
+    while (s && *s) {
+        char* e = nullptr;
+        const long a = std::strtol(s, &e, 10);
+        if (e == s) break;
+        long b = a;
+        s = e;
+        if (*s == '-') { b = std::strtol(s + 1, &e, 10); s = e; }
+        for (long c = a; c <= b; ++c) v.push_back((int) c);
+        if (*s == ',') ++s;
+    }
+    return v;
+}
+
+// the CPU experts' pools: socket 0's and socket 1's cores (AE_CORES0, AE_CORES1). Socket 0's default leaves out 8-15,
+// which another service on the remote PC is confined to (sharing a core with it stalls a whole pool's phase), and core
+// 0 (the cards' launches); socket 1's leaves core 16 to the CPU member.
+static std::vector<int> pool_cores(int socket, int threads) {
+    std::vector<int> v = parse_cores(std::getenv(socket == 0 ? "AE_CORES0" : "AE_CORES1"));
+    if (!v.empty()) return v;
+    if (socket == 0) for (int i = 0; i < std::min(threads, 7); ++i) v.push_back(1 + i);
+    else for (int i = 0; i < std::min(threads, 15); ++i) v.push_back(17 + i);
+    return v;
 }
 
 static double now_ms() {
@@ -1536,7 +1589,72 @@ static void split_attn_bench(const Model& m, int ctx) {
 // ---- routed experts on the CPU (the ones that do not fit on the cards) -----------------------------------------------
 // One Q8_0 row . x with AVX2: the int8 quants widened to float, the activations kept in float (no activation
 // quantisation), the fp16 block scale converted by F16C.
+// One Q8_0 row against N vectors at once: the row's int8 values widened once a block for all N; each result is the
+// same sequence of operations as one vector alone (per lane: four FMAs into a block sum from +0, then acc += d * sum,
+// blocks in order; the lanes summed as below), so every result has the bits of the one-vector dot.  U blocks a turn
+// (independent block sums in flight: the one-vector case is bound by its FMA chain, not by the loads).
+template <int N, int U>
+static inline void dot_q8_n(const uint8_t* p, const float* const* xs, int64_t cols, float* out) {
+    __m256 acc[N];
+    for (int t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
+    const __m256 z = _mm256_setzero_ps();
+    const int64_t nb = cols / 32;
+    auto widen = [](const uint8_t* q) { return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q)))); };
+    int64_t b = 0;
+    for (; b + U <= nb; b += U) {
+        __m256 q[U][4], d[U];
+        for (int u = 0; u < U; ++u) {
+            const uint8_t* blk = p + 34 * (b + u);
+            uint16_t h;
+            std::memcpy(&h, blk, 2);
+            d[u] = _mm256_set1_ps(_cvtsh_ss(h));
+            for (int k = 0; k < 4; ++k) q[u][k] = widen(blk + 2 + 8 * k);
+        }
+        for (int t = 0; t < N; ++t) {
+            __m256 sm[U];
+            for (int u = 0; u < U; ++u) {
+                const float* xb = xs[t] + 32 * (b + u);
+                __m256 s0 = _mm256_fmadd_ps(q[u][0], _mm256_loadu_ps(xb), z);
+                s0 = _mm256_fmadd_ps(q[u][1], _mm256_loadu_ps(xb + 8), s0);
+                s0 = _mm256_fmadd_ps(q[u][2], _mm256_loadu_ps(xb + 16), s0);
+                sm[u] = _mm256_fmadd_ps(q[u][3], _mm256_loadu_ps(xb + 24), s0);
+            }
+            for (int u = 0; u < U; ++u) acc[t] = _mm256_fmadd_ps(d[u], sm[u], acc[t]);
+        }
+    }
+    for (; b < nb; ++b) {
+        const uint8_t* blk = p + 34 * b;
+        uint16_t h;
+        std::memcpy(&h, blk, 2);
+        const __m256 d = _mm256_set1_ps(_cvtsh_ss(h));
+        __m256 q[4];
+        for (int k = 0; k < 4; ++k) q[k] = widen(blk + 2 + 8 * k);
+        for (int t = 0; t < N; ++t) {
+            const float* xb = xs[t] + 32 * b;
+            __m256 s0 = _mm256_fmadd_ps(q[0], _mm256_loadu_ps(xb), z);
+            s0 = _mm256_fmadd_ps(q[1], _mm256_loadu_ps(xb + 8), s0);
+            s0 = _mm256_fmadd_ps(q[2], _mm256_loadu_ps(xb + 16), s0);
+            s0 = _mm256_fmadd_ps(q[3], _mm256_loadu_ps(xb + 24), s0);
+            acc[t] = _mm256_fmadd_ps(d, s0, acc[t]);
+        }
+    }
+    for (int t = 0; t < N; ++t) {
+        __m128 lo = _mm256_castps256_ps128(acc[t]), hi = _mm256_extractf128_ps(acc[t], 1);
+        lo = _mm_add_ps(lo, hi);
+        lo = _mm_hadd_ps(lo, lo);
+        lo = _mm_hadd_ps(lo, lo);
+        out[t] = _mm_cvtss_f32(lo);
+    }
+}
+
 static float dot_q8_row(const uint8_t* p, const float* x, int64_t cols) {
+    float r;
+    dot_q8_n<1, 2>(p, &x, cols, &r);
+    return r;
+}
+
+// the reference form (one block at a time), for dotcheck
+static float dot_q8_row_ref(const uint8_t* p, const float* x, int64_t cols) {
     __m256 acc = _mm256_setzero_ps();
     for (int64_t b = 0; b < cols / 32; ++b) {
         const uint8_t* blk = p + 34 * b;
@@ -1556,6 +1674,58 @@ static float dot_q8_row(const uint8_t* p, const float* x, int64_t cols) {
     lo = _mm_hadd_ps(lo, lo);
     lo = _mm_hadd_ps(lo, lo);
     return _mm_cvtss_f32(lo);
+}
+
+static float dot_q6k_row(const uint8_t* p, const float* x, int64_t cols);
+
+// one row against n vectors: Q8_0 four at a time, other types one by one
+static void dot_rows(int type, const uint8_t* p, const float* const* xs, int n, int64_t cols, float* out) {
+    if (type != T_Q8_0) { for (int t = 0; t < n; ++t) out[t] = type == T_Q6_K ? dot_q6k_row(p, xs[t], cols) : dot_q8_row(p, xs[t], cols); return; }
+    int t = 0;
+    for (; t + 4 <= n; t += 4) dot_q8_n<4, 1>(p, xs + t, cols, out + t);
+    switch (n - t) {
+        case 3: dot_q8_n<3, 1>(p, xs + t, cols, out + t); break;
+        case 2: dot_q8_n<2, 1>(p, xs + t, cols, out + t); break;
+        case 1: dot_q8_n<1, 2>(p, xs + t, cols, out + t); break;
+        default: break;
+    }
+}
+
+// dotcheck: the fast forms against the reference, bit for bit, and their speeds
+static int dot_check() {
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<float> ud(-2.f, 2.f);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    const int cols = 2048, rows = 768, T = 7;
+    std::vector<uint8_t> w((size_t) rows * cols / 32 * 34);
+    for (size_t b = 0; b < w.size() / 34; ++b) {
+        const uint16_t h = _cvtss_sh(ud(rng) * 0.01f, 0);
+        std::memcpy(&w[b * 34], &h, 2);
+        for (int k = 0; k < 32; ++k) w[b * 34 + 2 + k] = (uint8_t) (int8_t) qd(rng);
+    }
+    std::vector<std::vector<float>> x(T, std::vector<float>(cols));
+    for (auto& v : x) for (auto& f : v) f = ud(rng);
+    const float* xs[T];
+    for (int t = 0; t < T; ++t) xs[t] = x[t].data();
+    long bad = 0;
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* row = w.data() + (size_t) r * cols / 32 * 34;
+        float got[T];
+        for (int n = 1; n <= T; ++n) {
+            dot_rows(T_Q8_0, row, xs, n, cols, got);
+            for (int t = 0; t < n; ++t) { const float ref = dot_q8_row_ref(row, xs[t], cols); bad += std::memcmp(&ref, &got[t], 4) != 0; }
+        }
+        const float one = dot_q8_row(row, xs[0], cols), ref = dot_q8_row_ref(row, xs[0], cols);
+        bad += std::memcmp(&one, &ref, 4) != 0;
+    }
+    auto time = [&](auto f) { const double t0 = now_ms(); for (int it = 0; it < 20; ++it) f(); return (now_ms() - t0) / 20; };
+    volatile float sink = 0;
+    const double t_ref = time([&] { for (int r = 0; r < rows; ++r) for (int t = 0; t < 4; ++t) sink = sink + dot_q8_row_ref(w.data() + (size_t) r * cols / 32 * 34, xs[t], cols); });
+    const double t_one = time([&] { for (int r = 0; r < rows; ++r) for (int t = 0; t < 4; ++t) sink = sink + dot_q8_row(w.data() + (size_t) r * cols / 32 * 34, xs[t], cols); });
+    const double t_four = time([&] { float o[4]; for (int r = 0; r < rows; ++r) { dot_rows(T_Q8_0, w.data() + (size_t) r * cols / 32 * 34, xs, 4, cols, o); sink = sink + o[0]; } });
+    std::printf("dot_q8: %ld results differ from the reference (of %d); 768x2048 rows x 4 vectors, one core: reference %.2f ms, "
+                "unrolled %.2f ms, four at once %.2f ms\n", bad, rows * (T * (T + 1) / 2 + 1), t_ref, t_one, t_four);
+    return bad ? 1 : 0;
 }
 
 // One Q6_K row . x with AVX2, in ggml's layout (a 256-value block: 128 bytes of low 4 bits, 64 of high 2 bits, 16 int8
@@ -1656,9 +1826,13 @@ struct Pool {
 struct SockPool {
     int n;
     std::vector<std::thread> th;
-    std::atomic<int> gen{0}, done{0};
-    std::atomic<bool> stop{false};
-    std::function<void(int)> job;
+    // each on its own cache line: the workers poll gen, write done once a job, and read job; the member thread polls
+    // done (from the other socket for socket 0's pool)
+    alignas(64) std::atomic<int> gen{0};
+    alignas(64) std::atomic<int> done{0};
+    alignas(64) std::atomic<bool> stop{false};
+    alignas(64) std::function<void(int)> job;
+    char pad_[64];
     explicit SockPool(const std::vector<int>& cores) : n((int) cores.size()) {
         for (int t = 0; t < n; ++t)
             th.emplace_back([this, t, core = cores[t]]() {
@@ -1684,6 +1858,101 @@ struct SockPool {
     void wait() { while (done.load(std::memory_order_acquire) < n) _mm_pause(); }
     ~SockPool() { stop.store(true, std::memory_order_release); gen.fetch_add(1); for (auto& t : th) t.join(); }
 };
+
+// cpubench: the token path's CPU experts on synthetic Q8_0 experts of Swift's shape (2048 x 512), no cards: per call
+// `cnt` random experts, gate/up then down, rows split over one pool (socket 1) or two (each socket its half of every
+// expert's rows, from its own memory), the calling thread on core 16 as in the engine
+static int cpu_bench(int argc, char** argv) {
+    const int E = 2048, ff = 512, nexp = 640;
+    const int threads = argc > 2 ? std::atoi(argv[2]) : 10, cnt = argc > 3 ? std::atoi(argv[3]) : 2, calls = 3000;
+    pin_core(16);
+    const size_t rg = E / 32 * 34, rd = ff / 32 * 34;
+    for (int P : {1, 2}) {
+        const int hf = ff / P, hn = E / P;
+        const size_t per = ((2 * (size_t) hf * rg + (size_t) hn * rd) + 63) / 64 * 64, total = per * nexp;
+        uint8_t* buf[2] = {nullptr, nullptr};
+        std::vector<std::thread> th;
+        for (int p = 0; p < P; ++p)
+            th.emplace_back([&, p]() {
+                pin_core(P == 1 || p == 1 ? 31 : 1);
+                const size_t sz = (total + 4095) / 4096 * 4096;
+                uint8_t* b = (uint8_t*) std::aligned_alloc(4096, sz);
+                std::mt19937 rng(p);
+                for (size_t o = 0; o < sz; o += 34) { const uint16_t h = 0x2000 + (rng() & 0x3ff); std::memcpy(b + o, &h, 2); }
+                for (size_t o = 0; o < sz; o += 64) if (o % 34 > 2) b[o] = (uint8_t) rng();
+                buf[p] = b;
+            });
+        for (auto& t : th) t.join();
+        const std::vector<int> c0 = pool_cores(0, threads), c1 = pool_cores(1, threads);
+        std::unique_ptr<SockPool> pool[2];
+        if (P == 1) pool[0] = std::make_unique<SockPool>(c1);
+        else { pool[0] = std::make_unique<SockPool>(c0); pool[1] = std::make_unique<SockPool>(c1); }
+        // each buffer on cache lines of its own (adjacent heap blocks put x, read by every thread for every row, on a
+        // line with the first of hbuf, written by one thread: from two sockets that line goes back and forth all the time)
+        AlignedBuf<float> x(E), hbuf((size_t) std::max(cnt, 1) * ff), yd((size_t) std::max(cnt, 1) * E);
+        for (int i = 0; i < E; ++i) x[i] = 0.01f;
+        std::mt19937 rng(7);
+        std::vector<int> ex(cnt);
+        double t_gu = 0, t_dn = 0;
+        // per thread: the delay from the start to its beginning, and its busy time (gate/up and down together)
+        std::vector<double> d0[2], b0[2];
+        for (int p = 0; p < P; ++p) { d0[p].assign(pool[p]->n, 0); b0[p].assign(pool[p]->n, 0); }
+        double t_start = 0;
+        const bool rec = true;
+        for (int it = 0; it < calls + 200; ++it) {
+            for (int j = 0; j < cnt; ++j) ex[j] = (int) (rng() % nexp);
+            auto gu = [&](int p) {
+                return [&, p](int t) {
+                    const double s0 = now_ms();
+                    const int TT = pool[p]->n;
+                    const int64_t tot = (int64_t) cnt * hf;
+                    for (int64_t i = tot * t / TT; i < tot * (t + 1) / TT; ++i) {
+                        const int64_t j = i / hf, rr = i % hf;
+                        const uint8_t* b = buf[p] + (size_t) ex[j] * per;
+                        const float g = dot_q8_row(b + rr * rg, x.data(), E), u = dot_q8_row(b + (size_t) hf * rg + rr * rg, x.data(), E);
+                        hbuf[(size_t) j * ff + (size_t) p * hf + rr] = g / (1.f + std::exp(-g)) * u;
+                    }
+                    if (rec && it >= 200) { d0[p][t] += s0 - t_start; b0[p][t] += now_ms() - s0; }
+                };
+            };
+            auto dn = [&](int p) {
+                return [&, p](int t) {
+                    const double s0 = now_ms();
+                    const int TT = pool[p]->n;
+                    const int64_t tot = (int64_t) cnt * hn;
+                    for (int64_t i = tot * t / TT; i < tot * (t + 1) / TT; ++i) {
+                        const int64_t j = i / hn, rr = i % hn;
+                        const uint8_t* b = buf[p] + (size_t) ex[j] * per + 2 * (size_t) hf * rg;
+                        yd[(size_t) j * E + (size_t) p * hn + rr] = dot_q8_row(b + rr * rd, hbuf.data() + (size_t) j * ff, ff);
+                    }
+                    if (rec && it >= 200) { d0[p][t] += s0 - t_start; b0[p][t] += now_ms() - s0; }
+                };
+            };
+            const double t0 = now_ms();
+            t_start = t0;
+            for (int p = 0; p < P; ++p) pool[p]->start(gu(p));
+            for (int p = 0; p < P; ++p) pool[p]->wait();
+            const double t1 = now_ms();
+            t_start = t1;
+            for (int p = 0; p < P; ++p) pool[p]->start(dn(p));
+            for (int p = 0; p < P; ++p) pool[p]->wait();
+            const double t2 = now_ms();
+            if (it >= 200) { t_gu += t1 - t0; t_dn += t2 - t1; }
+        }
+        const double mb = cnt * (2.0 * ff * rg + (double) E * rd) / 1e6;
+        std::printf("P=%d, %zu+%zu threads, %d experts a call: gate/up %.1f us, down %.1f us, %.1f us a call (%.1f GB/s)\n", P, P == 2 ? c0.size() : 0, c1.size(), cnt,
+                    1000 * t_gu / calls, 1000 * t_dn / calls, 1000 * (t_gu + t_dn) / calls, mb / ((t_gu + t_dn) / calls));
+        for (int p = 0; p < P; ++p) {
+            std::printf("   socket %d threads (core: start delay / busy, us a call):", P == 1 ? 1 : p);
+            const std::vector<int>& cs = P == 1 || p == 1 ? c1 : c0;
+            for (int t = 0; t < pool[p]->n; ++t) std::printf(" %d:%.0f/%.0f", cs[t], 1000 * d0[p][t] / calls, 1000 * b0[p][t] / calls);
+            std::printf("\n");
+        }
+        pool[0].reset(); pool[1].reset();
+        for (int p = 0; p < P; ++p) std::free(buf[p]);
+    }
+    return 0;
+}
 
 static void pool_run(Pool& p, std::function<void(int)> f) { p.run(std::move(f)); }
 static void sock_start(SockPool& p, std::function<void(int)> f) { p.start(std::move(f)); }
@@ -1902,6 +2171,7 @@ static void prof(const Model& m) {
 #include "engine.cuh"
 #include "lp.cuh"
 #include "gen.cuh"
+#include "server.cuh"
 
 // ---- text generation ----------------------------------------------------------------------------------------------
 
@@ -1994,6 +2264,9 @@ static void stamp_report(int C, const char* what) {
 
 static int run(const Model& m, int argc, char** argv) {
     std::string prompt, effort = "off", strata_profile, dump_path;
+    int rb_every = 0;   // --rebalance N: move experts to the cards every N tokens of the answer (the first time after --rb-first)
+    int rb_swaps = 24, rb_first = 16;
+    bool rb_prompt = false;   // --rb-prompt: and all it can right after the prompt
     bool raw = false;
     bool no_batch = std::getenv("AE_NO_BATCH") != nullptr;
     if (const char* v = std::getenv("AE_GG_NT")) g_gg_nt = std::atoi(v);
@@ -2023,6 +2296,10 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "--ids") given_ids = parse_ids(next());
         else if (a == "--force") forced = parse_ids(next());
         else if (a == "--dump") dump_path = next();
+        else if (a == "--rebalance") rb_every = std::atoi(next().c_str());
+        else if (a == "--rb-swaps") rb_swaps = std::atoi(next().c_str());
+        else if (a == "--rb-first") rb_first = std::atoi(next().c_str());
+        else if (a == "--rb-prompt") rb_prompt = true;
         else if (a == "--spec") spec = std::max(0, std::min(MT_MAX - 1, std::atoi(next().c_str())));
         else if (a == "--mtp") mtp_path = next();
         else if (a == "--draft") draft = std::max(1, std::min(MT_MAX - 1, std::atoi(next().c_str())));
@@ -2035,7 +2312,7 @@ static int run(const Model& m, int argc, char** argv) {
     Tokenizer tok(m);
     std::string text = prompt;
     // the Qwen4 format (an effort system turn, <think></think> with no padding) or the Qwen3.5/3.8 one, by the model's template
-    const bool qwen4_chat = m.s("tokenizer.chat_template").find("Reasoning effort") != std::string::npos;
+    const bool qwen4_chat = chat::detect(m.s("tokenizer.chat_template")) == chat::Fmt::Qwen4;
     if (!raw && qwen4_chat)
         text = "<|im_start|>system\nReasoning effort is set to " + effort + ".<|im_end|>\n<|im_start|>user\n" + prompt +
                "<|im_end|>\n<|im_start|>assistant\n<think>" + (effort == "off" ? "</think>" : "");
@@ -2090,15 +2367,36 @@ static int run(const Model& m, int argc, char** argv) {
     if (e.cpu_b_calls)
         std::fprintf(stderr, "CPU member in the prefill: %lld layer calls, %.1f ms in all, %lld expert-token items\n", e.cpu_b_calls, e.cpu_b_ms,
                      e.cpu_b_experts);
+    if (rb_every > 0 && rb_prompt) {   // the prompt's own routing first
+        const int n = e.rebalance(1024, 2000);
+        std::fprintf(stderr, "rebalance after the prompt: %d experts moved to the cards in %.0f ms\n", n, e.swap_ms);
+    }
     std::string out;
     int produced = 0;
     double t_first = 0;
     std::vector<int> gen;
     long long rounds = 0, drafted = 0, accepted = 0;
+    auto dump_row = [&](const float* row, int step) {
+        std::vector<std::pair<float, int>> v;
+        for (int i = 0; i < e.h.vocab; ++i) v.push_back({row[i], i});
+        std::partial_sort(v.begin(), v.begin() + 8, v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        double mx = v[0].first, sum = 0;
+        for (int i = 0; i < e.h.vocab; ++i) sum += std::exp((double) row[i] - mx);
+        uint64_t hsh = 1469598103934665603ull;   // FNV-1a of the row's bits: bit-identity between runs
+        for (int i = 0; i < e.h.vocab; ++i) { uint32_t u; std::memcpy(&u, row + i, 4); hsh = (hsh ^ u) * 1099511628211ull; }
+        std::fprintf(dump, "{\"step\": %d, \"hash\": \"%016llx\", \"top\": [", step, (unsigned long long) hsh);
+        for (int j = 0; j < 8; ++j) std::fprintf(dump, "%s[%d, %.6g]", j ? ", " : "", v[j].second, std::exp((double) v[j].first - mx) / sum);
+        std::fprintf(dump, "]}\n");
+    };
     if (mtp) {
         // speculative decoding with the MTP block's drafts (and the prompt lookup's, --ngram)
         eng::Generator G(e, mtp.get(), smp);
         G.draft = draft; G.min_p = draft_min_p; G.ngram = ngram;
+        G.rb_every = rb_every;
+        G.rb_swaps = rb_swaps;
+        G.rb_ms = 1e9;
+        G.rb_first = rb_first;
+        if (dump) G.on_logits = [&](const float* row, int) { dump_row(row, produced); };
         t_first = 0;
         G.generate(n_gen, [&](int tk) -> bool {
             if (t_first == 0) t_first = now_ms();
@@ -2159,16 +2457,7 @@ static int run(const Model& m, int argc, char** argv) {
         }
     }
     for (; produced < n_gen && !(spec > 0 && !oracle.empty()) && !mtp; ++produced) {
-        if (dump) {
-            std::vector<std::pair<float, int>> v;
-            for (int i = 0; i < e.h.vocab; ++i) v.push_back({e.logits_h[i], i});
-            std::partial_sort(v.begin(), v.begin() + 8, v.end(), [](auto& a, auto& b) { return a.first > b.first; });
-            double mx = v[0].first, sum = 0;
-            for (int i = 0; i < e.h.vocab; ++i) sum += std::exp((double) e.logits_h[i] - mx);
-            std::fprintf(dump, "{\"step\": %d, \"top\": [", produced);
-            for (int j = 0; j < 8; ++j) std::fprintf(dump, "%s[%d, %.6g]", j ? ", " : "", v[j].second, std::exp((double) v[j].first - mx) / sum);
-            std::fprintf(dump, "]}\n");
-        }
+        if (dump) dump_row(e.logits_h, produced);
         if (show_top > 0) {
             std::vector<std::pair<float, int>> v;
             for (int i = 0; i < e.h.vocab; ++i) v.push_back({e.logits_h[i], i});
@@ -2190,9 +2479,12 @@ static int run(const Model& m, int argc, char** argv) {
         std::fwrite(piece.data(), 1, piece.size(), stdout);
         std::fflush(stdout);
         if (produced == 0) t_first = now_ms();
+        if (rb_every > 0 && produced > 0 && (produced == std::min(rb_first, rb_every) || produced % rb_every == 0)) e.rebalance(rb_swaps, 1e9);
         if (produced + 1 < n_gen) e.step(t, true);
     }
     const double t2 = now_ms();
+    if (e.n_swaps) std::fprintf(stderr, "rebalance: %lld experts moved to the cards, %.0f ms in all (host side %.0f ms, uploads %.0f ms)\n", e.n_swaps,
+                                e.swap_ms, e.rb_t_host, e.rb_t_up);
     if (dump) std::fclose(dump);
     std::printf("\n");
     std::string idl;
@@ -2219,19 +2511,142 @@ static int run(const Model& m, int argc, char** argv) {
     if (e.cpu_calls)
         std::fprintf(stderr, "CPU member: %lld layer calls, %.1f us each, %lld experts (%.1f us an expert)\n", e.cpu_calls,
                      1000.0 * e.cpu_ms / e.cpu_calls, e.cpu_experts_done, e.cpu_experts_done ? 1000.0 * e.cpu_ms / e.cpu_experts_done : 0.0);
+    if (e.cpu_calls)
+        std::fprintf(stderr, "CPU member a call: input %.1f us, gate/up %.1f us, down %.1f us, the rest %.1f us\n", 1000.0 * e.cpu_ph[0] / e.cpu_calls,
+                     1000.0 * e.cpu_ph[1] / e.cpu_calls, 1000.0 * e.cpu_ph[2] / e.cpu_calls,
+                     1000.0 * (e.cpu_ms - e.cpu_ph[0] - e.cpu_ph[1] - e.cpu_ph[2]) / e.cpu_calls);
+    return 0;
+}
+
+// `serve`: the OpenAI-compatible HTTP server (src/server.cuh).  Options:
+//   --host H (127.0.0.1)  --port P (8080)  -c N context (65,536)  --alias NAME  --api-key KEY (or AE_API_KEY)
+//   --mtp auto|model|off|FILE (auto: the model's own block when it has one)  --draft D (3)  --draft-min-p P (0.3)
+//   --ngram N (3)  --effort E (the default reasoning effort: high)  --temp/--top-p/--top-k/--min-p (sampling defaults;
+//   unset: Qwen's 0.6/0.95/20 when thinking, 0.7/0.8/20 otherwise)  --snapshots N (4)  --max-queue N (64)  --profile FILE
+//   --rebalance N: move experts an answer picks from the CPU to the cards every N tokens of it (64; 0: only between
+//   requests)  --no-rebalance: never (the placement stays as the routing profile made it at the start)
+static void on_signal(int) {
+    if (srv::g_stop) _exit(130);
+    srv::g_stop = true;
+}
+
+static int serve(const Model& m, int argc, char** argv) {
+    Tokenizer tok(m);
+    srv::Server S(m, tok);
+    int ctx = 65536;
+    std::string mtp_opt = "auto", alias, strata_profile;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); }
+            return argv[++i];
+        };
+        if (a == "--host") S.host = next();
+        else if (a == "--port") S.port = std::atoi(next().c_str());
+        else if (a == "-c" || a == "--ctx-size") ctx = std::atoi(next().c_str());
+        else if (a == "--mtp") mtp_opt = next();
+        else if (a == "--no-mtp") mtp_opt = "off";
+        else if (a == "--draft") S.draft = std::max(1, std::min(MT_MAX - 1, std::atoi(next().c_str())));
+        else if (a == "--draft-min-p") S.draft_min_p = (float) std::atof(next().c_str());
+        else if (a == "--ngram") S.ngram = std::max(0, std::min(MT_MAX - 1, std::atoi(next().c_str())));
+        else if (a == "--alias") alias = next();
+        else if (a == "--api-key") S.api_key = next();
+        else if (a == "--effort") S.effort = next();
+        else if (a == "--temp") S.d_temp = (float) std::atof(next().c_str());
+        else if (a == "--top-p") S.d_top_p = (float) std::atof(next().c_str());
+        else if (a == "--top-k") S.d_top_k = std::atoi(next().c_str());
+        else if (a == "--min-p") S.d_min_p = (float) std::atof(next().c_str());
+        else if (a == "--snapshots") S.n_snap = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--max-queue") S.max_queue = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--rebalance") S.rb_every = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--no-rebalance") { S.rb_every = 0; S.rb_idle = false; }
+        else if (a == "--profile") strata_profile = next();
+        else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
+    }
+    if (S.api_key.empty() && std::getenv("AE_API_KEY")) S.api_key = std::getenv("AE_API_KEY");
+    if (alias.empty()) {
+        std::string b = m.paths[0];
+        b = b.substr(b.find_last_of('/') + 1);
+        if (b.size() > 5 && b.compare(b.size() - 5, 5, ".gguf") == 0) b.resize(b.size() - 5);
+        static const std::regex shard("-[0-9]{5}-of-[0-9]{5}$");
+        b = std::regex_replace(b, shard, "");
+        alias = b;
+    }
+    S.model_name = alias;
+    try { (void) chat::resolve_effort(S.fmt, S.effort, -1, "high"); }
+    catch (const chat::Error& ex) { std::fprintf(stderr, "--effort: %s\n", ex.what()); return 2; }
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    std::signal(SIGPIPE, SIG_IGN);
+    if (!S.open_listener()) return 1;
+    std::fprintf(stderr, "listening on http://%s:%d (loading %s)\n", S.host.c_str(), S.port, alias.c_str());
+    std::thread acc([&] { S.accept_loop(); });
+    eng::Engine e(m, ctx);
+    if (!strata_profile.empty()) e.strata_profile = strata_profile;
+    std::unique_ptr<Model> mtp_file;
+    std::unique_ptr<eng::Mtp> mtp;
+    const std::string ar = m.arch + ".";
+    const int nn = (int) m.i(ar + "nextn_predict_layers", 0);
+    const bool embedded = nn >= 1 && m.find("blk." + std::to_string(m.i(ar + "block_count") - nn) + ".nextn.eh_proj.weight");
+    if (mtp_opt == "auto") mtp_opt = embedded ? "model" : "off";
+    if (mtp_opt != "off" && mtp_opt != "none") {
+        if (mtp_opt != "model") mtp_file = std::make_unique<Model>(mtp_opt);
+        mtp = std::make_unique<eng::Mtp>(e, mtp_file ? *mtp_file : m);
+        e.MV = std::max(S.draft, S.ngram) + 1;
+        e.after_cards = [&]() { mtp->load(); };
+        S.mtp_desc = mtp_opt == "model" ? "model" : mtp_opt;
+    }
+    e.load();
+    if (mtp) mtp->capture_all();
+    S.e = &e;
+    S.mtp = mtp.get();
+    S.lp = eng::lp_make(e);
+    S.snaps = std::make_unique<srv::Snapshots>(e);
+    S.snaps->init(S.n_snap);
+    srv::g_state = 1;
+    std::fprintf(stderr, "ready: %s, context %d, MTP %s, chat format %s, %d prompt-cache snapshots of %.1f MiB\n", alias.c_str(), ctx,
+                 S.mtp_desc.c_str(), S.fmt == chat::Fmt::Qwen4 ? "Qwen4" : "Qwen3.5/3.8", S.n_snap, S.snaps->total() / 1048576.0);
+    S.worker();
+    std::fprintf(stderr, "stopping\n");
+    ::shutdown(S.listen_fd, SHUT_RDWR);
+    ::close(S.listen_fd);
+    acc.join();
     return 0;
 }
 
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: autumn-engine run <model.gguf> -p TEXT [options]   (see run() in main.cu)\n"
+                             "       autumn-engine serve <model.gguf> [--host H] [--port P] [-c N] [--mtp auto|model|off|FILE] (see serve())\n"
                              "       autumn-engine tokenize <model.gguf> TEXT\n"
                              "       autumn-engine inspect|plan|check|attn|bench <model.gguf> [context]\n");
         return 2;
     }
     std::string cmd = argv[1];
+    if (cmd == "dotcheck") return dot_check();
+    if (cmd == "cpubench") return cpu_bench(argc, argv);
     Model m(argv[2]);
     if (cmd == "run") return run(m, argc, argv);
+    if (cmd == "serve") return serve(m, argc, argv);
+    if (cmd == "chat-template") {   // the prompt a chat request (a JSON file) becomes, without loading the weights
+        if (argc < 4) { std::fprintf(stderr, "usage: autumn-engine chat-template <model.gguf> request.json [--tokens]\n"); return 2; }
+        Tokenizer tok(m);
+        srv::Server S(m, tok);
+        js::Value b;
+        std::string err;
+        if (!js::parse(read_file(argv[3]), b, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        srv::Job j;
+        try {
+            const std::string text = S.build_chat(b, j);
+            std::fwrite(text.data(), 1, text.size(), stdout);
+            if (argc > 4 && std::string(argv[4]) == "--tokens") {
+                std::printf("\n---- %zu tokens, static part %zu\n", j.prompt.size(), j.static_tokens);
+                for (int id : j.prompt) std::printf("%d ", id);
+                std::printf("\n");
+            }
+        } catch (const chat::Error& ex) { std::fprintf(stderr, "error: %s\n", ex.what()); return 1; }
+        return 0;
+    }
     if (cmd == "arbench") {   // all-reduce latency over the 3 cards: flag-and-fence form vs the LL form
         const int cards = std::min(n_cards(), 3);
         for (int n : {2048, 2560, 9856, 13952})

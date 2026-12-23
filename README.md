@@ -16,8 +16,8 @@ It runs Swift-Qwen4-35B-A3B Q8 and Qwen3.8-Flash-Next Q6 end to end: tokenizer, 
 | Expert placement by a routing profile (counted while running, saved per model) | done |
 | Greedy and temperature / top-k / top-p sampling | done |
 | Prefill | **layer-split** (prompts of 1,536 tokens or more): whole layers per card on the tensor cores, chunks of 4,096 tokens passed from card to card; **3,984 tok/s on a 44,775-token prompt, 3,471 tok/s on 245,819 tokens**, 2.2x to 7.7x the speed Strata measured on the same prompts (below). Shorter prompts: batches of 128 tokens through the decode's layout (`--no-batch`: token by token) |
-| MTP head / speculative decoding | **done**: the model's own MTP block (`--mtp model`) or an MTP file (`--mtp FILE`), drafts verified in one batch over the cards; greedy output byte-identical to plain decoding; **118 to 121 tok/s** on Swift (plain 74), Strata's own MTP 74 to 90 (below) |
-| Server (HTTP / OpenAI API) | not written: `run` is a command-line generator |
+| MTP head / speculative decoding | **done**: the model's own MTP block (`--mtp model`) or an MTP file (`--mtp FILE`), drafts verified in one batch over the cards; greedy output the same as plain decoding's (every verified row gets the one-token path's exact bits; see "Same input, same output"); **118 to 121 tok/s** on Swift (plain 74), Strata's own MTP 74 to 90 (below) |
+| Server (HTTP / OpenAI API) | **done** (`serve`): chat and text completions, streaming with the speed in every chunk, tool calls, reasoning, logprobs, a prompt cache with snapshots of the recurrent state, metrics; experts moved between the CPU and the cards as the requests' routing changes. Against Strata with its MTP drafter through the same client: time to the first token 1.4x to 7x shorter, decoding 1.3x to 1.6x faster on code and tool use, the same on prose (below) |
 
 ## Speed
 
@@ -135,6 +135,122 @@ every card; `cmp/stpos.py` breaks it down by position). The decode is bound by p
 kernels and 101 exchanges a token; each card does 12.3 to 13.4 ms of kernel work a token where reading the weights
 needs about 3.3 ms), not by the weights' bytes: fusing kernels is what would speed up both plain decoding and
 verification.
+
+## Server (OpenAI API)
+
+    ./autumn-engine serve <model.gguf> --port 8080 -c 65536            # MTP on when the model has its block
+
+One model, one sequence: requests run one at a time in arrival order (`--max-queue N`, default 64, then 503). The
+socket is open from the start; `/health` says `loading` (503) until the model is ready.
+
+| endpoint | what |
+|---|---|
+| `POST /v1/chat/completions` (`/chat/completions`) | the model's chat format (Qwen4 for Swift, Qwen3.8's own), `tools` and `tool_choice` (`auto`, `none`, `required`, a named function), reasoning in `reasoning_content` (`reasoning_effort` / `chat_template_kwargs.enable_thinking`, `reasoning_format: none` leaves the `<think>` text in the content), `stop`, `logprobs` / `top_logprobs` (up to 20), `seed`, `temperature` / `top_p` / `top_k` / `min_p`, presence / frequency / repetition penalties, `logit_bias`, `max_tokens` / `max_completion_tokens` |
+| `POST /v1/completions` (`/completion`) | raw text or token ids, no chat format |
+| `GET /v1/models`, `/props`, `/health` | the model, its context, MTP, sampling defaults, snapshot size |
+| `GET /metrics` | Prometheus text: requests, prompt and generated tokens, cached prompt tokens, drafts kept, time in prefill and decode |
+| `POST /tokenize`, `/detokenize`, `/apply-template` | the tokenizer and the chat format alone |
+
+Options: `--host`, `--port`, `-c N`, `--alias NAME` (the model's name in responses), `--api-key KEY` (or
+`AE_API_KEY`: `Authorization: Bearer` required), `--mtp auto|model|off|FILE`, `--draft D`, `--draft-min-p P`, `--ngram
+N`, `--effort E` (the default reasoning effort, `high`), `--temp` / `--top-p` / `--top-k` / `--min-p` (defaults: Qwen's
+recommendation for the mode), `--snapshots N` (4), `--rebalance N` (64) / `--no-rebalance` (below), `--profile FILE`.
+
+**Tool calls** are parsed from the model's own format (`<tool_call>` blocks, Qwen's `<function=...>` /
+`<parameter=...>` form or JSON) into `tool_calls` with the arguments as JSON typed by the tool's schema; streamed, a
+call goes out whole as soon as its block closes. `tool_choice: "required"` or a named function: once the reasoning is
+over (from the first token when thinking is off), the sampler forces the call's opening, `<tool_call>\n<function=` and
+the name; for `required` with several tools each token of the name is the likeliest that keeps it on one of the
+request's tool names. MTP drafts are checked against the forced tokens like any other, so forcing costs nothing.
+
+**Streaming.** A chunk goes out as soon as a round's tokens are decoded and their text is whole (a character cut
+between two tokens waits for its second half; a stop string is held back only while it could still be starting), so
+an MTP round of four tokens arrives as one chunk. Every chunk carries `timings`: tokens so far, the decode rate since
+the first token and over the last 32 tokens (`recent_per_second`), drafts made and kept so far. The last chunk carries
+the full timings and, with `stream_options.include_usage`, the usage. `"return_tokens": true` adds each chunk's token
+ids; `"timings_per_token": false` leaves the per-chunk timings out.
+
+**Timings** (every response, streamed or not): `queue_ms`, `ttft_ms` (from the request's arrival), `cache_n` /
+`prompt_n` (prompt tokens taken from the cache / computed), `prompt_ms`, `prompt_per_second`, `prompt_path` (`cache`,
+`batched`, `layer-split`, or two parts with `+`), `predicted_n`, `predicted_per_second` (after the first token),
+`draft_n`, `draft_n_accepted`, `draft_acceptance`, `rounds`, `tokens_per_round`, `ngram_rounds`, `restore_ms`,
+`snapshot_ms`, `mtp_catchup_ms`, `cpu_experts_prefill_ms`, `cpu_experts_share` (the share of the decode's expert picks
+the CPU computed), `experts_moved`, `total_ms`. The server's log has one line a request with the same figures.
+
+**The prompt cache.** The DeltaNet layers' state cannot be rolled back to an earlier position, so the server keeps
+snapshots of the cards' recurrent state (DeltaNet states and conv rings, the indexer's open block, the PLE ring: 63.7
+MiB for Swift) in pinned RAM; the KV cache is indexed by position and needs no copy. A snapshot is taken at the end of
+every prompt (with its logits) and, when the system part and tools of a prompt are 512 tokens or more past where the
+prompt starts computing, at their end. A request then starts from the longest of: the live sequence, when the new
+prompt continues it (a conversation's next turn); the latest snapshot inside the part of the prompt that matches (a
+second conversation with the same system prompt). `"cache_prompt": false` computes the whole prompt.
+
+Measured against Strata with its MTP drafter (`strata-mtp.json`: Natter's run file for Swift with Loop off, thinking
+off, its `qwen4_mtp` pack drafting 3), both through `tests/bench_api.py`: the same requests streamed and timed on the
+client, temperature 0, thinking off, each request opened with a random nonce so that neither server can take it from a
+cache (except the follow-up, which measures the cache on purpose). Swift Q8, `-c 65536`, 2026-12-23:
+
+| request | prompt tokens | time to first token: Strata / engine | decode: Strata / engine (tok/s) |
+|---|---|---|---|
+| CSV function (500 tokens) | 53 | 0.919 / **0.131 s** (7.0x) | 87.4 / **114.1** (1.31x) |
+| hash map in C (500) | 50 | 0.589 / **0.135 s** (4.4x) | 82.5 / **113.4** (1.37x) |
+| a story (500) | 48 | 0.630 / **0.128 s** (4.9x) | 72.5 / 71.3 (0.98x) |
+| French Revolution essay (500) | 44 | 0.570 / **0.132 s** (4.3x) | 82.9 / 81.3 (0.98x) |
+| tool call (two tools defined) | 229 | 1.697 / **0.527 s** (3.2x) | 73.7 / **115.2** (1.56x) |
+| a 990-token system prompt of 40 rules | 999 | 2.456 / **1.755 s** (1.4x) | 69.4 / **107.2** (1.54x) |
+| its follow-up turn (cached) | 1,063 | 0.225 / **0.091 s** (2.5x) | 82.4 / **106.7** (1.29x) |
+| a 4,433-token code prompt | 4,442 | 8.452 / **4.037 s** (2.1x) | 89.4 / **122.2** (1.37x) |
+| 26,508-token prompt | 26,508 | 42.4 / **7.876 s** (5.4x, 3,366 tok/s) | 73.0 / **84.3** (1.15x) |
+
+Strata's own figure without drafting is 64 tok/s, and Natter's setting (Loop on) 38 tok/s, against which the prose
+rows are 1.9x and 2.1x. Strata keeps every expert on the cards in a 4-bit pack (`q4_lite`); this engine runs the Q8
+experts and has about a fifth of them in RAM, so prose that picks experts the cards lack pays for the CPU's share (next
+section). `tests/server_test.py` checks the server's answers against `run`'s, streaming against non-streaming, the
+cache and snapshots against fresh prompts, tool calls, stop strings, logprobs, errors and cancellation (a client that
+goes away stops its request).
+
+## Moving experts while serving
+
+Code and prose pick largely different experts. At `-c 65536` with MTP the cards hold 7,635 of Swift's 10,240 routed
+experts, placed at the start by the routing profile of earlier runs; with a profile built mostly on code, a story takes
+22 to 30% of its expert picks from the CPU, against 0.3% with a profile built on prose (its MTP decode: 70 against 90
+tok/s). So the engine keeps a second count of each expert's picks, halved every 2,048 tokens, and `rebalance` swaps a
+CPU expert picked at least 3 times lately with a card's least-picked expert when the CPU's is picked at least twice as
+often plus one, on the card with the least recent load. A layer the layer-split prefill runs on a card keeps that
+card's experts (the prefill streams the others). A swap: 12 threads turn the incoming expert's rows from the file into
+the cards' form (int8 + fp16 scales) in pinned staging and copy the outgoing expert's rows into the CPU's record where
+the incoming one was; each card uploads on its own stream; then the layer's placement table is re-uploaded on every
+card and the layer-split prefill's tables are rebuilt. About 0.55 ms an expert (0.35 on the host, 0.17 uploading).
+
+The server moves up to 24 experts after the 16th token of an answer and every 64 tokens after that (`--rebalance N`),
+and between requests while none is waiting, for up to 3 s. Five answers in a row from a code-heavy profile (MTP,
+greedy, two runs each, `tests/turns.py`):
+
+| answer, in order | moved only between requests (`--rebalance 0`) | also during the answer (default) |
+|---|---|---|
+| a story | 66.9 tok/s, CPU 30.2% of the picks | **72.1**, 20.5% |
+| French Revolution | 84.0, 12.2% | 83.8, 5.9% |
+| a letter | 78.7, 2.3% | 78.2, 0.9% |
+| CSV function (code after prose) | 96.9, 28.3% | **104.8**, 19.2% |
+| hash map in C | 102.7, 13.4% | **105.3**, 8.5% |
+
+Between the requests the server moved 727, 417, 14, 404 and 133 experts (each in 9 to 390 ms, while nothing waited).
+Moving more during an answer does not pay: with up to 96 or 256 a time the story's CPU share fell to 9.5% and 6.2% but
+its decode stayed at 75 tok/s (24 a time: 74.3, 18.9%). A 4-row verify makes 32 expert picks a layer, so while even a
+few percent of the picks are the CPU's nearly every layer still waits for it once; the gain comes only near 0% (the
+prose profile: 90 tok/s), which the moves between requests reach for a run of answers of one kind.
+Checked: the CSV prompt's greedy text with experts moved during it is the same as without; after 2,000 moves the
+layer-split prefill's check (`AE_LP_CHECK=1`) finds every card's decode experts intact, and the server tests pass.
+
+## Same input, same output
+
+With the same expert placement, two runs give bit-identical logits at every step (an FNV hash of each step's logits,
+`--dump`, matched over 3 plain runs and over 2 MTP runs). The placement changes between runs (the routing profile is
+updated at every exit) and between plain and MTP runs (the MTP block takes 1.1 GiB of the cards), and an expert
+computed on the CPU sums in a different order than on a card, so across placements the logits differ by rounding
+(about 1e-9 at the first step). Rarely that flips a near-tie and the text takes another word from there: of the runs
+compared, a 500-token story once at token 127 and plain against MTP once at token 241 ("location" against
+"constellation"). Moving experts while serving is a change of placement of the same kind.
 
 ## Quality: checked against llama.cpp
 

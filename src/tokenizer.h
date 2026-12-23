@@ -14,6 +14,11 @@ public:
     explicit Tokenizer(const Model& m);
     // control tokens (<|im_start|>, <think>, ...) written in the text are matched as single tokens
     std::vector<int> encode(const std::string& text) const;
+    // the text as data: control-token strings in it are ordinary text (no prompt injection of <|im_start|> and such);
+    // user-defined added tokens (type 4: Qwen3.8's <think>, <tool_call>) are still matched, as Hugging Face does
+    std::vector<int> encode_plain(const std::string& text) const;
+    void encode_plain(const std::string& text, std::vector<int>& out) const;
+    bool is_special(int id) const { return id >= 0 && id < (int) types_.size() && (types_[id] == 3 || types_[id] == 4); }
     // the bytes of one token: byte-level BPE undone for normal tokens, the text itself for control tokens
     std::string piece(int id) const;
     int id_of(const std::string& tok) const;   // -1 if absent

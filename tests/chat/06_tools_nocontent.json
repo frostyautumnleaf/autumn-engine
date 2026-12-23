@@ -1,0 +1,89 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Get the weather for a city — «quoted» ünïcode",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string",
+       "description": "City name"
+      },
+      "days": {
+       "type": "integer"
+      },
+      "metric": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "search",
+    "description": "Search the web",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string"
+      },
+      "filters": {
+       "type": "object"
+      }
+     }
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "search cats"
+  },
+  {
+   "role": "assistant",
+   "content": null,
+   "tool_calls": [
+    {
+     "id": "c1",
+     "type": "function",
+     "function": {
+      "name": "search",
+      "arguments": {
+       "query": "cats",
+       "filters": {
+        "year": 2024,
+        "tags": [
+         "a",
+         "b"
+        ]
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "c1",
+   "content": "results: ..."
+  },
+  {
+   "role": "assistant",
+   "content": "Here are cats."
+  },
+  {
+   "role": "user",
+   "content": "thanks"
+  }
+ ]
+}

@@ -1,0 +1,19 @@
+{
+ "chat_template_kwargs": {
+  "reasoning_effort": "xhigh"
+ },
+ "messages": [
+  {
+   "role": "system",
+   "content": "  spaced system  "
+  },
+  {
+   "role": "system",
+   "content": "second system"
+  },
+  {
+   "role": "user",
+   "content": "  hello  "
+  }
+ ]
+}
