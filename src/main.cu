@@ -1901,7 +1901,7 @@ static void prof(const Model& m) {
 
 #include "engine.cuh"
 #include "lp.cuh"
-#include "mtp.cuh"
+#include "gen.cuh"
 
 // ---- text generation ----------------------------------------------------------------------------------------------
 
@@ -1998,7 +1998,8 @@ static int run(const Model& m, int argc, char** argv) {
     bool no_batch = std::getenv("AE_NO_BATCH") != nullptr;
     if (const char* v = std::getenv("AE_GG_NT")) g_gg_nt = std::atoi(v);
     int n_gen = 128, ctx = 8192, show_top = 0, spec = 0, draft = 3;
-    float draft_min_p = 0.f;
+    float draft_min_p = 0.3f;
+    int ngram = 3;
     std::string mtp_path;
     double oracle_err = 0.0;
     std::vector<int> given_ids, forced, oracle;
@@ -2026,6 +2027,7 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "--mtp") mtp_path = next();
         else if (a == "--draft") draft = std::max(1, std::min(MT_MAX - 1, std::atoi(next().c_str())));
         else if (a == "--draft-min-p") draft_min_p = (float) std::atof(next().c_str());
+        else if (a == "--ngram") ngram = std::max(0, std::min(MT_MAX - 1, std::atoi(next().c_str())));
         else if (a == "--oracle") oracle = parse_ids(read_file(next()));
         else if (a == "--oracle-err") oracle_err = std::atof(next().c_str());
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
@@ -2053,7 +2055,7 @@ static int run(const Model& m, int argc, char** argv) {
     if (!mtp_path.empty()) {
         if (mtp_path != "model") mtp_file = std::make_unique<Model>(mtp_path);
         mtp = std::make_unique<eng::Mtp>(e, mtp_file ? *mtp_file : m);
-        e.MV = std::max(e.MV, draft + 1);
+        e.MV = std::max(e.MV, std::max(draft, ngram) + 1);
         spec = draft;
         e.after_cards = [&]() { mtp->load(); };
     }
@@ -2094,75 +2096,27 @@ static int run(const Model& m, int argc, char** argv) {
     std::vector<int> gen;
     long long rounds = 0, drafted = 0, accepted = 0;
     if (mtp) {
-        // speculative decoding with the MTP block's drafts: verify [token, drafts], keep the drafts the model agrees
-        // with and its own next token; the block then catches up on the kept tokens (the trunk's h of each) and drafts on
-        int t = smp(e.logits_h, e.h.vocab);
-        auto emit = [&](int tk) -> bool {
+        // speculative decoding with the MTP block's drafts (and the prompt lookup's, --ngram)
+        eng::Generator G(e, mtp.get(), smp);
+        G.draft = draft; G.min_p = draft_min_p; G.ngram = ngram;
+        t_first = 0;
+        G.generate(n_gen, [&](int tk) -> bool {
+            if (t_first == 0) t_first = now_ms();
             gen.push_back(tk);
             ++produced;
             if (tk == eos || tk == im_end || tk == eot) return false;
             const std::string piece = tok.piece(tk);
             std::fwrite(piece.data(), 1, piece.size(), stdout);
             std::fflush(stdout);
-            return produced < n_gen;
-        };
-        const int caught = mtp->catch_up();
-        t_first = now_ms();
-        bool go = emit(t);
-        std::vector<int> dr, toks, cu;
-        long long d_hist[MT_MAX] = {};
-        // the drafts after the rows: chained while the head is sure enough of them (a draft below draft_min_p ends the
-        // chain and is not sent)
-        auto drafts = [&](const int* rows, int n, int p0, int from, int nd) {
-            dr.clear();
-            for (int i = 0; i < nd; ++i) {
-                float pr = 1.f;
-                const int d = i == 0 ? mtp->run(rows, n, p0, from, &pr) : mtp->run(&dr.back(), 1, p0 + n - 1 + i, 1, &pr);
-                if (pr < draft_min_p) break;
-                dr.push_back(d);
-            }
-        };
-        int last_from = 2;   // where the next MTP run finds the trunk's h: 0 the verify rows, 2 the token path
-        drafts(&t, 1, e.pos, 2, std::min(draft, n_gen - produced - 1));
-        while (go) {
-            toks.assign(1, t);
-            toks.insert(toks.end(), dr.begin(), dr.end());
-            const int D = (int) dr.size();
-            ++d_hist[D];
-            if (D == 0) {   // nothing to verify: the token path's own step
-                e.step(t, true);
-                ++rounds;
-                const int next = smp(e.logits_h, e.h.vocab);
-                go = emit(next);
-                if (!go) break;
-                t = next;
-                last_from = 2;
-                drafts(&t, 1, e.pos, 2, std::min(draft, n_gen - produced - 1));
-                continue;
-            }
-            last_from = 0;
-            e.verify(toks.data(), D + 1);
-            int n_acc = 0, next = 0;
-            for (;;) {
-                bool ok = false;
-                next = smp.spec(e.logits_v_h + (size_t) n_acc * e.h.vocab, e.h.vocab, n_acc < D ? toks[n_acc + 1] : -1, ok);
-                if (!ok) break;
-                ++n_acc;
-            }
-            e.accept(n_acc + 1);
-            ++rounds; drafted += D; accepted += n_acc;
-            for (int i = 0; i < n_acc && go; ++i) go = emit(toks[i + 1]);
-            if (go) go = emit(next);
-            if (!go) break;
-            t = next;
-            cu.assign(toks.begin() + 1, toks.begin() + 1 + n_acc);
-            cu.push_back(next);
-            drafts(cu.data(), n_acc + 1, e.pos - n_acc, last_from, std::min(draft, n_gen - produced - 1));
-        }
+            return true;
+        });
+        rounds = G.st.rounds; drafted = G.st.drafted; accepted = G.st.accepted;
         std::string dh;
-        for (int i = 0; i <= draft; ++i) dh += " " + std::to_string(d_hist[i]);
-        std::fprintf(stderr, "MTP: rounds by drafts sent (0..%d):%s\n", draft, dh.c_str());
-        std::fprintf(stderr, "MTP: caught up on %d prompt positions in %.1f ms\n", caught, mtp->ms_catchup);
+        for (int i = 0; i <= std::max(draft, ngram); ++i) dh += " " + std::to_string(G.st.by_drafts[i]);
+        std::fprintf(stderr, "MTP: rounds by drafts sent (0..%d):%s\n", std::max(draft, ngram), dh.c_str());
+        std::fprintf(stderr, "MTP: caught up on %d prompt positions in %.1f ms\n", G.st.caught, mtp->ms_catchup);
+        if (ngram > 0)
+            std::fprintf(stderr, "prompt lookup: %lld rounds, %lld of %lld drafts accepted\n", G.st.ngram_rounds, G.st.ngram_accepted, G.st.ngram_drafted);
         if (mtp->runs)
             std::fprintf(stderr, "MTP: %lld runs (%lld rows), %.2f ms a run\n", mtp->runs, mtp->rows_run, mtp->ms_run / mtp->runs);
     }

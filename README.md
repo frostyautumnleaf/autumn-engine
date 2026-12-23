@@ -86,7 +86,10 @@ figure was measured for it.
 turned into Q8_0 at load); `--mtp FILE` reads it from an MTP file (the Qwen4 `mtp-Qwen4-35B-A3B-Q8_0.gguf`, whose
 output head and embedding are byte-identical to Swift's; Qwen3.8's `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, which
 shares the model's). `--draft D` (default 3) drafts a round at most, `--draft-min-p P` stops a round's drafts at the
-first one the head gives less than P (0.3 is best measured).
+first one the head gives less than P (default 0.3, the best measured). `--ngram N` (default 3, 0 off): when the last
+three tokens occurred earlier in the prompt or the answer and what followed them starts with the MTP's own first
+draft, that continuation is drafted instead of the MTP's chain (on the 4,433-token code prompt 45 of 101 rounds took
+it, 87% of those drafts kept: 104-106 against 97-102 tok/s; on the CSV prompt it changes about nothing).
 
 How a round runs:
 
@@ -115,7 +118,10 @@ decoding):
 |---|---|---|---|---|
 | CSV function (43 tokens) | 74.0 tok/s | **121.3 tok/s** (model's block) | 81.2% | 3.38 |
 | CSV function, the external Qwen4 MTP file | | 106.5 tok/s (before the catch-up) | 76.1% | 3.12 |
-| 4,433-token code prompt (comment a function) | 70.1 tok/s | **104.8 tok/s** (58.4% and 92.8 tok/s without the catch-up) | 65.3% | 2.85 |
+| 4,433-token code prompt (comment a function) | 70.1 tok/s | **104.8 tok/s** (58.4% and 92.8 tok/s without the catch-up); 104 to 106 with `--ngram 3` | 65.3% (69.5%) | 2.85 (2.96) |
+
+Speeds move by about 10% from run to run as the cards warm up (three identical CSV runs: 122.0, 115.0, 111.3 tok/s;
+a 4-row verify 24.3, 25.7, 26.4 ms), so compare interleaved runs.
 
 Drafts a round (no gate): D=1 100.0, D=2 106.2, D=3 111.7, D=4 103.4, D=5 98.4 tok/s; with the gate D=3 p=0.3 is best.
 A verify of n rows costs 14.1 / 19.4 / 22.0 / 24.5 / 31.3 / 34.4 / 44.1 ms for n = 1..7 (one token step: 13.5 ms), a
@@ -241,7 +247,7 @@ closes the think block; Qwen3.8: `off` an empty think block, anything else think
 `--force "4 5 6"` feed these tokens instead of sampling; `--dump FILE` each step's top 8 as JSON lines; `--profile
 FILE` start from a Strata routing profile (STRP) when the engine has none of its own yet; `--no-batch` (or
 `AE_NO_BATCH=1`) prefill token by token instead of in batches; `--mtp model|FILE`, `--draft D`, `--draft-min-p P`
-speculative decoding with the MTP block (above); `--spec D --oracle FILE` (testing) verify D drafts a round taken from a
+speculative decoding with the MTP block (above), `--ngram N` prompt-lookup drafts; `--spec D --oracle FILE` (testing) verify D drafts a round taken from a
 file of token ids (a plain run's output), `--oracle-err p` corrupting a share p of them.
 
 The routing profile (how often each expert was picked) is kept in `~/.cache/autumn-engine/<model>.experts` and
