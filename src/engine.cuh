@@ -277,6 +277,9 @@ struct Engine {
     float *emb_b_h = nullptr, *ple_b_h = nullptr;
     int* ids_b_h = nullptr;
     double cpu_b_ms = 0;
+    float* dbg = nullptr;   // AE_DBG (pinned host): the token's per-layer [streams | pending block | inject | attention-side mix | block]
+    size_t dbg_w() const { return (size_t) h.HD + 3 * h.E + h.HC; }
+    int dbg_layer = std::getenv("AE_DBG_LAYER") ? std::atoi(std::getenv("AE_DBG_LAYER")) : 0;
     long long cpu_b_calls = 0, cpu_b_experts = 0;
 
     Engine(const Model& model, int ctx) : m(model), h(hp_of(model)) {
@@ -868,6 +871,7 @@ struct Engine {
         CK(cudaHostAlloc(&ple_h, (size_t) h.E * 4, cudaHostAllocPortable));
         CK(cudaHostAlloc(&logits_h, (size_t) h.vocab * 4, cudaHostAllocPortable));
         CK(cudaHostAlloc(&ids_h, (size_t) h.n_layer * h.k * 4, cudaHostAllocPortable));
+        if (std::getenv("AE_DBG")) CK(cudaHostAlloc(&dbg, ((size_t) h.n_layer * dbg_w() + 28800) * 4, cudaHostAllocPortable));
         std::vector<std::thread> th;
         for (int c = 0; c < C; ++c) th.emplace_back([this, c]() { load_card(c); });
         for (auto& t : th) t.join();
@@ -1018,12 +1022,20 @@ struct Engine {
                                                h.ngram, k.st, h.eps);
             }
             const float* inj_a = hc_mix(k, L.hca, k.mixed, k.lo_raw, k.inj_raw, pend);
+            if (dbg && c == 0) CK(cudaMemcpyAsync(dbg + (size_t) l * dbg_w() + HD + E + HC, k.mixed, (size_t) E * 4, cudaMemcpyDeviceToHost, k.s));
             if (!h.attn[l]) {
                 gemv(L.qkvz, k.mixed, k.loc, 1, nullptr, 0, 0, k.s);
                 gemv(L.ba, k.mixed, k.bab, 1, nullptr, 0, 0, k.s);
                 k_gdn_conv<<<(L.ch + 255) / 256, 256, 0, k.s>>>(k.loc, L.cw, L.ring, k.convout, L.ch, h.conv_k, k.st);
                 k_gdn_step<<<L.nv_l, 256, 0, k.s>>>(k.convout, k.loc + L.ch, k.bab, k.bab + L.nv_l, L.dt, L.A, L.ssm_norm, L.state, k.gdn_o,
                                                     L.nk_l, L.nv_l, h.eps);
+                if (dbg && c == 0 && l == dbg_layer) {   // AE_DBG: the DeltaNet's insides at one layer (card 0's heads)
+                    float* o = dbg + (size_t) h.n_layer * dbg_w();
+                    CK(cudaMemcpyAsync(o, k.loc, L.qkvz.rows * 4, cudaMemcpyDeviceToHost, k.s));
+                    CK(cudaMemcpyAsync(o + 16384, k.bab, L.ba.rows * 4, cudaMemcpyDeviceToHost, k.s));
+                    CK(cudaMemcpyAsync(o + 16384 + 128, k.convout, (size_t) L.ch * 4, cudaMemcpyDeviceToHost, k.s));
+                    CK(cudaMemcpyAsync(o + 16384 + 128 + 8192, k.gdn_o, (size_t) L.nv_l * h.sd * 4, cudaMemcpyDeviceToHost, k.s));
+                }
                 gemv(L.ssm_out, k.gdn_o, k.part, 1, nullptr, 0, 0, k.s);
                 ar(k, k.part, E, k.blk, C);
             } else {
@@ -1054,6 +1066,7 @@ struct Engine {
                 ar(k, k.part, E, k.blk, C);
             }
             pend = Pend{inj_a, k.blk};
+            if (dbg && c == 0) CK(cudaMemcpyAsync(dbg + (size_t) l * dbg_w() + HD + E + HC + E, k.blk, (size_t) E * 4, cudaMemcpyDeviceToHost, k.s));
             // the MoE
             const float* inj_f = hc_mix(k, L.hcf, k.mixed, k.lo_raw2, k.inj_raw2, pend);
             gemv(L.router, k.mixed, k.rlog, 1, nullptr, 0, 0, k.s);
@@ -1068,6 +1081,12 @@ struct Engine {
             k_moe_sum<<<(E + 255) / 256, 256, 0, k.s>>>(k.dy, k.lids, k.wts, h.k, k.ysh, k.rlog + h.n_expert, E, k.part);
             ar_fused<<<1, 512, 0, k.s>>>(k.part, sh, c, C, E, k.epoch, k.blk, 0, nullptr, nullptr, 0, cpu_active ? k.cpu_need : nullptr);
             pend = Pend{inj_f, k.blk};
+            if (dbg && c == 0) {   // AE_DBG: each layer's streams, pending block and inject of the token, for comparisons
+                float* o = dbg + (size_t) l * dbg_w();
+                CK(cudaMemcpyAsync(o, k.res, (size_t) HD * 4, cudaMemcpyDeviceToHost, k.s));
+                CK(cudaMemcpyAsync(o + HD, k.blk, (size_t) E * 4, cudaMemcpyDeviceToHost, k.s));
+                CK(cudaMemcpyAsync(o + HD + E, inj_f, (size_t) HC * 4, cudaMemcpyDeviceToHost, k.s));
+            }
         }
         // the routing of every layer, for the profile
         if (c == 0) CK(cudaMemcpyAsync(ids_h, k.ids, (size_t) h.n_layer * h.k * 4, cudaMemcpyDeviceToHost, k.s));

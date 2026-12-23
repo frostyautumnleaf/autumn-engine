@@ -107,7 +107,7 @@ __device__ __forceinline__ float row_q6k(const uint8_t* ql, const uint8_t* qh, c
 // Batched: blockIdx.y = item; item i uses matrix ids[i] (or i when ids is null) of a stack of `stride` bytes each,
 // input x + i*x_stride, output y + i*y_stride.  rows x cols is one matrix of the stack.
 
-enum WType : int { W_F32 = 0, W_BF16 = 1, W_Q8 = 2, W_Q6K = 3 };
+enum WType : int { W_F32 = 0, W_BF16 = 1, W_Q8 = 2, W_Q6K = 3, W_F16 = 4 };   // W_F16: the prefill's fp16 copies
 
 // row r of matrix m: one warp's dot product (each lane's part; the caller sums the warp)
 template <int T>

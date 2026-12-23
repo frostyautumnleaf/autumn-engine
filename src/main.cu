@@ -9,6 +9,7 @@
 //                                                  with the in-graph all-reduce), and attention over an fp16 KV cache
 #include "gguf.h"
 #include "kernels.cuh"
+#include "tc.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -352,6 +353,24 @@ static void gemm(const DevMat& m, const float* x, int x_ld, float* y, int y_ld, 
         case W_Q6K: gemm_t<W_Q6K><<<grid, 256, 0, s>>>(m.w, m.d, m.w_stride, m.d_stride, R, Cc, B, x, x_ld, x2, xsilu, out, out_ld, zstride, nbp, kspan); break;
     }
     if (S > 1) gemm_reduce<<<56, 256, 0, s>>>(g_gpart[m.dev], S, zstride, R, nbp, y, y_ld);
+}
+
+// ---- the prefill's tensor-core GEMMs (tc.cuh): W_F16 or W_Q8 rows, fp16 input rows, `tiles` token tiles of bn --------
+template <int WT, int BN>
+static void tc_go(const tc::Args& a, unsigned tiles, cudaStream_t s) {
+    const dim3 grid((unsigned) ((a.R + tc::BM - 1) / tc::BM), tiles);
+    tc::gemm_tc<WT, BN><<<grid, 256, tc::smem_bytes<WT, BN>(), s>>>(a);
+}
+static void gemm_h(int wtype, const tc::Args& a, unsigned tiles, cudaStream_t s, int bn = 128) {
+    if (a.K % tc::BK || a.x_ld % 8 || tiles == 0) { std::fprintf(stderr, "gemm_h: %d columns, input rows of %d: not in the GEMM's units\n", a.K, a.x_ld); std::exit(1); }
+    if (wtype == W_Q8) { if (bn == 64) tc_go<W_Q8, 64>(a, tiles, s); else tc_go<W_Q8, 128>(a, tiles, s); }
+    else if (wtype == W_F16) { if (bn == 64) tc_go<W_F16, 64>(a, tiles, s); else tc_go<W_F16, 128>(a, tiles, s); }
+    else { std::fprintf(stderr, "gemm_h: weight type %d has no tensor-core GEMM\n", wtype); std::exit(1); }
+}
+static void to_half(const float* x, int x_ld, __half* out, int o_ld, int K, const int* nbp, int maxb, cudaStream_t s, const float* x2 = nullptr,
+                    float xsilu = 0.f) {
+    const unsigned bx = (unsigned) std::max(1, std::min(8, K / 512));
+    tc::k_to_half<<<dim3(bx, (unsigned) maxb), 256, 0, s>>>(x, x_ld, x2, xsilu, out, o_ld, K, nbp, maxb);
 }
 
 static bool pairable(const DevMat& a, const DevMat& b) {
@@ -1704,6 +1723,7 @@ static void prof(const Model& m) {
 }
 
 #include "engine.cuh"
+#include "lp.cuh"
 
 // ---- text generation ----------------------------------------------------------------------------------------------
 
@@ -1777,6 +1797,7 @@ static int run(const Model& m, int argc, char** argv) {
     eng::Engine e(m, ctx);
     if (!strata_profile.empty()) e.strata_profile = strata_profile;
     e.load();
+    eng::Lp* lp = eng::lp_make(e);   // AE_LP=1: the layer-split prefill
     const int eos = tok.eos, im_end = tok.id_of("<|im_end|>"), eot = tok.id_of("<|endoftext|>");
     // AE_START_POS=n: timing only, the prompt is placed at position n over an empty cache (the attention and the indexer
     // then read n positions' worth of cache: the decode speed deep into a long context, without the prefill)
@@ -1789,12 +1810,17 @@ static int run(const Model& m, int argc, char** argv) {
     if (no_batch) {
         for (size_t i = 0; i + 1 < ids.size(); ++i) e.step(ids[i], false);
         e.step(ids.back(), true);
-    } else {
+    } else if (!eng::lp_run(lp, ids, true)) {
         e.prefill(ids, true);
     }
     const double t1 = now_ms();
+    if (e.dbg) {   // AE_DBG=FILE: the last prompt token's per-layer state, as raw floats
+        for (int c = 0; c < e.C; ++c) { CK(cudaSetDevice(c)); CK(cudaDeviceSynchronize()); }
+        if (FILE* f = std::fopen(std::getenv("AE_DBG"), "wb")) { std::fwrite(e.dbg, 4, (size_t) e.h.n_layer * e.dbg_w() + 28800, f); std::fclose(f); }
+    }
     std::fprintf(stderr, "prefill: %zu tokens in %.0f ms (%.1f tok/s, %s)\n", ids.size(), t1 - t0, ids.size() * 1000.0 / (t1 - t0),
-                 no_batch ? "token by token" : ("batches of " + std::to_string(e.MB)).c_str());
+                 no_batch ? "token by token" : lp && lp->ready && e.pos == (int) ids.size() ? ("layer-split, chunks of " + std::to_string(lp->N)).c_str()
+                                                                                               : ("batches of " + std::to_string(e.MB)).c_str());
     if (e.cpu_b_calls)
         std::fprintf(stderr, "CPU member in the prefill: %lld layer calls, %.1f ms in all, %lld expert-token items\n", e.cpu_b_calls, e.cpu_b_ms,
                      e.cpu_b_experts);
@@ -1932,6 +1958,155 @@ int main(int argc, char** argv) {
                 std::printf("  dense %s %lld x %lld, batch %3d: %6.1f us (%.2f TFLOP/s)\n", tq->name.c_str(), (long long) q.rows, (long long) q.cols, MB, us,
                             2.0 * MB * q.rows * q.cols / us / 1e6);
                 CK(cudaFree(x)); CK(cudaFree(y)); CK(cudaFree(nb));
+            }
+        }
+        return 0;
+    }
+    if (cmd == "tcbench") {   // the prefill's tensor-core GEMMs against the CUDA-core ones on card 0, real weights: tcbench <model> [layer]
+        const int layer = argc > 3 ? std::atoi(argv[3]) : 10;
+        CK(cudaSetDevice(0));
+        cudaStream_t s; CK(cudaStreamCreate(&s));
+        cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        auto time_us = [&](auto&& f) {
+            f(); CK(cudaStreamSynchronize(s));
+            CK(cudaEventRecord(e0, s));
+            for (int r = 0; r < 10; ++r) f();
+            CK(cudaEventRecord(e1, s)); CK(cudaEventSynchronize(e1));
+            float ms; CK(cudaEventElapsedTime(&ms, e0, e1));
+            return ms * 1000.f / 10.f;
+        };
+        std::mt19937 rng(1);
+        // max |a - b| / max |b| over n values
+        auto err = [&](const float* da, const float* db, size_t n) {
+            std::vector<float> a(n), b(n);
+            CK(cudaMemcpy(a.data(), da, n * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b.data(), db, n * 4, cudaMemcpyDeviceToHost));
+            double md = 0, mb = 0;
+            for (size_t i = 0; i < n; ++i) { md = std::max(md, (double) std::fabs(a[i] - b[i])); mb = std::max(mb, (double) std::fabs(b[i])); }
+            return md / std::max(mb, 1e-30);
+        };
+        // inputs like a normed activation: mostly within +-3, a few channels larger
+        auto rand_x = [&](size_t N, int K) {
+            std::vector<float> h(N * K);
+            std::normal_distribution<float> nd(0.f, 1.f);
+            for (size_t i = 0; i < h.size(); ++i) h[i] = nd(rng) * ((i % K) % 97 == 0 ? 8.f : 1.f);
+            float* d; CK(cudaMalloc(&d, h.size() * 4)); CK(cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+            return d;
+        };
+        auto halves = [&](const float* x, size_t N, int K, float** rounded) {
+            __half* h; CK(cudaMalloc(&h, N * K * 2));
+            to_half(x, K, h, K, K, nullptr, (int) N, s);
+            CK(cudaMalloc(rounded, N * K * 4));
+            tc::k_half_to_float<<<256, 256, 0, s>>>(h, *rounded, N * K);
+            return h;
+        };
+        const std::string pre = "blk." + std::to_string(layer) + ".";
+        // dense: the layer's largest BF16 projection (as fp16), and a Q8 stack of experts as one matrix
+        std::vector<std::pair<const Tensor*, int64_t>> dense;
+        for (const char* nm : {"attn_qkv_gate.weight", "attn_q.weight", "ssm_out.weight", "attn_output.weight"})
+            if (const Tensor* t = m.find(pre + nm)) dense.push_back({t, 1});
+        dense.push_back({&m.get(pre + "ffn_up_exps.weight"), 24});
+        for (auto [t, nm] : dense) {
+            DevMat w = upload(*t, 0, 0, nm, 0, t->ne[1]);
+            const int R = (int) (w.rows * nm), K = (int) w.cols;
+            w.rows = R; w.mats = 1;
+            DevMat wh = w;
+            unsigned bad = 0;
+            if (w.type == W_BF16) {
+                unsigned* db; CK(cudaMalloc(&db, 4)); CK(cudaMemset(db, 0, 4));
+                CK(cudaMalloc(&wh.w, (size_t) R * K * 2));
+                tc::k_bf16_to_half<<<1024, 256, 0, s>>>(reinterpret_cast<const uint16_t*>(w.w), reinterpret_cast<__half*>(wh.w), (size_t) R * K, db);
+                CK(cudaMemcpy(&bad, db, 4, cudaMemcpyDeviceToHost)); CK(cudaFree(db));
+                wh.type = W_F16;
+            }
+            std::printf("%s %d x %d (%s%s)\n", t->name.c_str(), R, K, w.type == W_Q8 ? "Q8_0" : "BF16 as fp16",
+                        w.type == W_BF16 ? (", " + std::to_string(bad) + " values outside fp16's normal range").c_str() : "");
+            for (int N : {512, 1024, 2048, 4096}) {
+                float* x = rand_x(N, K);
+                float* xr;
+                __half* xh = halves(x, N, K, &xr);
+                float *y0, *y1, *y2;
+                CK(cudaMalloc(&y0, (size_t) N * R * 4)); CK(cudaMalloc(&y1, (size_t) N * R * 4)); CK(cudaMalloc(&y2, (size_t) N * R * 4));
+                tc::Args a; a.w = wh.w; a.d = wh.d; a.R = R; a.K = K; a.X = xh; a.x_ld = K; a.Y = y2; a.y_ld = R; a.n_static = N;
+                int* nb; CK(cudaMalloc(&nb, 4)); CK(cudaMemcpy(nb, &N, 4, cudaMemcpyHostToDevice));
+                const float t_old = time_us([&] { gemm(w, x, K, y0, R, nb, N, s); });
+                gemm(w, xr, K, y1, R, nb, N, s);
+                CK(cudaFree(nb));
+                const float t128 = time_us([&] { gemm_h(wh.type, a, (unsigned) ((N + 127) / 128), s, 128); });
+                const double e_k = err(y2, y1, (size_t) N * R), e_x = err(y2, y0, (size_t) N * R);
+                const float t64 = time_us([&] { gemm_h(wh.type, a, (unsigned) ((N + 63) / 64), s, 64); });
+                const double e_k64 = err(y2, y1, (size_t) N * R);
+                const double fl = 2.0 * N * R * K;
+                std::printf("  %4d tokens: CUDA cores %8.1f us (%5.2f TFLOP/s) | tensor 128: %8.1f us (%5.2f TFLOP/s) 64: %8.1f us (%5.2f) | "
+                            "err vs same fp16 input %.1e / %.1e, vs fp32 input %.1e\n",
+                            N, t_old, fl / t_old / 1e6, t128, fl / t128 / 1e6, t64, fl / t64 / 1e6, e_k, e_k64, e_x);
+                CK(cudaFree(x)); CK(cudaFree(xr)); CK(cudaFree(xh)); CK(cudaFree(y0)); CK(cudaFree(y1)); CK(cudaFree(y2));
+            }
+            if (wh.w != w.w) CK(cudaFree(wh.w));
+            release(w);
+        }
+        // grouped: all 256 experts' gate (2048 -> 512) and down (512 -> 2048), every token 8 distinct picks
+        {
+            const Tensor& tg = m.get(pre + "ffn_gate_exps.weight");
+            const Tensor& td = m.get(pre + "ffn_down_exps.weight");
+            const int ne = (int) tg.ne[2], E = (int) tg.ne[0], ff = (int) tg.ne[1], KP = 8;
+            DevMat g = upload(tg, 0, 0, ne, 0, ff), dn = upload(td, 0, 0, ne, 0, E);
+            std::vector<const uint8_t*> wg(ne), wd_(ne);
+            std::vector<const __half*> dg(ne), dd(ne);
+            for (int e = 0; e < ne; ++e) { wg[e] = g.w + e * g.w_stride; dg[e] = g.d + e * g.d_stride; wd_[e] = dn.w + e * dn.w_stride; dd[e] = dn.d + e * dn.d_stride; }
+            auto dput = [&](auto& v) { void* p; CK(cudaMalloc(&p, v.size() * sizeof(v[0]))); CK(cudaMemcpy(p, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice)); return p; };
+            auto* dwg = (const uint8_t* const*) dput(wg); auto* ddg = (const __half* const*) dput(dg);
+            auto* dwd = (const uint8_t* const*) dput(wd_); auto* ddd = (const __half* const*) dput(dd);
+            std::printf("experts: %d x (gate %d x %d, down %d x %d), Q8_0, %d picks a token\n", ne, ff, E, E, ff, KP);
+            for (int N : {1024, 2048, 4096, 8192}) {
+                std::vector<std::vector<int>> per(ne);
+                for (int t = 0; t < N; ++t) {
+                    std::vector<int> picks;
+                    while ((int) picks.size() < KP) { int e = (int) (rng() % ne); if (std::find(picks.begin(), picks.end(), e) == picks.end()) picks.push_back(e); }
+                    for (int j = 0; j < KP; ++j) per[picks[j]].push_back(t * KP + j);
+                }
+                std::vector<int> list, off(ne), cnt(ne), ts128(ne + 1), ts64(ne + 1);
+                for (int e = 0; e < ne; ++e) {
+                    off[e] = (int) list.size(); cnt[e] = (int) per[e].size();
+                    for (int v : per[e]) list.push_back(v);
+                    ts128[e + 1] = ts128[e] + (cnt[e] + 127) / 128; ts64[e + 1] = ts64[e] + (cnt[e] + 63) / 64;
+                }
+                int *dl = (int*) dput(list), *doff = (int*) dput(off), *dcnt = (int*) dput(cnt), *dt128 = (int*) dput(ts128), *dt64 = (int*) dput(ts64);
+                float* x = rand_x(N, E);
+                float* xr;
+                __half* xh = halves(x, N, E, &xr);
+                const size_t P = (size_t) N * KP;
+                float *y0, *y1, *y2, *z0, *z2;
+                CK(cudaMalloc(&y0, P * ff * 4)); CK(cudaMalloc(&y1, P * ff * 4)); CK(cudaMalloc(&y2, P * ff * 4));
+                CK(cudaMalloc(&z0, P * E * 4)); CK(cudaMalloc(&z2, P * E * 4));
+                tc::Args a; a.wz = dwg; a.dz = ddg; a.R = ff; a.K = E; a.X = xh; a.x_ld = E; a.Y = y2; a.y_ld = ff;
+                a.cnt = dcnt; a.off = doff; a.tstart = dt128; a.G = ne; a.list = dl; a.xdiv = KP;
+                const float t_old = time_us([&] { gemm(g, x, E, y0, ff, nullptr, N, s, nullptr, 0.f, dl, doff, dcnt, KP, ne); });
+                gemm(g, xr, E, y1, ff, nullptr, N, s, nullptr, 0.f, dl, doff, dcnt, KP, ne);
+                const float t128 = time_us([&] { gemm_h(W_Q8, a, (unsigned) ts128[ne], s, 128); });
+                const double e128 = err(y2, y1, P * ff), ex = err(y2, y0, P * ff);
+                a.tstart = dt64;
+                const float t64 = time_us([&] { gemm_h(W_Q8, a, (unsigned) ts64[ne], s, 64); });
+                const double e64 = err(y2, y1, P * ff);
+                const double fl = 2.0 * P * ff * E;
+                std::printf("  gate, %4d tokens (%.0f a expert): CUDA cores %8.1f us (%5.2f TFLOP/s) | tensor 128: %7.1f us (%5.2f) 64: %7.1f us (%5.2f) | "
+                            "err %.1e / %.1e, vs fp32 input %.1e\n", N, (double) P / ne, t_old, fl / t_old / 1e6, t128, fl / t128 / 1e6, t64, fl / t64 / 1e6,
+                            e128, e64, ex);
+                // down on the gate's output (fp16)
+                __half* hh; CK(cudaMalloc(&hh, P * ff * 2));
+                to_half(y0, ff, hh, ff, ff, nullptr, (int) P, s);
+                float* hr; CK(cudaMalloc(&hr, P * ff * 4));
+                tc::k_half_to_float<<<256, 256, 0, s>>>(hh, hr, P * ff);
+                tc::Args b = a; b.wz = dwd; b.dz = ddd; b.R = E; b.K = ff; b.X = hh; b.x_ld = ff; b.Y = z2; b.y_ld = E; b.xdiv = 1; b.tstart = dt128;
+                const float d_old = time_us([&] { gemm(dn, hr, ff, z0, E, nullptr, N, s, nullptr, 0.f, dl, doff, dcnt, 1, ne); });
+                const float d128 = time_us([&] { gemm_h(W_Q8, b, (unsigned) ts128[ne], s, 128); });
+                const double ed = err(z2, z0, P * E);
+                b.tstart = dt64;
+                const float d64 = time_us([&] { gemm_h(W_Q8, b, (unsigned) ts64[ne], s, 64); });
+                std::printf("  down, %4d tokens: CUDA cores %8.1f us | tensor 128: %7.1f us (%5.2f TFLOP/s) 64: %7.1f us (%5.2f) | err %.1e\n", N, d_old, d128,
+                            fl / d128 / 1e6, d64, fl / d64 / 1e6, ed);
+                for (void* p : {(void*) dl, (void*) doff, (void*) dcnt, (void*) dt128, (void*) dt64, (void*) x, (void*) xr, (void*) xh, (void*) y0, (void*) y1,
+                                (void*) y2, (void*) z0, (void*) z2, (void*) hh, (void*) hr})
+                    CK(cudaFree(p));
             }
         }
         return 0;
