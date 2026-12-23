@@ -451,13 +451,14 @@ struct Mtp {
     // block's last output; 2: the token path's streams; 1 and 2: one row); the draft for the position after the last,
     // and its probability under the draft head (prob, when given)
     int run(const int* toks, int n, int pos0, int from, float* prob = nullptr) {
+        e.flush();
         const double t0 = now_ms();
         if (n < 1 || n > NB) { std::fprintf(stderr, "MTP: %d rows (at most %d)\n", n, NB); std::exit(1); }
         hdr_h[0] = n; hdr_h[1] = from; hdr_h[2] = n * e.h.HC; hdr_h[3] = lo;
         Step* st = reinterpret_cast<Step*>(hdr_h + 4);
         for (int t = 0; t < n; ++t) {
             st[t] = e.make_step(pos0 + t);
-            dequant_row(*e.tok_embd, toks[t], emb_h + (size_t) t * e.h.E);
+            e.input_row(toks[t], pos0 + t, emb_h + (size_t) t * e.h.E);
         }
         for (int c = 0; c < e.C; ++c) { CK(cudaSetDevice(c)); CK(cudaGraphLaunch(mc[c].g[n], e.cards[c].s)); }
         for (int c = 0; c < e.C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(e.cards[c].s)); }

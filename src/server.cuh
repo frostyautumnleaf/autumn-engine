@@ -15,6 +15,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <fstream>
+#include <iterator>
+
 #include <condition_variable>
 #include <ctime>
 #include <deque>
@@ -213,13 +216,54 @@ struct Stats {
     double cpu_prefill_ms = 0, cpu_share = 0;   // the CPU's experts: its time in the prefill, its share of the decode's picks
     long long cpu_items = 0;
     int swaps = 0;                              // experts moved from the CPU to the cards during the answer
+    int pictures = 0, picture_tokens = 0;       // pictures read for this prompt (not from the cache), their tokens
+    double picture_ms = 0;                      // reading them: decoding, resizing, the tower
 };
+
+// a picture of a request: its file and where its tokens go in the prompt
+struct Pic {
+    std::vector<uint8_t> bytes;
+    int p0 = 0, n = 0, nx = 0, ny = 0;
+    uint64_t key = 0;
+    std::vector<float> emb;   // its tokens' input rows, once read
+};
+
+// a picture file's size from its header (PNG IHDR, JPEG SOF); false if neither
+inline bool pic_size(const uint8_t* p, size_t n, int& w, int& h) {
+    auto be16 = [&](size_t i) { return (int) p[i] << 8 | p[i + 1]; };
+    auto be32 = [&](size_t i) { return (int) ((uint32_t) p[i] << 24 | (uint32_t) p[i + 1] << 16 | (uint32_t) p[i + 2] << 8 | p[i + 3]); };
+    if (n >= 24 && std::memcmp(p, "\x89PNG\r\n\x1a\n", 8) == 0) { w = be32(16); h = be32(20); return w > 0 && h > 0; }
+    if (n < 4 || p[0] != 0xFF || p[1] != 0xD8) return false;
+    size_t i = 2;
+    while (i + 4 <= n) {
+        if (p[i] != 0xFF) return false;
+        const int mk = p[i + 1];
+        if (mk == 0xFF) { ++i; continue; }
+        if (mk == 0x01 || (mk >= 0xD0 && mk <= 0xD9)) { i += 2; continue; }
+        const int len = be16(i + 2);
+        if (((mk >= 0xC0 && mk <= 0xC3) || (mk >= 0xC5 && mk <= 0xC7) || (mk >= 0xC9 && mk <= 0xCB) || (mk >= 0xCD && mk <= 0xCF)) && i + 9 <= n) {
+            h = be16(i + 5);
+            w = be16(i + 7);
+            return w > 0 && h > 0;
+        }
+        i += 2 + (size_t) len;
+    }
+    return false;
+}
+inline uint64_t pic_hash(const std::vector<uint8_t>& b) {
+    uint64_t h = 1469598103934665603ULL ^ b.size();
+    size_t i = 0;
+    for (; i + 8 <= b.size(); i += 8) { uint64_t w; std::memcpy(&w, b.data() + i, 8); h = (h ^ w) * 1099511628211ULL; h ^= h >> 29; }
+    for (; i < b.size(); ++i) h = (h ^ b[i]) * 1099511628211ULL;
+    return h | 1;
+}
 
 struct Job {
     bool chat = true;
     std::string id, model;
     long long created = 0;
     std::vector<int> prompt;
+    std::vector<Pic> pics;    // the prompt's pictures, in order
     size_t static_tokens = 0;
     bool cache_prompt = true;
     int max_tokens = -1;
@@ -302,6 +346,7 @@ struct Snapshots {
         }
         return b;
     }
+    // (neither waits for the layer-split's put-back: the state is not in the experts' memory)
     void save(bool with_logits) {
         if (slots.empty()) return;
         Slot* s = nullptr;
@@ -326,6 +371,7 @@ struct Snapshots {
         for (int c = 0; c < e.C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(e.cards[c].s)); }
         e.pos = s.pos;
         e.history.resize(s.pos);
+        e.trim_spans(s.pos);
         e.h_lo = s.pos;   // the h ring holds nothing of this sequence's end
         s.used = ++tick;
     }
@@ -342,6 +388,9 @@ struct Server {
     eng::Engine* e = nullptr;
     eng::Mtp* mtp = nullptr;
     eng::Lp* lp = nullptr;
+    vis::Tower* vision = nullptr;   // the picture reader, with --mmproj
+    bool allow_files = false;       // --allow-files: image URLs may name a local file
+    std::string vision_desc;
     const ae::Tokenizer& tok;
     chat::Fmt fmt;
     std::string model_name, mtp_desc = "off", api_key, effort = "high", host = "127.0.0.1";
@@ -449,7 +498,13 @@ struct Server {
         int k = 0;
         if (j.cache_prompt) {
             const int lim = std::min({(int) e->history.size(), e->pos, n});
-            while (k < lim && e->history[k] == j.prompt[k]) ++k;
+            size_t pi = 0;   // the job's picture at or after k
+            while (k < lim && e->history[k] == j.prompt[k]) {
+                while (pi < j.pics.size() && j.pics[pi].p0 + j.pics[pi].n <= k) ++pi;
+                const uint64_t mine = pi < j.pics.size() && k >= j.pics[pi].p0 ? j.pics[pi].key : 0;
+                if (mine != e->img_key(k)) break;
+                ++k;
+            }
         }
         int start = 0;
         Snapshots::Slot* sn = nullptr;
@@ -458,11 +513,37 @@ struct Server {
             Snapshots::Slot* b = snaps->best(k, n);
             if (b && b->pos > start) { sn = b; start = b->pos; }
         }
+        // a picture is read whole or taken whole from the cache
+        for (const Pic& pc : j.pics)
+            if (pc.p0 < start && pc.p0 + pc.n > start) { start = 0; sn = nullptr; }
         const double t0 = now_ms();
         if (sn) snaps->restore(*sn);
         else if (start == 0) { e->reset(); snaps->clear(); }
         snaps->drop_above(start);
+        e->trim_spans(start);
         s.restore_ms = now_ms() - t0;
+        // the pictures not in the cache: through the reader, their tokens' rows to the engine
+        {
+            const double tp = now_ms();
+            for (Pic& pc : j.pics) {
+                if (pc.p0 < start) continue;
+                int nx = 0, ny = 0;
+                std::string err;
+                if (!vision || !vision->encode_file(pc.bytes.data(), pc.bytes.size(), nx, ny, err)) {
+                    --met.busy;
+                    e->trim_spans(start);
+                    return fail(j, 400, "picture " + std::to_string(&pc - j.pics.data() + 1) + ": " + (vision ? err : "no picture reader"));
+                }
+                if (nx != pc.nx || ny != pc.ny) { --met.busy; e->trim_spans(start); return fail(j, 500, "picture reader: unexpected token grid"); }
+                pc.emb.resize((size_t) pc.n * e->h.E);
+                CK(cudaSetDevice(vision->card));
+                CK(cudaMemcpy(pc.emb.data(), vision->emb, pc.emb.size() * 4, cudaMemcpyDeviceToHost));
+                e->spans.push_back({pc.p0, pc.n, nx, ny, pc.key, pc.emb.data()});
+                ++s.pictures;
+                s.picture_tokens += pc.n;
+            }
+            s.picture_ms = now_ms() - tp;
+        }
         s.cache_n = start;
         s.prompt_n = n - start;
         const double t1 = now_ms();
@@ -470,6 +551,7 @@ struct Server {
         const long long ci0 = e->cpu_b_experts;
         double snap_ms = 0;
         auto snapshot = [&](bool logits) { const double a = now_ms(); snaps->save(logits); snap_ms += now_ms() - a; };
+        bool snap_end = false;   // the prompt's end is saved once the first token is out
         if (start == n) {
             std::memcpy(e->logits_h, sn->logits.data(), (size_t) V * 4);
             s.path = "cache";
@@ -480,7 +562,7 @@ struct Server {
                 snapshot(false);
                 s.path += "+" + prefill(j.prompt, sp, n, true);
             } else s.path = prefill(j.prompt, start, n, true);
-            snapshot(true);
+            snap_end = true;
         }
         s.prefill_ms = now_ms() - t1 - snap_ms;
         s.cpu_prefill_ms = e->cpu_b_ms - cb0;
@@ -500,6 +582,12 @@ struct Server {
         G.rb_swaps = rb_swaps;
         Value lp_cur;
         if (j.logprobs >= 0) G.on_logits = [&](const float* row, int tk) { lp_cur = logprob_entry(row, tk, j.logprobs); };
+        auto end_snapshot = [&]() {
+            if (snap_end) { snapshot(true); snap_end = false; }
+            std::lock_guard<std::mutex> lk(j.mu);
+            s.snapshot_ms = snap_ms;
+        };
+        G.after_first = end_snapshot;
         const double cu0 = mtp ? mtp->ms_catchup : 0;
         double ring[32];
         int ring_n = 0;
@@ -530,6 +618,8 @@ struct Server {
             j.cv.notify_all();
             return j.finish.empty();
         });
+        end_snapshot();   // when no token came out
+        for (auto& sp : e->spans) sp.emb = nullptr;   // the rows were only needed for the prompt (and MTP's catch-up)
         j.parser.finish();
         chat::Delta d = j.parser.take();
         {
@@ -558,6 +648,7 @@ struct Server {
                      "(CPU %.1f%% of the picks), TTFT %.0f ms",
                      j.id.c_str(), n, s.cache_n, s.prompt_n, s.prefill_ms, s.path.empty() ? "" : ", ", s.path.c_str(), s.cpu_items, s.cpu_prefill_ms,
                      s.n_gen, dec, 100 * s.cpu_share, s.t_first - s.t_recv);
+        if (s.pictures) std::fprintf(stderr, ", %d picture%s read (%d tokens) in %.0f ms", s.pictures, s.pictures > 1 ? "s" : "", s.picture_tokens, s.picture_ms);
         if (s.drafted) std::fprintf(stderr, ", drafts %lld/%lld kept (%.0f%%)", s.accepted, s.drafted, 100.0 * s.accepted / s.drafted);
         if (s.swaps) std::fprintf(stderr, ", %d experts moved to the cards", s.swaps);
         std::fprintf(stderr, ", %s\n", j.finish.c_str());
@@ -632,6 +723,53 @@ struct Server {
         if (b["cache_prompt"].is_bool()) j.cache_prompt = b["cache_prompt"].b;
     }
 
+    // the request's pictures: read their files (data: URIs, or a local path when --allow-files), put n image tokens in
+    // the prompt for each placeholder (n from the picture's size, as the reader will make them)
+    void add_pictures(const chat::Prompt& P, Job& j) {
+        if (!vision) throw chat::Error("image input is not supported: start the server with --mmproj (the model's picture reader)");
+        const int pad = tok.id_of("<|image_pad|>"), vs = tok.id_of("<|vision_start|>"), ve = tok.id_of("<|vision_end|>");
+        if (pad < 0 || vs < 0 || ve < 0) throw chat::Error("the model's tokenizer has no vision tokens");
+        const int img_id = e && e->h.img_tok >= 0 ? e->h.img_tok : pad;
+        std::vector<int> out;
+        out.reserve(j.prompt.size() + 4096 * P.image_urls.size());
+        size_t pi = 0;
+        for (size_t i = 0; i < j.prompt.size(); ++i) {
+            out.push_back(j.prompt[i]);
+            if (!(j.prompt[i] == pad && i > 0 && j.prompt[i - 1] == vs && i + 1 < j.prompt.size() && j.prompt[i + 1] == ve)) continue;
+            if (pi >= P.image_urls.size()) throw chat::Error("an image placeholder in the text has no picture");
+            out.pop_back();
+            Pic pc;
+            const std::string& url = P.image_urls[pi];
+            if (url.compare(0, 5, "data:") == 0) {
+                const size_t comma = url.find(',');
+                if (comma == std::string::npos || url.find(";base64") > comma) throw chat::Error("image " + std::to_string(pi + 1) + ": only base64 data URIs are supported");
+                if (!img::b64decode(url.data() + comma + 1, url.size() - comma - 1, pc.bytes)) throw chat::Error("image " + std::to_string(pi + 1) + ": bad base64");
+            } else if (allow_files && (url.compare(0, 7, "file://") == 0 || (!url.empty() && url[0] == '/'))) {
+                const std::string path = url.compare(0, 7, "file://") == 0 ? url.substr(7) : url;
+                std::ifstream f(path, std::ios::binary);
+                if (!f) throw chat::Error("image " + std::to_string(pi + 1) + ": cannot open " + path);
+                pc.bytes.assign(std::istreambuf_iterator<char>(f), {});
+            } else throw chat::Error("image " + std::to_string(pi + 1) + ": give the picture as a base64 data: URI (http URLs are not fetched)");
+            int w = 0, h = 0;
+            if (!pic_size(pc.bytes.data(), pc.bytes.size(), w, h)) throw chat::Error("image " + std::to_string(pi + 1) + ": not a PNG or JPEG file");
+            if (w > 16384 || h > 16384) throw chat::Error("image " + std::to_string(pi + 1) + ": larger than 16384 pixels");
+            int tw = 0, th = 0;
+            vision->target(w, h, tw, th);
+            pc.nx = tw / 32;
+            pc.ny = th / 32;
+            pc.n = pc.nx * pc.ny;
+            pc.p0 = (int) out.size();
+            pc.key = pic_hash(pc.bytes);
+            out.insert(out.end(), pc.n, img_id);
+            j.pics.push_back(std::move(pc));
+            ++pi;
+        }
+        if (pi != P.image_urls.size()) throw chat::Error("the prompt lost an image placeholder");
+        j.prompt.swap(out);
+        // the static part (the cache's snapshot point) is in front of the first picture
+        if (!j.pics.empty() && j.static_tokens > (size_t) j.pics[0].p0) j.static_tokens = 0;
+    }
+
     // a chat request's prompt and settings (throws chat::Error); returns the rendered prompt text
     std::string build_chat(const Value& b, Job& j) {
         Value tools = b["tools"];
@@ -647,8 +785,8 @@ struct Server {
         const std::string eff = chat::resolve_effort(fmt, er, et, effort);
         const bool add_gen = !(b["add_generation_prompt"].is_bool() && !b["add_generation_prompt"].b);
         chat::Prompt P = chat::render(fmt, b["messages"], tools, eff, preserve, add_gen);
-        if (P.images > 0) throw chat::Error("image input is not supported yet");
         j.prompt = P.tokens(tok, &j.static_tokens);
+        if (P.images > 0) add_pictures(P, j);
         j.tools = tools;
         j.parser.schema = &j.tools;
         j.parser.reasoning = eff != "off";
@@ -712,6 +850,11 @@ struct Server {
             t.set("prompt_per_token_ms", Value::fixed(s.prompt_n ? s.prefill_ms / s.prompt_n : 0, 3));
             t.set("prompt_per_second", Value::fixed(s.prompt_n && s.prefill_ms > 0 ? s.prompt_n * 1000.0 / s.prefill_ms : 0, 2));
             t.set("prompt_path", s.path);
+            if (s.pictures || vision) {
+                t.set("images_n", s.pictures);
+                t.set("image_tokens", s.picture_tokens);
+                t.set("image_ms", Value::fixed(s.picture_ms, 3));
+            }
             t.set("queue_ms", Value::fixed(s.t_start - s.t_recv, 3));
             t.set("ttft_ms", Value::fixed(s.t_first - s.t_recv, 3));
         }
@@ -965,6 +1108,17 @@ struct Server {
         d.set("top_k", d_top_k >= 0 ? d_top_k : 20);
         d.set("min_p", Value::fixed(d_min_p, 3));
         o.set("default_generation_settings", d);
+        Value mo = Value::object();
+        mo.set("vision", vision != nullptr);
+        o.set("modalities", mo);
+        if (vision) {
+            Value v = Value::object();
+            v.set("mmproj", vision_desc);
+            v.set("card", vision->card);
+            v.set("image_min_tokens", vision->min_tokens);
+            v.set("image_max_tokens", vision->max_tokens);
+            o.set("vision", v);
+        }
         o.set("prompt_cache_snapshots", n_snap);
         o.set("snapshot_mib", Value::fixed(snaps ? snaps->total() / 1048576.0 : 0, 1));
         if (e) {

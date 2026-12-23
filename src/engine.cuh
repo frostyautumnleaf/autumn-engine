@@ -33,6 +33,7 @@ struct Hp {
     int kpool, top_k, n_ih, idx_dim;
     int nk, nv, sd, conv_k;
     int ple_layer = -1, ngram = 0, per_gram = 0, ple_heads = 0, ple_dim = 0, ple_k = 0, ple_eos = 0;
+    int img_tok = -1;   // the token a picture's cells hold (ple.image_token_id): the PLE hashes it there
     std::vector<uint64_t> mult, offs, vsz;
     int n_expert, k, ff, ff_sh;
     std::vector<bool> attn;
@@ -54,6 +55,19 @@ static Hp hp_of(const Model& m) {
     h.n_rot = (int) m.i(a + "rope.dimension_count");
     const float base = (float) m.f(a + "rope.freq_base", 10000.0);
     h.theta_scale = powf(base, -2.0f / (float) h.n_rot);
+    // M-RoPE sections (llama.cpp's interleaved form): the kernels turn pair i by component i % 3, which is what the
+    // sections must say for every pair (pictures place their tokens by t, h, w; text has all three equal)
+    {
+        auto sec = m.ivec(a + "rope.dimension_sections");
+        if (!sec.empty()) {
+            const int s0 = (int) sec[0], s1 = sec.size() > 1 ? (int) sec[1] : 0, s2 = sec.size() > 2 ? (int) sec[2] : 0;
+            for (int i = 0; i < h.n_rot / 2; ++i) {
+                const int want = i % 3;
+                const int got = (i % 3 == 1 && i < 3 * s1) ? 1 : (i % 3 == 2 && i < 3 * s2) ? 2 : (i % 3 == 0 && i < 3 * s0) ? 0 : 3;
+                if (got != want) { std::fprintf(stderr, "rope sections %d/%d/%d are not supported\n", s0, s1, s2); std::exit(1); }
+            }
+        }
+    }
     h.eps = (float) m.f(a + "attention.layer_norm_rms_epsilon", 1e-6);
     h.top_k = (int) m.i(a + "attention.indexer.top_k");
     h.n_ih = (int) m.i(a + "attention.indexer.head_count");
@@ -73,6 +87,7 @@ static Hp hp_of(const Model& m) {
         h.ple_dim = (int) m.i(a + "embedding_length_per_layer_input");
         h.ple_k = (int) m.i(a + "ple.conv_kernel");
         h.ple_eos = (int) m.i(a + "ple.eos_token_id");
+        h.img_tok = (int) m.i(a + "ple.image_token_id", -1);
         for (auto v : m.ivec(a + "ple.layer_multipliers")) h.mult.push_back((uint64_t) v);
         for (auto v : m.ivec(a + "ple.head_offsets")) h.offs.push_back((uint64_t) v);
         for (auto v : m.ivec(a + "ple.head_vocab_sizes")) h.vsz.push_back((uint64_t) v);
@@ -291,6 +306,44 @@ struct Engine {
     bool cpu_active = false;
     std::vector<int> history;   // the tokens of the sequence so far
     int pos = 0;
+    // pictures in the sequence: cells p0 .. p0 + n hold one each (nx x ny tokens, row by row), key identifies it; emb:
+    // its tokens' input rows (host, n x E floats) while it is being read, else null
+    struct ImgSpan { int p0, n, nx, ny; uint64_t key; const float* emb; };
+    std::vector<ImgSpan> spans;
+    // the rope position (t, h, w) of cell p: a picture's tokens sit at (t0, t0 + row, t0 + col) where t0 is the
+    // position its first cell would have had; after it, positions go on from t0 + max(nx, ny)
+    void rope_pos(int p, int* r) const {
+        int delta = 0;
+        for (const auto& sp : spans) {
+            if (p < sp.p0) break;
+            if (p < sp.p0 + sp.n) {
+                const int t0 = sp.p0 - delta, k = p - sp.p0;
+                r[0] = t0; r[1] = t0 + k / sp.nx; r[2] = t0 + k % sp.nx;
+                return;
+            }
+            delta += sp.n - std::max(sp.nx, sp.ny);
+        }
+        r[0] = r[1] = r[2] = p - delta;
+    }
+    // the input row of cell p when it is a picture's token being read, else null
+    const float* img_row(int p) const {
+        for (const auto& sp : spans)
+            if (p >= sp.p0 && p < sp.p0 + sp.n) return sp.emb ? sp.emb + (size_t) (p - sp.p0) * h.E : nullptr;
+        return nullptr;
+    }
+    uint64_t img_key(int p) const {
+        for (const auto& sp : spans) if (p >= sp.p0 && p < sp.p0 + sp.n) return sp.key;
+        return 0;
+    }
+    // forget the pictures from cell p on (a picture cut by p is forgotten whole)
+    void trim_spans(int p) {
+        while (!spans.empty() && spans.back().p0 + spans.back().n > p) spans.pop_back();
+    }
+    // a token's input row: the picture's row on its cells, else the token's embedding
+    void input_row(int tok, int p, float* out) const {
+        if (const float* r = img_row(p)) std::memcpy(out, r, (size_t) h.E * 4);
+        else dequant_row(*tok_embd, tok, out);
+    }
     long long picks = 0, cpu_picks = 0;   // routed experts used, and how many of them the CPU computed
     long long own_picks[4] = {};          // routed experts used, by owner (cards, then the CPU)
     const Tensor* tok_embd = nullptr;
@@ -322,6 +375,11 @@ struct Engine {
     long n_launch = 0;
     double t_verify[MT_MAX + 1] = {};   // host time of verify(n), by n (the rollback before it included)
     long n_verify[MT_MAX + 1] = {};
+    std::function<void()> settle;        // copies still going on to the cards' experts done (the layer-split's put-back)
+    // work left over from a prompt that the first token need not wait for (the layer-split's put-back is queued here):
+    // whatever uses the cards next runs it first
+    std::function<void()> pending;
+    void flush() { if (pending) { auto f = std::move(pending); pending = nullptr; f(); } }
     std::function<void()> after_cards;   // run once the cards hold everything but the routed experts (the MTP block loads there)
     bool v_experts_pt = std::getenv("AE_V_EXPERTS") && std::string(std::getenv("AE_V_EXPERTS")) == "pt";
 
@@ -760,6 +818,8 @@ struct Engine {
     // (the prefill reads them where the decode keeps them; its copy holds the rest).  Returns the number of swaps.
     int rebalance(int max_swaps, double max_ms, bool verbose = false) {
         if (!cpu_active || max_swaps <= 0 || slot_of.empty()) return 0;
+        flush();
+        if (settle) settle();
         const double t0 = now_ms();
         // decay: half every rb_half_life tokens since the last time
         if (recent_tokens > 0) {
@@ -1799,6 +1859,7 @@ struct Engine {
     // tokens toks[0 .. n) at the next positions as one verify batch: every token's logits to logits_v_h + t * vocab.
     // pos does not move until accept().
     void verify(const int* toks, int n) {
+        flush();
         if (n < 1 || n > MV) { std::fprintf(stderr, "verify: %d tokens (at most %d)\n", n, MV); std::exit(1); }
         if (pos + n > ctx_max) { std::fprintf(stderr, "context full (%d)\n", ctx_max); std::exit(1); }
         *reinterpret_cast<int*>(bst_h) = n;
@@ -1854,6 +1915,7 @@ struct Engine {
     // the prompt's tokens from the next position on, a batch of up to MB at a time; logits of the last token to
     // logits_h when want_logits
     void prefill(const std::vector<int>& toks, bool want_logits) {
+        flush();
         const double t_start = now_ms();
         const int p_start = pos;
         size_t i = 0;
@@ -1867,7 +1929,7 @@ struct Engine {
                 history.resize(p);
                 history.push_back(tok);
                 sts[t] = make_step(p);
-                dequant_row(*tok_embd, tok, emb_b_h + (size_t) t * h.E);
+                input_row(tok, p, emb_b_h + (size_t) t * h.E);
                 if (h.ple_layer >= 0) ple_rows(tok, p, ple_b_h + (size_t) t * h.E);
             }
             const bool last = i + nb == toks.size();
@@ -1905,6 +1967,8 @@ struct Engine {
         s.dense = s.n_pool <= h.top_k / h.kpool;
         const int fb = (p + 1) / h.kpool, part = (p + 1) % h.kpool;
         for (int c = 0; c < C; ++c) s.n_local[c] = (fb / C + (c < fb % C ? 1 : 0)) * h.kpool + (part > 0 && fb % C == c ? part : 0);
+        rope_pos(p, s.rp);
+        rope_pos((p / h.kpool) * h.kpool, s.bp);
         return s;
     }
     // the n-gram hash rows of token `tok` at position p: the token and up to ngram-1 before it (from history); an EOS (or
@@ -1938,6 +2002,7 @@ struct Engine {
 
     // run token `tok` at the next position; logits to logits_h when want_logits
     void step(int tok, bool want_logits) {
+        flush();
         if (pos >= ctx_max) { std::fprintf(stderr, "context full (%d)\n", ctx_max); std::exit(1); }
         history.resize(pos);
         history.push_back(tok);
@@ -1968,8 +2033,10 @@ struct Engine {
 
     // a new sequence: positions from 0, the recurrent states and conv histories cleared (the KV cache is overwritten)
     void reset() {
+        flush();
         pos = 0;
         history.clear();
+        spans.clear();
         for (int c = 0; c < C; ++c) {
             CK(cudaSetDevice(c));
             for (auto& L : cards[c].L) {

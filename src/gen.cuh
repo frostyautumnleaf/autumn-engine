@@ -58,6 +58,7 @@ struct Generator {
     int ngram = 3;            // prompt-lookup drafts a round at most (0: off); used when they agree with the MTP's first
     int ngram_min = 3;        // the shortest match
     std::function<void(const float*, int)> on_logits;   // each token's row of logits, before the token is handed out
+    std::function<void()> after_first;                  // once the first token is out, before the engine moves on
     int rb_every = 0;         // every this many tokens (0: never) move experts the answer picks from the CPU to the cards
     int rb_first = 16;        // the first time after this many
     int rb_swaps = 24;        // at most this many a time
@@ -90,7 +91,9 @@ struct Generator {
         int t = smp(e.logits_h, V);
         smp.note(t);
         if (!mtp) {
-            if (!emit(e.logits_h, t)) return;
+            const bool go0 = emit(e.logits_h, t);
+            if (after_first) after_first();
+            if (!go0) return;
             for (;;) {
                 maybe_rebalance();
                 e.step(t, true);
@@ -99,12 +102,14 @@ struct Generator {
                 if (!emit(e.logits_h, t)) return;
             }
         }
+        // the first token out first: what follows (the snapshot, the MTP's catch-up) waits on the cards
+        bool go = emit(e.logits_h, t);
+        if (after_first) after_first();
         st.caught = mtp->catch_up();
         if (ngram > 0) ng.clear();
         // the first draft's trunk streams (of the last prompt position): from the h ring the prefill filled, else the
         // token path's
         const int from0 = e.HR > 0 && e.pos > 0 && e.h_lo <= e.pos - 1 ? 3 : 2;
-        bool go = emit(e.logits_h, t);
         std::vector<int> dr, toks, cu, cont, seq;   // seq: every token so far, the drafts' context
         bool dr_ngram = false;
         // the drafts after the MTP rows: the first from the catch-up run; then the prompt lookup's continuation when it

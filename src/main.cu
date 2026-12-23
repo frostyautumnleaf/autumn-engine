@@ -28,6 +28,7 @@
 #include <csignal>
 #include <functional>
 #include <immintrin.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <sched.h>
 #include <vector>
@@ -2168,6 +2169,7 @@ static void prof(const Model& m) {
     cudaFree(x); cudaFree(y); cudaFree(ids); cudaStreamDestroy(st);
 }
 
+#include "vision.cuh"
 #include "engine.cuh"
 #include "lp.cuh"
 #include "gen.cuh"
@@ -2534,7 +2536,8 @@ static int serve(const Model& m, int argc, char** argv) {
     Tokenizer tok(m);
     srv::Server S(m, tok);
     int ctx = 65536;
-    std::string mtp_opt = "auto", alias, strata_profile;
+    std::string mtp_opt = "auto", alias, strata_profile, mmproj;
+    int vcard = 0, vmin = 1024, vmax = 4096;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -2561,8 +2564,30 @@ static int serve(const Model& m, int argc, char** argv) {
         else if (a == "--rebalance") S.rb_every = std::max(0, std::atoi(next().c_str()));
         else if (a == "--no-rebalance") { S.rb_every = 0; S.rb_idle = false; }
         else if (a == "--profile") strata_profile = next();
+        else if (a == "--mmproj") mmproj = next();
+        else if (a == "--no-mmproj") mmproj = "off";
+        else if (a == "--vision-card") vcard = std::atoi(next().c_str());
+        else if (a == "--image-min-tokens") vmin = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--image-max-tokens") vmax = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--allow-files") S.allow_files = true;
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
+    // the picture reader: --mmproj FILE, else an mmproj*.gguf next to the model (the first by name)
+    if (mmproj.empty()) {
+        const std::string& mp = m.paths[0];
+        const std::string dir = mp.find('/') == std::string::npos ? "." : mp.substr(0, mp.find_last_of('/'));
+        std::vector<std::string> found;
+        if (DIR* d = opendir(dir.c_str())) {
+            while (dirent* de = readdir(d)) {
+                const std::string nm = de->d_name;
+                if (nm.compare(0, 6, "mmproj") == 0 && nm.size() > 5 && nm.compare(nm.size() - 5, 5, ".gguf") == 0) found.push_back(dir + "/" + nm);
+            }
+            closedir(d);
+        }
+        std::sort(found.begin(), found.end());
+        if (!found.empty()) mmproj = found[0];
+    }
+    if (vmin > vmax) { std::fprintf(stderr, "--image-min-tokens is above --image-max-tokens\n"); return 2; }
     if (S.api_key.empty() && std::getenv("AE_API_KEY")) S.api_key = std::getenv("AE_API_KEY");
     if (alias.empty()) {
         std::string b = m.paths[0];
@@ -2581,7 +2606,19 @@ static int serve(const Model& m, int argc, char** argv) {
     if (!S.open_listener()) return 1;
     std::fprintf(stderr, "listening on http://%s:%d (loading %s)\n", S.host.c_str(), S.port, alias.c_str());
     std::thread acc([&] { S.accept_loop(); });
+    // the reader first: its buffers come off the card before the engine sizes its caches to what is left
+    std::unique_ptr<vis::Tower> tower;
+    if (!mmproj.empty() && mmproj != "off") {
+        tower = std::make_unique<vis::Tower>();
+        tower->load(mmproj, vcard, vmin, vmax);
+        S.vision = tower.get();
+        S.vision_desc = mmproj.substr(mmproj.find_last_of('/') + 1);
+    }
     eng::Engine e(m, ctx);
+    if (tower && tower->P != e.h.E) {
+        std::fprintf(stderr, "%s: the reader makes %d-wide tokens, the model takes %d\n", mmproj.c_str(), tower->P, e.h.E);
+        return 1;
+    }
     if (!strata_profile.empty()) e.strata_profile = strata_profile;
     std::unique_ptr<Model> mtp_file;
     std::unique_ptr<eng::Mtp> mtp;
@@ -2604,13 +2641,72 @@ static int serve(const Model& m, int argc, char** argv) {
     S.snaps = std::make_unique<srv::Snapshots>(e);
     S.snaps->init(S.n_snap);
     srv::g_state = 1;
-    std::fprintf(stderr, "ready: %s, context %d, MTP %s, chat format %s, %d prompt-cache snapshots of %.1f MiB\n", alias.c_str(), ctx,
-                 S.mtp_desc.c_str(), S.fmt == chat::Fmt::Qwen4 ? "Qwen4" : "Qwen3.5/3.8", S.n_snap, S.snaps->total() / 1048576.0);
+    std::fprintf(stderr, "ready: %s, context %d, MTP %s, chat format %s, %d prompt-cache snapshots of %.1f MiB, pictures %s\n", alias.c_str(), ctx,
+                 S.mtp_desc.c_str(), S.fmt == chat::Fmt::Qwen4 ? "Qwen4" : "Qwen3.5/3.8", S.n_snap, S.snaps->total() / 1048576.0,
+                 tower ? (S.vision_desc + " on card " + std::to_string(vcard) + ", " + std::to_string(vmin) + "-" + std::to_string(vmax) + " tokens").c_str() : "off");
     S.worker();
     std::fprintf(stderr, "stopping\n");
     ::shutdown(S.listen_fd, SHUT_RDWR);
     ::close(S.listen_fd);
     acc.join();
+    return 0;
+}
+
+// the picture reader alone: autumn-engine vision <mmproj.gguf> <picture>... [--card N] [--reps N] [--min-tokens N]
+// [--max-tokens N] [--dump FILE] (the tokens as float32 rows) [--dump-pixels FILE] (the resized picture, RGB bytes)
+static int vision_cmd(int argc, char** argv) {
+    std::vector<std::string> pics;
+    int card = 0, reps = 3, mn = 1024, mx = 4096;
+    std::string dump, dump_px;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto val = [&]() -> std::string {
+            if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); }
+            return argv[++i];
+        };
+        if (a == "--card") card = std::stoi(val());
+        else if (a == "--reps") reps = std::stoi(val());
+        else if (a == "--min-tokens") mn = std::stoi(val());
+        else if (a == "--max-tokens") mx = std::stoi(val());
+        else if (a == "--dump") dump = val();
+        else if (a == "--dump-pixels") dump_px = val();
+        else pics.push_back(a);
+    }
+    vis::Tower T;
+    T.load(argv[2], card, mn, mx);
+    std::vector<uint8_t> px;
+    for (const auto& p : pics) {
+        FILE* f = std::fopen(p.c_str(), "rb");
+        if (!f) { std::fprintf(stderr, "cannot open %s\n", p.c_str()); return 1; }
+        std::vector<uint8_t> bytes;
+        uint8_t buf[1 << 16];
+        size_t r;
+        while ((r = std::fread(buf, 1, sizeof buf, f)) > 0) bytes.insert(bytes.end(), buf, buf + r);
+        std::fclose(f);
+        for (int k = 0; k < std::max(1, reps); ++k) {
+            T.debug_px = (k == 0 && !dump_px.empty()) ? &px : nullptr;
+            int nx = 0, ny = 0;
+            std::string err;
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!T.encode_file(bytes.data(), bytes.size(), nx, ny, err)) { std::fprintf(stderr, "%s: %s\n", p.c_str(), err.c_str()); return 1; }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("%s: %dx%d -> %d tokens (%dx%d): read %.1f ms, resize and patches %.1f ms, tower %.1f ms, in all %.1f ms\n", p.c_str(), T.last_w,
+                        T.last_h, nx * ny, nx, ny, T.t_decode, T.t_prep, T.t_tower, ms);
+            if (k == 0 && !dump.empty()) {
+                std::vector<float> e((size_t) nx * ny * T.P);
+                CK(cudaSetDevice(card));
+                CK(cudaMemcpy(e.data(), T.emb, e.size() * 4, cudaMemcpyDeviceToHost));
+                FILE* o = std::fopen(dump.c_str(), "wb");
+                std::fwrite(e.data(), 4, e.size(), o);
+                std::fclose(o);
+            }
+            if (T.debug_px) {
+                FILE* o = std::fopen(dump_px.c_str(), "wb");
+                std::fwrite(px.data(), 1, px.size(), o);
+                std::fclose(o);
+            }
+        }
+    }
     return 0;
 }
 
@@ -2625,6 +2721,7 @@ int main(int argc, char** argv) {
     std::string cmd = argv[1];
     if (cmd == "dotcheck") return dot_check();
     if (cmd == "cpubench") return cpu_bench(argc, argv);
+    if (cmd == "vision") return vision_cmd(argc, argv);
     Model m(argv[2]);
     if (cmd == "run") return run(m, argc, argv);
     if (cmd == "serve") return serve(m, argc, argv);

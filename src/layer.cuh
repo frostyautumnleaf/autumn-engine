@@ -13,11 +13,14 @@ namespace ae {
 
 // what a token's graph reads that changes from token to token (copied to the card at the start of the graph)
 struct Step {
-    int pos;          // the token's position
+    int pos;          // the token's position (its cell)
     int n_pool;       // complete blocks of kpool positions, this token included
     int dense;        // 1: every complete block is attended (n_pool <= top_k / kpool); 0: the indexer picks them
     int n_local[4];   // positions each card holds in its part of every attention layer's KV cache, this token included
+    int rp[3];        // the rope position (t, h, w): the cell minus what pictures before it saved, or a picture token's
+    int bp[3];        // the rope position of the first cell of the token's block of kpool (its pooled key's)
 };
+// rope pair i turns by component i % 3 of the position (M-RoPE interleaved, sections 11/11/10: text has t = h = w)
 
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float silu_f(float x) { return x / (1.f + expf(-x)); }
@@ -241,12 +244,12 @@ __global__ void k_norm_rope(const float* src, int src_stride, float* dst, int hd
     const float r = 1.f / sqrtf(ss / (float) hd + eps);
     for (int i = threadIdx.x; i < hd; i += blockDim.x) y[i] = (x[i] * r) * w[i];
     __syncthreads();
-    const int p = pos_mode == 0 ? st->pos : (st->pos / kpool) * kpool;
+    const int* rp = pos_mode == 0 ? st->rp : st->bp;
     const int half = n_rot / 2;
     float* d = dst + (size_t) blockIdx.x * hd;
     for (int i = threadIdx.x; i < hd; i += blockDim.x) {
         if (i < half) {
-            float theta = (float) p;
+            float theta = (float) rp[i % 3];
             for (int k = 0; k < i; ++k) theta *= theta_scale;
             const float c = cosf(theta), s = sinf(theta);
             const float x0 = y[i], x1 = y[i + half];
@@ -293,11 +296,11 @@ __global__ void k_idx_pool(const float* ik, __half* raw, __half* pooled, const f
     const float r = 1.f / sqrtf(ss / (float) D + eps);
     y[t] = (s * r) * w[t];
     __syncthreads();
-    const int p = (pos / kpool) * kpool, half = n_rot / 2;
+    const int half = n_rot / 2;
     float o = y[t];
     if (t < n_rot) {
         const int i = t < half ? t : t - half;
-        float theta = (float) p;
+        float theta = (float) st->bp[i % 3];
         for (int k = 0; k < i; ++k) theta *= theta_scale;
         const float c = cosf(theta), sn = sinf(theta);
         o = t < half ? y[t] * c - y[t + half] * sn : y[t - half] * sn + y[t] * c;
@@ -808,11 +811,11 @@ __global__ void k_idx_pool_b(const float* ik, int ld_ik, __half* raw, __half* po
         const float r = 1.f / sqrtf(ss / (float) D + eps);
         y[t] = (s * r) * w[t];
         __syncthreads();
-        const int p = (pos / kpool) * kpool, half = n_rot / 2;
+        const int half = n_rot / 2;
         float o = y[t];
         if (t < n_rot) {
             const int i = t < half ? t : t - half;
-            float theta = (float) p;
+            float theta = (float) st[tk].bp[i % 3];
             for (int k = 0; k < i; ++k) theta *= theta_scale;
             const float c = cosf(theta), sn = sinf(theta);
             o = t < half ? y[t] * c - y[t + half] * sn : y[t - half] * sn + y[t] * c;

@@ -44,6 +44,53 @@ struct Prompt {
     std::vector<std::pair<size_t, size_t>> tmpl;
     size_t static_end = 0;
     int images = 0;
+    std::vector<std::string> image_urls;   // the pictures' URLs, in the order of their placeholders
+    // a picture's place while the messages are written (message text is data; this is made template text after)
+    static constexpr const char* PIC = "\x1b\x1b<|ae-picture|>\x1b\x1b";
+    // each PIC in the text becomes the vision placeholder, as template text (its control tokens count)
+    void mark_pictures() {
+        static const std::string pic = PIC, rep = "<|vision_start|><|image_pad|><|vision_end|>";
+        if (text.find(pic) == std::string::npos) return;
+        std::string out;
+        std::vector<std::pair<size_t, size_t>> nt;
+        auto add_range = [&](size_t a, size_t b) {
+            if (a >= b) return;
+            if (!nt.empty() && nt.back().second == a) nt.back().second = b;
+            else nt.push_back({a, b});
+        };
+        size_t ri = 0, pos = 0;
+        // walk the text: copy it, remapping the template ranges, and put the placeholder (a template range) for PIC
+        auto copy_upto = [&](size_t until) {
+            while (pos < until) {
+                while (ri < tmpl.size() && tmpl[ri].second <= pos) ++ri;
+                size_t stop = until;
+                bool in_t = false;
+                if (ri < tmpl.size()) {
+                    if (tmpl[ri].first <= pos) { in_t = true; stop = std::min(stop, tmpl[ri].second); }
+                    else stop = std::min(stop, tmpl[ri].first);
+                }
+                const size_t o0 = out.size();
+                out.append(text, pos, stop - pos);
+                if (in_t) add_range(o0, out.size());
+                pos = stop;
+            }
+        };
+        size_t new_static = static_end;
+        while (true) {
+            const size_t f = text.find(pic, pos);
+            if (f == std::string::npos) break;
+            copy_upto(f);
+            const size_t o0 = out.size();
+            out += rep;
+            add_range(o0, out.size());
+            if (static_end > f) new_static += rep.size() - pic.size();
+            pos = f + pic.size();
+        }
+        copy_upto(text.size());
+        text.swap(out);
+        tmpl.swap(nt);
+        static_end = new_static;
+    }
     void t(const std::string& s) {
         if (s.empty()) return;
         if (!tmpl.empty() && tmpl.back().second == text.size()) tmpl.back().second += s.size();
@@ -114,8 +161,16 @@ inline std::string content_text(const js::Value& c, Prompt* P, bool system) {
             if (ty == "text" || ty == "input_text" || (ty.empty() && it.has("text"))) o += it["text"].str();
             else if (ty == "image_url" || ty == "image" || ty == "input_image" || it.has("image_url")) {
                 if (system) throw Error("System message cannot contain images.");
-                if (P) ++P->images;
-                o += "<|vision_start|><|image_pad|><|vision_end|>";
+                if (P) {
+                    ++P->images;
+                    const js::Value& u = it["image_url"];
+                    std::string url = u.is_str() ? u.s : u["url"].str();
+                    if (url.empty()) url = it["image"].str();
+                    if (url.empty()) url = it["url"].str();
+                    if (url.empty()) throw Error("an image part has no url");
+                    P->image_urls.push_back(std::move(url));
+                    o += Prompt::PIC;
+                } else o += "<|vision_start|><|image_pad|><|vision_end|>";
             } else if (ty == "video" || ty == "video_url") {
                 throw Error("video input is not supported");
             } else if (ty == "input_audio" || ty == "audio" || ty == "audio_url") {
@@ -335,6 +390,7 @@ inline Prompt render(Fmt f, const js::Value& msgs, const js::Value& tools, const
     Prompt P;
     if (f == Fmt::Qwen4) render_qwen4(P, msgs, tools, effort, preserve, add_gen);
     else render_qwen38(P, msgs, tools, effort, preserve, add_gen);
+    P.mark_pictures();
     return P;
 }
 

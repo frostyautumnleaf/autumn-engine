@@ -132,11 +132,11 @@ __global__ void k_idx_pool_lp(const float* ik, int ld_ik, const __half* raw, __h
     const float r = 1.f / sqrtf(ss / (float) D + eps);
     y[t] = (s * r) * w[t];
     __syncthreads();
-    const int p = b * kpool, half = n_rot / 2;
+    const int half = n_rot / 2;
     float o = y[t];
     if (t < n_rot) {
         const int i = t < half ? t : t - half;
-        float theta = (float) p;
+        float theta = (float) st[last - p0].bp[i % 3];
         for (int k = 0; k < i; ++k) theta *= theta_scale;
         const float c = cosf(theta), sn = sinf(theta);
         o = t < half ? y[t] * c - y[t + half] * sn : y[t - half] * sn + y[t] * c;
@@ -566,6 +566,28 @@ __global__ void k_lp_slots_test(int* slots, int ld, int n_keys, const int* nbp) 
 }
 
 // a checksum of n 64-bit words (AE_LP_CHECK: the decode's experts before the prompt and after they are put back)
+// the decode's experts back from the pinned copy in RAM, read straight by the card (one launch for thousands of rows:
+// as copies they fill the driver's queue and the host waits)
+struct GRow { const uint8_t* src; uint8_t* dst; size_t n; };
+__global__ void __launch_bounds__(256) k_gather_rows(const GRow* __restrict__ rows, int nrows) {
+    for (int r = blockIdx.x; r < nrows; r += gridDim.x) {
+        const GRow g = rows[r];
+        if ((((uintptr_t) g.src | (uintptr_t) g.dst | g.n) & 15) == 0) {
+            const uint4* sp = reinterpret_cast<const uint4*>(g.src);
+            uint4* dp = reinterpret_cast<uint4*>(g.dst);
+            const size_t n = g.n / 16;
+            size_t i = threadIdx.x;
+            for (; i + 3 * 256 < n; i += 4 * 256) {
+                const uint4 a = sp[i], b = sp[i + 256], c = sp[i + 512], d = sp[i + 768];
+                dp[i] = a; dp[i + 256] = b; dp[i + 512] = c; dp[i + 768] = d;
+            }
+            for (; i < n; i += 256) dp[i] = sp[i];
+        } else {
+            for (size_t i = threadIdx.x; i < g.n; i += 256) g.dst[i] = g.src[i];
+        }
+    }
+}
+
 __global__ void k_lp_sum(const unsigned long long* __restrict__ p, size_t n, unsigned long long* out) {
     unsigned long long acc = 0;
     for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
@@ -652,6 +674,7 @@ struct LpDev {
     cudaStream_t xs = nullptr, xi = nullptr;                // a chunk's state out to the next card; in from the card before
     float *res_b[2] = {}, *pblk_b[2] = {}, *pinj_b[2] = {};  // the state of the card's item i in set i % 2
     cudaEvent_t in_ready[2] = {}, out_done[2] = {}, xs_free[2] = {};   // set in; computed; sent out
+    cudaEvent_t back_ev = nullptr;   // the decode's experts back (the decode's stream waits on it)
     int items_done = 0, last_set = 0;
     int c0 = 0;                                             // the first position of the chunk being run
     Step* st_all = nullptr;                                 // every position's step and every chunk's counts, uploaded once a prompt
@@ -673,6 +696,11 @@ struct LpDev {
     struct URun { uint8_t* dst; size_t dpitch; const uint8_t* src; size_t spitch, width; int count; };
     std::vector<URun> uruns;                                // the borrowable decode experts: count units, where the copy keeps them
     std::vector<std::vector<URun>> rplan;                   // the units to put back after each phase (the last: after the prompt)
+    GRow* grows = nullptr;                                  // the last phase's units row by row, on the card (k_gather_rows)
+    int n_grows = 0, cap_grows = 0;
+    std::vector<void*> b_dst;                               // and as one batch of copies (cudaMemcpyBatchAsync)
+    std::vector<const void*> b_src;
+    std::vector<size_t> b_n;
     uint8_t* priv = nullptr;
     unsigned long long* sum = nullptr;
     cudaEvent_t loaded[2] = {}, freed[2] = {};
@@ -717,6 +745,7 @@ struct Lp {
     std::vector<cudaEvent_t> sent, consumed;
     int max_chunks = 1;
     int ncards = 1, N = 4096, S = 4096, A = 256;
+    int N_cfg = 4096, S_cfg = 4096;   // the configured chunk and batch; a prompt of one chunk sizes its buffers to itself
     int min_tokens = std::getenv("AE_LP_MIN") ? std::atoi(std::getenv("AE_LP_MIN")) : 1536;   // shorter prompts: the batched path
     size_t slot_bytes = 0, total = 0;
     bool ready = false;
@@ -733,6 +762,10 @@ struct Lp {
     bool union_stats = std::getenv("AE_LP_UNION") != nullptr;
     bool attn_test = std::getenv("AE_LP_ATTN_TEST") != nullptr;
     bool trace_on = std::getenv("AE_LP_TRACE") != nullptr;
+    bool back_sync = std::getenv("AE_LP_BACK_SYNC") != nullptr;
+    // the last put-back: 0 one copy a unit, 1 one batch of copies (AE_LP_BACK=copies, batch, gather: k_gather_rows)
+    int back_mode = std::getenv("AE_LP_BACK") ? (std::string(std::getenv("AE_LP_BACK")) == "copies" ? 0 : std::string(std::getenv("AE_LP_BACK")) == "gather" ? 2 : 1) : 1;
+    int sm_count = 28;
     bool idx_tc = !(std::getenv("AE_LP_IDX") && std::string(std::getenv("AE_LP_IDX")) == "old");   // the tensor-core indexer scores
     bool attn_check = std::getenv("AE_LP_ATTN_CHECK") != nullptr;   // with AE_DBG: both attention kernels against a double-precision one
     // AE_LP_ATTN=old: the CUDA-core attention; old_recip: the same times 1/L (one rounding apart: a noise probe)
@@ -1064,6 +1097,7 @@ struct Lp {
         CK(cudaStreamCreateWithFlags(&d.fs, cudaStreamNonBlocking));
         CK(cudaStreamCreateWithFlags(&d.xs, cudaStreamNonBlocking));
         CK(cudaStreamCreateWithFlags(&d.xi, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&d.back_ev, cudaEventDisableTiming));
         for (int i = 0; i < 2; ++i) {
             CK(cudaEventCreateWithFlags(&d.in_ready[i], cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.out_done[i], cudaEventDisableTiming));
@@ -1305,6 +1339,19 @@ struct Lp {
                 }
                 flush(u.count);
             }
+            // the last phase row by row, for k_gather_rows
+            std::vector<GRow> rows;
+            for (const auto& u : d.rplan[d.layers.size()])
+                for (int j = 0; j < u.count; ++j) rows.push_back({u.src + (size_t) j * u.spitch, u.dst + (size_t) j * u.dpitch, u.width});
+            if ((int) rows.size() > d.cap_grows) {
+                if (d.grows) CK(cudaFree(d.grows));
+                d.cap_grows = (int) rows.size() + 1024;
+                CK(cudaMalloc(&d.grows, (size_t) d.cap_grows * sizeof(GRow)));
+            }
+            d.n_grows = (int) rows.size();
+            if (!rows.empty() && back_mode == 2) CK(cudaMemcpy(d.grows, rows.data(), rows.size() * sizeof(GRow), cudaMemcpyHostToDevice));
+            d.b_dst.clear(); d.b_src.clear(); d.b_n.clear();
+            for (const auto& r : rows) { d.b_dst.push_back(r.dst); d.b_src.push_back(r.src); d.b_n.push_back(r.n); }
         }
         return true;
     }
@@ -1346,6 +1393,9 @@ struct Lp {
         if (const char* v = std::getenv("AE_LP_CHUNK")) N = std::max(256, std::atoi(v));
         if (const char* v = std::getenv("AE_LP_SUB")) S = std::max(1, std::atoi(v));
         S = std::min(S, N);
+        N_cfg = N;
+        S_cfg = S;
+        CK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0));
         D.resize(cards);
         for (int c = 0; c < cards; ++c) D[c].dev = c;
         for (int l = 0; l < h.n_layer; ++l) D[L[l].card].layers.push_back(l);
@@ -1664,6 +1714,8 @@ struct Lp {
         s.n_pool = (p + 1) / h.kpool;
         s.dense = s.n_pool <= h.top_k / h.kpool;
         s.n_local[0] = p + 1;   // one card holds every position
+        e.rope_pos(p, s.rp);
+        e.rope_pos((p / h.kpool) * h.kpool, s.bp);
         return s;
     }
 
@@ -1812,10 +1864,24 @@ struct Lp {
         CK(cudaEventRecord(d.loaded[sl], d.cs));
     }
 
+    // the last prompt's put-back done (the copies go on while the first token is handed out; the decode's streams
+    // wait for them on the card, this waits on the host: before the next prompt or a rebalance moves experts)
+    bool back_pending = false;
+    void settle() {
+        if (!back_pending) return;
+        for (auto& d : D) { CK(cudaSetDevice(d.dev)); CK(cudaStreamSynchronize(d.fs)); }
+        back_pending = false;
+    }
+
     bool run(const std::vector<int>& toks, bool want_logits) {
         if (!ready || e.pos != 0 || toks.empty() || (int) toks.size() < min_tokens) return false;
+        e.flush();
+        settle();
         const double t0 = now_ms();
         const int P = (int) toks.size(), E = h.E, HD = h.HD;
+        // one chunk: the buffers (and what the prompt borrows from the decode's experts) for its own length
+        N = P <= N_cfg ? std::min(N_cfg, (P + 255) / 256 * 256) : N_cfg;
+        S = std::min(S_cfg, N);
         if (P > e.ctx_max) { std::fprintf(stderr, "context full (%d)\n", e.ctx_max); std::exit(1); }
         const int nchunks = (P + N - 1) / N, NG = (int) G.size();
         const bool check = std::getenv("AE_LP_CHECK") != nullptr;
@@ -1896,7 +1962,7 @@ struct Lp {
                 for (int i = 0; i < T; ++i)
                     w.emplace_back([&, i]() {
                         for (int t = i; t < nc; t += T) {
-                            dequant_row(*e.tok_embd, toks[c0 + t], eb + (size_t) t * E);
+                            e.input_row(toks[c0 + t], c0 + t, eb + (size_t) t * E);
                             if (has_ple) e.ple_rows(toks[c0 + t], c0 + t, pb + (size_t) t * E);
                         }
                     });
@@ -2071,10 +2137,37 @@ struct Lp {
             }
             for (int c = 0; c < e.C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(e.cards[c].s)); }
         }
-        // the rest of the decode's experts back
+        // the rest of the decode's experts back: queued, the decode's stream on each card waits for them (the first
+        // token is out before they are in; AE_LP_BACK_SYNC: wait here)
         const double t2 = now_ms();
-        for (auto& d : D) { CK(cudaSetDevice(d.dev)); put_back(d, d.layers.size()); }
-        for (auto& d : D) { CK(cudaSetDevice(d.dev)); CK(cudaStreamSynchronize(d.fs)); }
+        e.pending = [this]() {
+            std::string qd;
+            for (auto& d : D) {
+                const double tq = now_ms();
+                CK(cudaSetDevice(d.dev));
+                if (back_mode == 2) {
+                    if (d.n_grows > 0) k_gather_rows<<<4 * sm_count, 256, 0, d.fs>>>(d.grows, d.n_grows);
+                    CK(cudaGetLastError());
+                } else if (back_mode == 1 && !d.b_n.empty()) {
+                    cudaMemcpyAttributes at{};
+                    at.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+                    size_t ai = 0;
+                    CK(cudaMemcpyBatchAsync(d.b_dst.data(), d.b_src.data(), d.b_n.data(), d.b_n.size(), &at, &ai, 1, d.fs));
+                } else put_back(d, d.layers.size());
+                CK(cudaEventRecord(d.back_ev, d.fs));
+                CK(cudaStreamWaitEvent(e.cards[d.dev].s, d.back_ev, 0));
+                if (std::getenv("AE_LP_VERBOSE")) {
+                    size_t nb = 0, nu = 0, rows = 0;
+                    for (const auto& u : d.rplan[d.layers.size()]) { nb += u.width * u.count; ++nu; rows += u.count; }
+                    char buf[160];
+                    std::snprintf(buf, sizeof buf, " card %d: %.2f GiB in %zu copies (%zu rows) queued in %.0f ms;", d.dev, gib((double) nb), nu, rows, now_ms() - tq);
+                    qd += buf;
+                }
+            }
+            back_pending = true;
+            if (!qd.empty()) std::fprintf(stderr, "layer-split prefill: put-back%s\n", qd.c_str());
+        };
+        if (check || back_sync) { e.flush(); settle(); }
         ms_putback = now_ms() - t2;
         if (check)
             for (size_t i = 0; i < D.size(); ++i) {
@@ -2225,6 +2318,7 @@ static Lp* lp_make(Engine& e) {
     const int cards = std::getenv("AE_LP_CARDS") ? std::max(1, std::min(e.C, std::atoi(std::getenv("AE_LP_CARDS")))) : e.C;
     Lp* lp = new Lp(e);
     if (!lp->init(cards)) { delete lp; e.lp_card.clear(); e.on_placement = nullptr; return nullptr; }
+    e.settle = [lp]() { lp->settle(); };
     return lp;
 }
 static bool lp_run(Lp* lp, const std::vector<int>& toks, bool want_logits) { return lp && lp->run(toks, want_logits); }
