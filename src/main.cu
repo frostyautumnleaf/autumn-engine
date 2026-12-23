@@ -294,6 +294,66 @@ static void gemv2(const DevMat& m, const DevMat& v, const float* x, float* ya, f
         case W_Q6K: gemv<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, 0, ya, y_stride, R, Cc, B, rpw, nullptr, v.w, v.d, yb); break;
     }
 }
+// The batch GEMM: Y[t][r] = sum_k W[r][k] X[t][k] for the first *nbp tokens (at most maxb).  x rows of x_ld (x2:
+// the input is silu(x) * x2, same rows; xsilu: silu(x * xsilu)); y rows of y_ld.  Few row-and-token tiles on a long
+// input: the columns are split, each split's sums in per-card scratch, added in order.  Grouped (list != null): matrix z
+// of the stack takes lcnt[z] items (at most max_per), see gemm_t.
+static float* g_gpart[8] = {};
+static size_t g_gpart_n = 0;
+static int g_gg_nt = 4;   // grouped experts: tokens a pass (AE_GG_NT: 4, 8 or 16)
+
+template <int T>
+static void gemm_g_launch(const DevMat& m, dim3 gg, cudaStream_t s, const float* x, int x_ld, const float* x2, float* y, int y_ld,
+                          const int* list, const int* loff, const int* lcnt, int xdiv) {
+    const int R = (int) m.rows, Cc = (int) m.cols, B = (int) m.row_bytes;
+    if (g_gg_nt == 4) gemm_g<T, 4><<<gg, 256, 0, s>>>(m.w, m.d, m.w_stride, m.d_stride, R, Cc, B, x, x_ld, x2, y, y_ld, list, loff, lcnt, xdiv);
+    else if (g_gg_nt == 16) gemm_g<T, 16><<<gg, 256, 0, s>>>(m.w, m.d, m.w_stride, m.d_stride, R, Cc, B, x, x_ld, x2, y, y_ld, list, loff, lcnt, xdiv);
+    else gemm_g<T, 8><<<gg, 256, 0, s>>>(m.w, m.d, m.w_stride, m.d_stride, R, Cc, B, x, x_ld, x2, y, y_ld, list, loff, lcnt, xdiv);
+}
+
+static void gemm(const DevMat& m, const float* x, int x_ld, float* y, int y_ld, const int* nbp, int maxb, cudaStream_t s,
+                 const float* x2 = nullptr, float xsilu = 0.f, const int* list = nullptr, const int* loff = nullptr, const int* lcnt = nullptr,
+                 int xdiv = 1, int n_mats = 0) {
+    if (m.cols % GM_BK || x_ld % 4 || (m.type == W_Q6K && m.cols % 256)) {
+        std::fprintf(stderr, "gemm %s: %lld columns, input rows of %d: not in the GEMM's units\n", m.name.c_str(), (long long) m.cols, x_ld);
+        std::exit(1);
+    }
+    const int R = (int) m.rows, Cc = (int) m.cols, B = (int) m.row_bytes;
+    if (list) {
+        // grouped experts: the few-token kernel (rows in blocks of 8 warps x 32 / NT)
+        if (m.cols % 128) { std::fprintf(stderr, "gemm %s: %lld columns do not suit the grouped kernel\n", m.name.c_str(), (long long) m.cols); std::exit(1); }
+        const int rpb = 8 * 32 / g_gg_nt;
+        dim3 gg((unsigned) ((m.rows + rpb - 1) / rpb), (unsigned) n_mats);
+        switch (m.type) {
+            case W_F32: gemm_g_launch<W_F32>(m, gg, s, x, x_ld, x2, y, y_ld, list, loff, lcnt, xdiv); break;
+            case W_BF16: gemm_g_launch<W_BF16>(m, gg, s, x, x_ld, x2, y, y_ld, list, loff, lcnt, xdiv); break;
+            case W_Q8: gemm_g_launch<W_Q8>(m, gg, s, x, x_ld, x2, y, y_ld, list, loff, lcnt, xdiv); break;
+            case W_Q6K: gemm_g_launch<W_Q6K>(m, gg, s, x, x_ld, x2, y, y_ld, list, loff, lcnt, xdiv); break;
+        }
+        return;
+    }
+    const int rt = (int) ((m.rows + GM_BM - 1) / GM_BM), tt = (maxb + GM_BN - 1) / GM_BN;
+    int S = 1, kspan = 0;
+    float* out = y;
+    int out_ld = y_ld;
+    const size_t zstride = (size_t) maxb * m.rows;
+    if (m.cols >= 1024 && rt * tt < 56 && g_gpart[m.dev]) {
+        S = std::min(16, (112 + rt * tt - 1) / (rt * tt));
+        kspan = (int) ((m.cols / S + GM_BK - 1) / GM_BK * GM_BK);
+        S = (int) ((m.cols + kspan - 1) / kspan);
+        if (S < 2 || (size_t) S * zstride > g_gpart_n) { S = 1; kspan = 0; }
+        else { out = g_gpart[m.dev]; out_ld = R; }
+    }
+    dim3 grid((unsigned) rt, (unsigned) tt, (unsigned) S);
+    switch (m.type) {
+        case W_F32: gemm_t<W_F32><<<grid, 256, 0, s>>>(m.w, m.d, m.w_stride, m.d_stride, R, Cc, B, x, x_ld, x2, xsilu, out, out_ld, zstride, nbp, kspan); break;
+        case W_BF16: gemm_t<W_BF16><<<grid, 256, 0, s>>>(m.w, m.d, m.w_stride, m.d_stride, R, Cc, B, x, x_ld, x2, xsilu, out, out_ld, zstride, nbp, kspan); break;
+        case W_Q8: gemm_t<W_Q8><<<grid, 256, 0, s>>>(m.w, m.d, m.w_stride, m.d_stride, R, Cc, B, x, x_ld, x2, xsilu, out, out_ld, zstride, nbp, kspan); break;
+        case W_Q6K: gemm_t<W_Q6K><<<grid, 256, 0, s>>>(m.w, m.d, m.w_stride, m.d_stride, R, Cc, B, x, x_ld, x2, xsilu, out, out_ld, zstride, nbp, kspan); break;
+    }
+    if (S > 1) gemm_reduce<<<56, 256, 0, s>>>(g_gpart[m.dev], S, zstride, R, nbp, y, y_ld);
+}
+
 static bool pairable(const DevMat& a, const DevMat& b) {
     return a.type == b.type && a.rows == b.rows && a.cols == b.cols && a.mats == b.mats && a.w_stride == b.w_stride && a.d_stride == b.d_stride;
 }
@@ -1674,6 +1734,8 @@ static std::vector<int> parse_ids(const std::string& s) {
 static int run(const Model& m, int argc, char** argv) {
     std::string prompt, effort = "off", strata_profile, dump_path;
     bool raw = false;
+    bool no_batch = std::getenv("AE_NO_BATCH") != nullptr;
+    if (const char* v = std::getenv("AE_GG_NT")) g_gg_nt = std::atoi(v);
     int n_gen = 128, ctx = 8192, show_top = 0;
     std::vector<int> given_ids, forced;
     eng::Sampler smp;
@@ -1683,6 +1745,7 @@ static int run(const Model& m, int argc, char** argv) {
         if (a == "-p") prompt = next();
         else if (a == "-f") prompt = read_file(next());
         else if (a == "--raw") raw = true;
+        else if (a == "--no-batch") no_batch = true;
         else if (a == "-n") n_gen = std::atoi(next().c_str());
         else if (a == "-c") ctx = std::atoi(next().c_str());
         else if (a == "--effort") effort = next();
@@ -1723,10 +1786,18 @@ static int run(const Model& m, int argc, char** argv) {
         std::fprintf(stderr, "timing only: starting at position %d over an empty cache\n", e.pos);
     }
     const double t0 = now_ms();
-    for (size_t i = 0; i + 1 < ids.size(); ++i) e.step(ids[i], false);
-    e.step(ids.back(), true);
+    if (no_batch) {
+        for (size_t i = 0; i + 1 < ids.size(); ++i) e.step(ids[i], false);
+        e.step(ids.back(), true);
+    } else {
+        e.prefill(ids, true);
+    }
     const double t1 = now_ms();
-    std::fprintf(stderr, "prefill: %zu tokens in %.0f ms (%.1f tok/s)\n", ids.size(), t1 - t0, ids.size() * 1000.0 / (t1 - t0));
+    std::fprintf(stderr, "prefill: %zu tokens in %.0f ms (%.1f tok/s, %s)\n", ids.size(), t1 - t0, ids.size() * 1000.0 / (t1 - t0),
+                 no_batch ? "token by token" : ("batches of " + std::to_string(e.MB)).c_str());
+    if (e.cpu_b_calls)
+        std::fprintf(stderr, "CPU member in the prefill: %lld layer calls, %.1f ms in all, %lld expert-token items\n", e.cpu_b_calls, e.cpu_b_ms,
+                     e.cpu_b_experts);
     std::string out;
     int produced = 0;
     double t_first = 0;
@@ -1794,6 +1865,75 @@ int main(int argc, char** argv) {
         const int cards = std::min(n_cards(), 3);
         for (int n : {2048, 2560, 9856, 13952})
             std::printf("n=%5d floats: fused %.1f us, LL %.1f us\n", n, allreduce_latency(cards, n, 20, true), allreduce_latency(cards, n, 20, true, true));
+        return 0;
+    }
+    if (cmd == "gemmbench") {   // the batch's GEMMs on card 0 with one layer's real weights: gemmbench <model> [layer] [experts]
+        const int layer = argc > 3 ? std::atoi(argv[3]) : 10, ne = argc > 4 ? std::atoi(argv[4]) : 76;
+        if (const char* v = std::getenv("AE_GG_NT")) g_gg_nt = std::atoi(v);
+        CK(cudaSetDevice(0));
+        cudaStream_t s; CK(cudaStreamCreate(&s));
+        cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        auto time_us = [&](auto&& f) {
+            f(); CK(cudaStreamSynchronize(s));
+            CK(cudaEventRecord(e0, s));
+            for (int r = 0; r < 20; ++r) f();
+            CK(cudaEventRecord(e1, s)); CK(cudaEventSynchronize(e1));
+            float ms; CK(cudaEventElapsedTime(&ms, e0, e1));
+            return ms * 1000.f / 20.f;
+        };
+        const std::string pre = "blk." + std::to_string(layer) + ".";
+        const Tensor& tg = m.get(pre + "ffn_gate_exps.weight");
+        const Tensor& td = m.get(pre + "ffn_down_exps.weight");
+        DevMat g = upload(tg, 0, 0, ne, 0, tg.ne[1]), dn = upload(td, 0, 0, ne, 0, td.ne[1]);
+        const int E = (int) tg.ne[0], ff = (int) tg.ne[1], K = 8;
+        std::printf("layer %d: %d experts, gate %d x %d (%s), down %d x %d, grouped kernel %d tokens a pass\n", layer, ne, ff, E,
+                    tg.type == T_Q8_0 ? "Q8_0" : "other", E, ff, g_gg_nt);
+        std::mt19937 rng(1);
+        for (int MB : {128, 256, 512}) {
+            // every token picks K experts among 256 (uniform), those among the first ne are this card's
+            std::vector<std::vector<int>> per(ne);
+            for (int t = 0; t < MB; ++t) {
+                std::vector<int> picks;
+                while ((int) picks.size() < K) { int e = (int) (rng() % 256); if (std::find(picks.begin(), picks.end(), e) == picks.end()) picks.push_back(e); }
+                for (int j = 0; j < K; ++j) if (picks[j] < ne) per[picks[j]].push_back(t * K + j);
+            }
+            std::vector<int> list, off(ne), cnt(ne);
+            long items = 0;
+            for (int e = 0; e < ne; ++e) { off[e] = (int) list.size(); cnt[e] = (int) per[e].size(); items += cnt[e]; for (int v : per[e]) list.push_back(v); }
+            int *dl, *doff, *dcnt; float *x, *y, *y2;
+            CK(cudaMalloc(&dl, std::max<size_t>(list.size(), 1) * 4)); CK(cudaMalloc(&doff, ne * 4)); CK(cudaMalloc(&dcnt, ne * 4));
+            CK(cudaMemcpy(dl, list.data(), list.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(doff, off.data(), ne * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dcnt, cnt.data(), ne * 4, cudaMemcpyHostToDevice));
+            std::vector<float> hx((size_t) MB * E);
+            for (auto& v : hx) v = (float) ((int) (rng() % 2001) - 1000) / 1000.f;
+            CK(cudaMalloc(&x, hx.size() * 4)); CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMalloc(&y, (size_t) MB * K * std::max(E, ff) * 4)); CK(cudaMalloc(&y2, (size_t) MB * K * std::max(E, ff) * 4));
+            CK(cudaMemset(y, 0, (size_t) MB * K * std::max(E, ff) * 4));
+            const float tg_us = time_us([&] { gemm(g, x, E, y, ff, nullptr, MB, s, nullptr, 0.f, dl, doff, dcnt, K, ne); });
+            const float td_us = time_us([&] { gemm(dn, y, ff, y2, E, nullptr, MB, s, y, 0.f, dl, doff, dcnt, 1, ne); });
+            double wbytes = 0;
+            for (int e = 0; e < ne; ++e) wbytes += cnt[e] ? (double) g.w_stride + (double) g.d_stride * 2 : 0;
+            std::printf("  batch %3d: %4ld picks on %d experts (%.1f each): gate %6.1f us (%5.1f GB/s, %.2f TFLOP/s), down %6.1f us\n", MB, items, ne,
+                        (double) items / ne, tg_us, wbytes / tg_us / 1e3, 2.0 * items * ff * E / tg_us / 1e6, td_us);
+            CK(cudaFree(dl)); CK(cudaFree(doff)); CK(cudaFree(dcnt)); CK(cudaFree(x)); CK(cudaFree(y)); CK(cudaFree(y2));
+        }
+        // the dense GEMM on a layer's attention-side projection, all tokens
+        const Tensor* tq = m.find(pre + "attn_qkv.weight");
+        if (!tq) tq = m.find(pre + "ssm_in.weight");
+        if (!tq) tq = m.find(pre + "attn_q.weight");
+        if (tq) {
+            DevMat q = upload(*tq, 0, 0, 1, 0, std::min<int64_t>(tq->ne[1], 4608));
+            for (int MB : {128, 256, 512}) {
+                float *x, *y;
+                CK(cudaMalloc(&x, (size_t) MB * q.cols * 4)); CK(cudaMemset(x, 0, (size_t) MB * q.cols * 4));
+                CK(cudaMalloc(&y, (size_t) MB * q.rows * 4));
+                int* nb; CK(cudaMalloc(&nb, 4)); CK(cudaMemcpy(nb, &MB, 4, cudaMemcpyHostToDevice));
+                const float us = time_us([&] { gemm(q, x, (int) q.cols, y, (int) q.rows, nb, MB, s); });
+                std::printf("  dense %s %lld x %lld, batch %3d: %6.1f us (%.2f TFLOP/s)\n", tq->name.c_str(), (long long) q.rows, (long long) q.cols, MB, us,
+                            2.0 * MB * q.rows * q.cols / us / 1e6);
+                CK(cudaFree(x)); CK(cudaFree(y)); CK(cudaFree(nb));
+            }
+        }
         return 0;
     }
     if (cmd == "tokenize") {

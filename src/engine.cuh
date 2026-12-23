@@ -185,7 +185,8 @@ struct LayerC {
     int nk_l = 0, nv_l = 0, ch = 0;
     // attention
     DevMat aq, ak, av, aiq, aik, ao;
-    int64_t r0q = 0, r0k = 0, r0v = 0, r0iq = 0, r0ik = 0, r0o = 0;
+    int64_t r0q = 0, r0k = 0, r0v = 0, r0iq = 0, r0ik = 0;
+    int h0 = 0, hn = 0;  // this card's query heads: its columns of attn_output
     float *qn_w = nullptr, *kn_w = nullptr, *iqn_w = nullptr, *ikn_w = nullptr, *scores = nullptr;
     __half *K = nullptr, *V = nullptr, *raw = nullptr, *pooled = nullptr;
     int *slots = nullptr, *nslots = nullptr;
@@ -215,6 +216,19 @@ struct Card {
     HcW hch;
     std::vector<LayerC> L;
     cudaGraphExec_t g_full = nullptr, g_nohead = nullptr;
+    // the batch (prefill): rows of MB tokens
+    void* bst = nullptr;          // [token count | pad] then MB Steps
+    int* b_nb = nullptr;
+    Step* b_st = nullptr;
+    int* epoch_b = nullptr;
+    unsigned* ab_cnt = nullptr;
+    float *res_b, *xn_b, *gate_b, *lo_b, *inj_b, *lo2_b, *inj2_b, *mixed_b, *emb_b, *ple_emb_b, *gbuf2_b, *part_b, *blk_b;
+    float *loc_b, *bab_b, *convout_b, *qk_b, *bd_b, *os_b, *gdn_o_b;
+    float *qn_b, *kn_b, *iqn_b, *scores_b, *apart_b, *mine_b, *att_b, *gated_b, *ple_gated_b;
+    float *rlog_b, *wts_b, *gy_b, *uy_b, *dy_b, *shg_y_b, *shu_y_b, *ysh_b, *inj_last;
+    int *slots_b, *nslots_b, *ids_b, *lids_b, *cpu_need_b, *cpu_any, *lcnt, *loff, *list;
+    int ld_lo = 0, ld_inj = 1, ld_loc = 0, ld_ba = 0, ld_ch = 0, ld_os = 0, ld_sh = 0, n_g = 0;
+    cudaGraphExec_t gb_full = nullptr, gb_nohead = nullptr;
 };
 
 // the CPU's experts: rows of each expert it holds copied into memory on the socket that reads them; `parts` 1 (one
@@ -253,9 +267,21 @@ struct Engine {
     const Tensor* tok_embd = nullptr;
     const Tensor* ple_embd = nullptr;
     double load_s = 0;
+    // the batch (prefill)
+    int MB = 128;                 // tokens a batch (AE_BATCH)
+    static constexpr int kChunksB = 4;
+    ArBig* ab = nullptr;
+    size_t slot_n = 0;
+    FfnInB* finb = nullptr;
+    uint8_t* bst_h = nullptr;
+    float *emb_b_h = nullptr, *ple_b_h = nullptr;
+    int* ids_b_h = nullptr;
+    double cpu_b_ms = 0;
+    long long cpu_b_calls = 0, cpu_b_experts = 0;
 
     Engine(const Model& model, int ctx) : m(model), h(hp_of(model)) {
         ctx_max = ctx;
+        if (const char* b = std::getenv("AE_BATCH")) MB = std::max(1, std::min(512, std::atoi(b)));
         max_blocks = (ctx + h.kpool - 1) / h.kpool + 1;
         local_cap = ((max_blocks + C - 1) / C + 1) * h.kpool;
         tok_embd = &m.get("token_embd.weight");
@@ -418,6 +444,53 @@ struct Engine {
             L.shu = upload_rows({{&su, f0, fn}}, c, su.name);
             L.shd = upload_cols(sd, {{f0, fn}}, c, sd.name);
         }
+        alloc_batch(k);
+    }
+
+    // the prefill's buffers on a card: MB rows of each activation
+    void alloc_batch(Card& k) {
+        const size_t B = (size_t) MB, E = h.E, HD = h.HD;
+        k.bst = dalloc<uint8_t>(16 + B * sizeof(Step));
+        k.b_nb = reinterpret_cast<int*>(k.bst);
+        k.b_st = reinterpret_cast<Step*>(reinterpret_cast<uint8_t*>(k.bst) + 16);
+        k.epoch_b = dalloc<int>(1);
+        k.ab_cnt = dalloc<unsigned>(1);
+        auto upd = [](int& v, int64_t x) { v = std::max(v, (int) x); };
+        for (HcW* w : {&k.hch}) { upd(k.ld_lo, w->down.rows); if (w->sep) upd(k.ld_inj, w->inject.rows); }
+        for (auto& L : k.L) {
+            for (HcW* w : {&L.hca, &L.hcf}) { upd(k.ld_lo, w->down.rows); if (w->sep) upd(k.ld_inj, w->inject.rows); }
+            if (L.qkvz.w) { upd(k.ld_loc, L.qkvz.rows); upd(k.ld_ba, L.ba.rows); upd(k.ld_ch, L.ch); upd(k.ld_os, (int64_t) L.nv_l * h.sd); }
+            upd(k.ld_sh, L.shg.rows);
+        }
+        k.n_g = h.n_head * 2 * h.hd + 2 * h.n_kv * h.hd + h.n_ih * h.idx_dim + h.idx_dim;
+        const size_t ng = std::max<size_t>(k.n_g, HD + E);
+        int max_nk = 1, max_nv = 1;
+        for (auto& L : k.L) { max_nk = std::max(max_nk, L.nk_l); max_nv = std::max(max_nv, L.nv_l); }
+        k.res_b = dalloc<float>(B * HD); k.xn_b = dalloc<float>(B * HD); k.gate_b = dalloc<float>(B * HD);
+        k.lo_b = dalloc<float>(B * k.ld_lo); k.inj_b = dalloc<float>(B * k.ld_inj);
+        k.lo2_b = dalloc<float>(B * k.ld_lo); k.inj2_b = dalloc<float>(B * k.ld_inj);
+        k.mixed_b = dalloc<float>(B * E); k.emb_b = dalloc<float>(B * E); k.ple_emb_b = dalloc<float>(B * E);
+        k.gbuf2_b = dalloc<float>(B * ng);
+        k.part_b = dalloc<float>(B * E); k.blk_b = dalloc<float>(B * E);
+        k.loc_b = dalloc<float>(B * std::max(k.ld_loc, 1)); k.bab_b = dalloc<float>(B * std::max(k.ld_ba, 1));
+        k.convout_b = dalloc<float>(B * std::max(k.ld_ch, 1));
+        k.qk_b = dalloc<float>(B * 2 * max_nk * 128); k.bd_b = dalloc<float>(B * 2 * max_nv);
+        k.os_b = dalloc<float>(B * std::max(k.ld_os, 1)); k.gdn_o_b = dalloc<float>(B * std::max(k.ld_os, 1));
+        k.qn_b = dalloc<float>(B * h.n_head * h.hd); k.kn_b = dalloc<float>(B * h.n_kv * h.hd); k.iqn_b = dalloc<float>(B * h.n_ih * h.idx_dim);
+        k.scores_b = dalloc<float>(B * max_blocks);
+        k.slots_b = dalloc<int>(B * (h.top_k + 2 * h.kpool)); k.nslots_b = dalloc<int>(B);
+        k.apart_b = dalloc<float>(B * kChunksB * h.n_head * (ATT_HD + 2)); k.mine_b = dalloc<float>(B * h.n_head * (ATT_HD + 2));
+        k.att_b = dalloc<float>(B * h.n_head * h.hd); k.gated_b = dalloc<float>(B * h.n_head * h.hd);
+        k.ple_gated_b = dalloc<float>(B * HD);
+        k.rlog_b = dalloc<float>(B * (h.n_expert + 1)); k.wts_b = dalloc<float>(B * h.k);
+        k.ids_b = dalloc<int>((size_t) h.n_layer * B * h.k); k.lids_b = dalloc<int>(B * h.k);
+        k.cpu_need_b = dalloc<int>(B); k.cpu_any = dalloc<int>(1);
+        k.lcnt = dalloc<int>(1024); k.loff = dalloc<int>(1024); k.list = dalloc<int>(B * h.k);
+        k.gy_b = dalloc<float>(B * h.k * h.ff); k.uy_b = dalloc<float>(B * h.k * h.ff); k.dy_b = dalloc<float>(B * h.k * E);
+        k.shg_y_b = dalloc<float>(B * k.ld_sh); k.shu_y_b = dalloc<float>(B * k.ld_sh); k.ysh_b = dalloc<float>(B * E);
+        k.inj_last = dalloc<float>(64);
+        // split-over-columns scratch of the batch GEMM
+        if (!g_gpart[k.dev]) { g_gpart_n = (size_t) 4 << 20; g_gpart[k.dev] = dalloc<float>(g_gpart_n); }
     }
 
     void load_gdn(LayerC& L, int l, int c) {
@@ -480,7 +553,8 @@ struct Engine {
         auto sv = split(vt.ne[1], c, C, 8); L.r0v = sv.first; L.av = upload_rows({{&vt, sv.first, sv.second}}, c, vt.name);
         auto si = split(iq.ne[1], c, C, 8); L.r0iq = si.first; L.aiq = upload_rows({{&iq, si.first, si.second}}, c, iq.name);
         auto sj = split(ik.ne[1], c, C, 8); L.r0ik = sj.first; L.aik = upload_rows({{&ik, sj.first, sj.second}}, c, ik.name);
-        auto so = split(o.ne[1], c, C, 32); L.r0o = so.first; L.ao = upload_rows({{&o, so.first, so.second}}, c, o.name);
+        L.h0 = (int) h0; L.hn = (int) hn;
+        L.ao = upload_cols(o, {{h0 * h.hd, hn * h.hd}}, c, o.name);
         L.qn_w = dvec(m.get(bname(l, "attn_q_norm.weight")));
         L.kn_w = dvec(m.get(bname(l, "attn_k_norm.weight")));
         L.iqn_w = dvec(m.get(bname(l, "indexer.q_norm.weight")));
@@ -624,9 +698,16 @@ struct Engine {
         pin_core(16);
         const int E = h.E, ff = h.ff, P = cpu.parts, hf = ff / P, hn = E / P;
         std::vector<float> x(E), hbuf((size_t) h.k * ff), yd((size_t) h.k * E), y(E);
-        int last = fin->seq;
+        int last = fin->seq, last_b = finb->seq;
         long spins = 0;
         while (!cpu_stop.load(std::memory_order_relaxed)) {
+            if (finb->seq != last_b) {
+                spins = 0;
+                last_b = finb->seq;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                cpu_batch();
+                continue;
+            }
             if (fin->seq == last) {
                 // between requests (not between layers) back off, so an idle engine does not hold a core at 100%
                 if (++spins > 2000000) std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -693,6 +774,86 @@ struct Engine {
     long long cpu_calls = 0, cpu_experts_done = 0;
     bool lean = false;
 
+    // the CPU's part of a batch's FFN: its picked experts, each read once for all the tokens that picked it; the
+    // tokens' weighted sums into its slot of the batch exchange
+    std::vector<float> cb_x, cb_h, cb_y, cb_out;
+    void cpu_batch() {
+        const double tc0 = now_ms();
+        const int l = finb->layer, e = finb->epoch, nb = finb->nb, K = h.k, E = h.E, ff = h.ff, P = cpu.parts, hf = ff / P, hn = E / P;
+        cb_x.resize((size_t) MB * E); cb_h.resize((size_t) MB * K * ff); cb_y.resize((size_t) MB * K * E); cb_out.resize((size_t) MB * E);
+        std::memcpy(cb_x.data(), (const void*) finb->x, (size_t) nb * E * 4);
+        // the CPU's experts that were picked, each with its picks t*K + j in token order
+        std::vector<int> group(h.n_expert, -1), gexp;
+        std::vector<std::vector<int>> gpick;
+        std::vector<char> mine((size_t) nb * K, 0);
+        for (int i = 0; i < nb * K; ++i) {
+            const int id = finb->ids[i];
+            if (id < 0 || id >= h.n_expert || cpu.off[l][id] < 0) continue;
+            if (group[id] < 0) { group[id] = (int) gexp.size(); gexp.push_back(id); gpick.emplace_back(); }
+            gpick[group[id]].push_back(i);
+            mine[i] = 1;
+        }
+        const int G = (int) gexp.size();
+        long long n_items = 0;
+        if (G > 0) {
+            const Tensor *tg = cpu.tg[l], *td = cpu.td[l];
+            const size_t rg = tg->row_bytes(), rd = td->row_bytes();
+            auto gu = [&](int p) {
+                return [&, p](int t) {
+                    const int TT = pool[p]->n;
+                    const int64_t tot = (int64_t) G * hf;
+                    for (int64_t i = tot * t / TT; i < tot * (t + 1) / TT; ++i) {
+                        const int g = (int) (i / hf), rr = (int) (i % hf);
+                        const uint8_t* b = cpu.buf[p] + cpu.off[l][gexp[g]];
+                        const uint8_t* rowg = b + (size_t) rr * rg;
+                        const uint8_t* rowu = b + (size_t) hf * rg + (size_t) rr * rg;
+                        for (int pk : gpick[g]) {
+                            const float* xt = cb_x.data() + (size_t) (pk / K) * E;
+                            const float gv = dot_row(tg->type, rowg, xt, E);
+                            const float uv = dot_row(tg->type, rowu, xt, E);
+                            cb_h[(size_t) pk * ff + (size_t) p * hf + rr] = gv / (1.f + std::exp(-gv)) * uv;
+                        }
+                    }
+                };
+            };
+            auto dn = [&](int p) {
+                return [&, p](int t) {
+                    const int TT = pool[p]->n;
+                    const int64_t tot = (int64_t) G * hn;
+                    for (int64_t i = tot * t / TT; i < tot * (t + 1) / TT; ++i) {
+                        const int g = (int) (i / hn), rr = (int) (i % hn);
+                        const uint8_t* row = cpu.buf[p] + cpu.off[l][gexp[g]] + 2 * (size_t) hf * rg + (size_t) rr * rd;
+                        for (int pk : gpick[g]) cb_y[(size_t) pk * E + (size_t) p * hn + rr] = dot_row(td->type, row, cb_h.data() + (size_t) pk * ff, ff);
+                    }
+                };
+            };
+            for (int p = 0; p < P; ++p) pool[p]->start(gu(p));
+            for (int p = 0; p < P; ++p) pool[p]->wait();
+            for (int p = 0; p < P; ++p) pool[p]->start(dn(p));
+            for (int p = 0; p < P; ++p) pool[p]->wait();
+            for (auto& v : gpick) n_items += (long long) v.size();
+        }
+        // each token's weighted sum over its picks in pick order (the same order as the one-token path)
+        for (int t = 0; t < nb; ++t) {
+            float* o = cb_out.data() + (size_t) t * E;
+            std::fill(o, o + E, 0.f);
+            for (int j = 0; j < K; ++j) {
+                const int pk = t * K + j;
+                if (!mine[pk]) continue;
+                const float w = finb->w[pk];
+                const float* yv = cb_y.data() + (size_t) pk * E;
+                for (int i = 0; i < E; ++i) o[i] += w * yv[i];
+            }
+        }
+        float* dst = ab->data + ((size_t) C * 2 + (e & 1)) * slot_n;
+        std::memcpy(dst, cb_out.data(), (size_t) nb * E * 4);
+        std::atomic_thread_fence(std::memory_order_release);
+        ab->flag[C] = e;
+        cpu_b_ms += now_ms() - tc0;
+        ++cpu_b_calls;
+        cpu_b_experts += n_items;
+    }
+
     void load() {
         const double t0 = now_ms();
         C = std::min(n_cards(), 3);
@@ -710,6 +871,24 @@ struct Engine {
         std::vector<std::thread> th;
         for (int c = 0; c < C; ++c) th.emplace_back([this, c]() { load_card(c); });
         for (auto& t : th) t.join();
+        // the batch's exchange (mapped host memory: every member's slots, two parities) and the CPU's batch input
+        {
+            const size_t width = std::max<size_t>({(size_t) cards[0].n_g, (size_t) h.HD + h.E, (size_t) h.n_head * (ATT_HD + 2), (size_t) h.E});
+            slot_n = (size_t) MB * width;
+            const size_t bytes = offsetof(ArBig, data) + (size_t) (C + 1) * 2 * slot_n * 4;
+            CK(cudaHostAlloc(&ab, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+            std::memset((void*) ab, 0, bytes);
+            const size_t fb = offsetof(FfnInB, x) + (size_t) MB * h.E * 4;
+            CK(cudaHostAlloc(&finb, fb, cudaHostAllocMapped | cudaHostAllocPortable));
+            std::memset((void*) finb, 0, fb);
+            CK(cudaHostAlloc(&bst_h, 16 + (size_t) MB * sizeof(Step), cudaHostAllocPortable));
+            CK(cudaHostAlloc(&emb_b_h, (size_t) MB * h.E * 4, cudaHostAllocPortable));
+            CK(cudaHostAlloc(&ple_b_h, (size_t) MB * h.E * 4, cudaHostAllocPortable));
+            CK(cudaHostAlloc(&ids_b_h, (size_t) h.n_layer * MB * h.k * 4, cudaHostAllocPortable));
+            std::memset(bst_h, 0, 16 + (size_t) MB * sizeof(Step));
+            std::memset(emb_b_h, 0, (size_t) MB * h.E * 4);
+            std::memset(ple_b_h, 0, (size_t) MB * h.E * 4);
+        }
         // whatever is left on each card holds routed experts
         load_profile();
         const size_t margin = (size_t) (std::getenv("AE_VRAM_MARGIN_MIB") ? std::atoi(std::getenv("AE_VRAM_MARGIN_MIB")) : 600) << 20;
@@ -767,7 +946,8 @@ struct Engine {
         std::fprintf(stderr, "loaded in %.1f s: %d of %d routed experts on the cards, %d in RAM (%.1f GiB, %s)%s\n", load_s, on_cards,
                      h.n_layer * h.n_expert, cpu.count, gib((double) cpu.bytes * cpu.parts),
                      cpu.parts == 2 ? "both sockets" : "socket 1", counts_any() ? ", placed by the routing profile" : ", no routing profile yet");
-        for (int c = 0; c < C; ++c) { capture(c, true); capture(c, false); }
+        build_segs();
+        for (int c = 0; c < C; ++c) { capture(c, true); capture(c, false); capture_batch(c, true); capture_batch(c, false); }
     }
     static size_t mem_info(const char* key) {
         std::ifstream f("/proc/meminfo");
@@ -867,10 +1047,10 @@ struct Engine {
                 launch_attn_partial(k, L);
                 attn_reduce_partial<<<h.n_head, 256, 0, k.s>>>(k.apart, kChunks, h.n_head, k.mine);
                 ar_publish<<<1, 256, 0, k.s>>>(k.mine, sh, c, h.n_head * (ATT_HD + 2), k.epoch);
-                attn_gather_combine<<<h.n_head, 256, 0, k.s>>>(sh, C, h.n_head, k.epoch, k.att);
-                k_attn_gate<<<(h.n_head * h.hd + 255) / 256, 256, 0, k.s>>>(k.att, k.gbuf2 + oq, h.hd, k.gated, h.n_head * h.hd);
-                CK(cudaMemsetAsync(k.part, 0, (size_t) E * 4, k.s));
-                gemv(L.ao, k.gated, k.part + L.r0o, 1, nullptr, 0, 0, k.s);
+                // this card's heads, through its columns of the output projection: a partial of every row
+                attn_gather_combine<<<L.hn, 256, 0, k.s>>>(sh, C, h.n_head, k.epoch, k.att, L.h0);
+                k_attn_gate<<<(L.hn * h.hd + 255) / 256, 256, 0, k.s>>>(k.att, k.gbuf2 + oq + (size_t) L.h0 * 2 * h.hd, h.hd, k.gated, L.hn * h.hd);
+                gemv(L.ao, k.gated, k.part, 1, nullptr, 0, 0, k.s);
                 ar(k, k.part, E, k.blk, C);
             }
             pend = Pend{inj_a, k.blk};
@@ -901,38 +1081,270 @@ struct Engine {
         CK(cudaGraphDestroy(g));
     }
 
-    // ---- a token -----------------------------------------------------------------------------------------------------
-    void set_inputs(int tok) {
-        Step s{};
-        s.pos = pos;
-        s.n_pool = (pos + 1) / h.kpool;
-        s.dense = s.n_pool <= h.top_k / h.kpool;
-        const int fb = (pos + 1) / h.kpool, part = (pos + 1) % h.kpool;
-        for (int c = 0; c < C; ++c) s.n_local[c] = (fb / C + (c < fb % C ? 1 : 0)) * h.kpool + (part > 0 && fb % C == c ? part : 0);
-        *step_h = s;
-        dequant_row(*tok_embd, tok, emb_h);
+    // ---- a batch of tokens (the prefill) as a graph per card ------------------------------------------------------
+    // The same layer as capture(), over the batch's rows; the token count is read on the card, so one graph serves
+    // every batch of up to MB tokens.  head: the output head on the batch's last token.
+
+    struct PendB { const float* inj = nullptr; int ld = 0; const float* b = nullptr; };
+
+    // the batch's all-gathers: the q (without the gate) / k / v / indexer rows of the attention layers, the PLE
+    // layer's key and value rows
+    AgSegs ag_qkv{}, ag_ple{};
+    void agb(Card& k, float* buf, int ld, const AgSegs& sg) {
+        ag_publish<<<56, 256, 0, k.s>>>(buf, ld, ab, slot_n, k.dev, sg, k.b_nb, k.epoch_b, k.ab_cnt);
+        ag_gather<<<56, 256, 0, k.s>>>(buf, ld, ab, slot_n, k.dev, C, sg, k.b_nb, k.epoch_b);
+        ab_next<<<1, 1, 0, k.s>>>(k.epoch_b);
+    }
+    static void seg_add(AgSegs& sg, int c, int64_t off, int64_t len) {
+        if (len <= 0) return;
+        if (sg.n[c] >= AG_MAXSEG || off % 4 || len % 4) { std::fprintf(stderr, "all-gather segments: %lld+%lld does not fit\n", (long long) off, (long long) len); std::exit(1); }
+        sg.off[c][sg.n[c]] = (int) off; sg.len[c][sg.n[c]] = (int) len; sg.coff[c][sg.n[c]] = sg.w[c];
+        sg.w[c] += (int) len; ++sg.n[c];
+    }
+    void build_segs() {
+        const int ok = h.n_head * 2 * h.hd, ov = ok + h.n_kv * h.hd, oiq = ov + h.n_kv * h.hd, oik = oiq + h.n_ih * h.idx_dim;
+        for (int c = 0; c < C; ++c) {
+            auto [h0, hn] = split(h.n_head, c, C);
+            for (int64_t hh = h0; hh < h0 + hn; ++hh) seg_add(ag_qkv, c, hh * 2 * h.hd, h.hd);
+            auto sk = split((int64_t) h.n_kv * h.hd, c, C, 8); seg_add(ag_qkv, c, ok + sk.first, sk.second);
+            auto sv = split((int64_t) h.n_kv * h.hd, c, C, 8); seg_add(ag_qkv, c, ov + sv.first, sv.second);
+            auto si = split((int64_t) h.n_ih * h.idx_dim, c, C, 8); seg_add(ag_qkv, c, oiq + si.first, si.second);
+            auto sj = split((int64_t) h.idx_dim, c, C, 8); seg_add(ag_qkv, c, oik + sj.first, sj.second);
+        }
         if (h.ple_layer >= 0) {
-            // the n-gram hash rows: the token and up to ngram-1 before it; an EOS (or the sequence start) cuts the window
-            std::vector<int64_t> cx(h.ngram);
-            cx[0] = tok;
-            bool cut = false;
-            for (int s2 = 1; s2 < h.ngram; ++s2) {
-                const int64_t t = cut || pos - s2 < 0 ? -1 : history[pos - s2];
-                cut = cut || t < 0 || t == h.ple_eos;
-                cx[s2] = cut ? h.ple_eos : t;
-            }
-            std::vector<float> row(h.ple_dim);
-            for (int n = 2; n <= h.ngram; ++n) {
-                uint64_t mixed = (uint64_t) cx[0] * h.mult[0];
-                for (int j = 1; j < n; ++j) mixed ^= (uint64_t) cx[j] * h.mult[j];
-                const int base = (n - 2) * h.per_gram;
-                for (int gq = 0; gq < h.per_gram; ++gq) {
-                    const int hh = base + gq;
-                    const int64_t r = (int64_t) (mixed % h.vsz[hh] + h.offs[hh]);
-                    dequant_row(*ple_embd, r, ple_h + (size_t) hh * h.ple_dim);
-                }
+            const int64_t nk = m.get(bname(h.ple_layer, "ple_key.weight")).ne[1], nv = m.get(bname(h.ple_layer, "ple_value.weight")).ne[1];
+            for (int c = 0; c < C; ++c) {
+                auto sk = split(nk, c, C, 8); seg_add(ag_ple, c, sk.first, sk.second);
+                auto sv = split(nv, c, C, 8); seg_add(ag_ple, c, h.HD + sv.first, sv.second);
             }
         }
+        // the gathers must cover what the cards computed: check against the loaded splits
+        for (int c = 0; c < C; ++c)
+            for (int l = 0; l < h.n_layer; ++l) {
+                const LayerC& L = cards[c].L[l];
+                if (h.attn[l] && (L.h0 * 2 * h.hd != L.r0q)) { std::fprintf(stderr, "all-gather segments disagree with the split\n"); std::exit(1); }
+            }
+    }
+
+    void arb(Card& k, const float* in, int width, float* out, const int* extra) {
+        ab_publish<<<56, 256, 0, k.s>>>(in, ab, slot_n, k.dev, width, k.b_nb, k.epoch_b, k.ab_cnt);
+        ab_gather<<<56, 256, 0, k.s>>>(in, ab, slot_n, k.dev, C, width, k.b_nb, k.epoch_b, out, extra);
+        ab_next<<<1, 1, 0, k.s>>>(k.epoch_b);
+    }
+
+    PendB hc_mix_b(Card& k, HcW& w, float* out, float* lo, float* inj, PendB& pend) {
+        const int E = h.E, HC = h.HC, HD = h.HD;
+        const float inv = 1.f / (float) HC;
+        k_combine_rms<<<dim3(HC, MB), 256, 0, k.s>>>(k.res_b, pend.inj, inv, pend.b, w.norm, k.xn_b, E, h.eps, pend.ld, k.b_nb);
+        pend = PendB{};
+        const int ldl = (int) w.down.rows;
+        gemm(w.down, k.xn_b, HD, lo, ldl, k.b_nb, MB, k.s);
+        if (w.sep) gemm(w.inject, k.xn_b, HD, inj, (int) w.inject.rows, k.b_nb, MB, k.s);
+        gemm(w.up, lo, ldl, k.gate_b, HD, k.b_nb, MB, k.s, nullptr, inv);
+        k_hc_mix<<<dim3((E + 255) / 256, MB), 256, 0, k.s>>>(k.xn_b, k.gate_b, E, HC, inv, out, k.b_nb);
+        return w.sep ? PendB{inj, (int) w.inject.rows, nullptr} : PendB{lo + h.LR, ldl, nullptr};
+    }
+
+    void capture_batch(int c, bool head) {
+        Card& k = cards[c];
+        CK(cudaSetDevice(c));
+        const int E = h.E, HC = h.HC, HD = h.HD, K = h.k;
+        const int* nbp = k.b_nb;
+        const Step* st = k.b_st;
+        cudaGraph_t g;
+        CK(cudaStreamBeginCapture(k.s, cudaStreamCaptureModeThreadLocal));
+        CK(cudaMemcpyAsync(k.bst, bst_h, 16 + (size_t) MB * sizeof(Step), cudaMemcpyHostToDevice, k.s));
+        CK(cudaMemcpyAsync(k.emb_b, emb_b_h, (size_t) MB * E * 4, cudaMemcpyHostToDevice, k.s));
+        if (h.ple_layer >= 0) CK(cudaMemcpyAsync(k.ple_emb_b, ple_b_h, (size_t) MB * E * 4, cudaMemcpyHostToDevice, k.s));
+        k_embed<<<dim3((HD + 255) / 256, MB), 256, 0, k.s>>>(k.emb_b, k.res_b, E, HC, nbp);
+        const float inv_hc = 1.f / (float) HC;
+        const int nr = h.n_expert + 1;
+        PendB pend;
+        for (int l = 0; l < h.n_layer; ++l) {
+            LayerC& L = k.L[l];
+            if (l == h.ple_layer) {
+                if (pend.b) k_hc_combine<<<dim3((HD + 255) / 256, MB), 256, 0, k.s>>>(k.res_b, pend.inj, inv_hc, pend.b, E, HC, pend.ld, nbp);
+                pend = PendB{};
+                const int ldp = HD + E;
+                gemm(L.pk, k.ple_emb_b, E, k.gbuf2_b + L.r0pk, ldp, nbp, MB, k.s);
+                gemm(L.pv, k.ple_emb_b, E, k.gbuf2_b + HD + L.r0pv, ldp, nbp, MB, k.s);
+                agb(k, k.gbuf2_b, ldp, ag_ple);
+                k_ple_gate<<<dim3(HC, MB), 256, 0, k.s>>>(k.gbuf2_b, k.gbuf2_b + HD, k.res_b, L.pn_k, L.pn_q, k.ple_gated_b, E, h.eps, ldp, nbp);
+                k_ple_conv_b<<<HC, 256, 0, k.s>>>(k.ple_gated_b, L.pn_c, L.pconv, L.pconv_f16, L.pring, (h.ple_k - 1) * h.ngram, k.res_b, E, HC,
+                                                  h.ple_k, h.ngram, st, h.eps, nbp);
+            }
+            const PendB inj_a = hc_mix_b(k, L.hca, k.mixed_b, k.lo_b, k.inj_b, pend);
+            if (!h.attn[l]) {
+                const int lq = (int) L.qkvz.rows, lba = (int) L.ba.rows, lo = L.nv_l * h.sd;
+                gemm(L.qkvz, k.mixed_b, E, k.loc_b, lq, nbp, MB, k.s);
+                gemm(L.ba, k.mixed_b, E, k.bab_b, lba, nbp, MB, k.s);
+                k_gdn_conv_b<<<(L.ch + 255) / 256, 256, 0, k.s>>>(k.loc_b, lq, L.cw, L.ring, k.convout_b, L.ch, h.conv_k, st, nbp);
+                k_gdn_prep_b<<<dim3(L.nk_l, MB), 128, 0, k.s>>>(k.convout_b, L.ch, k.bab_b, k.bab_b + L.nv_l, lba, L.dt, L.A, k.qk_b, k.bd_b,
+                                                                L.nk_l, L.nv_l, h.eps, nbp);
+                k_gdn_rec_b<<<dim3(L.nv_l, 8), 256, 0, k.s>>>(k.qk_b, k.convout_b, L.ch, k.bd_b, L.state, k.os_b, L.nk_l, L.nv_l, nbp);
+                k_gdn_out_b<<<dim3(L.nv_l, MB), 128, 0, k.s>>>(k.os_b, k.loc_b + L.ch, lq, L.ssm_norm, k.gdn_o_b, L.nv_l, h.eps, nbp);
+                gemm(L.ssm_out, k.gdn_o_b, lo, k.part_b, E, nbp, MB, k.s);
+                arb(k, k.part_b, E, k.blk_b, nullptr);
+            } else {
+                const int oq = 0, ok = h.n_head * 2 * h.hd, ov = ok + h.n_kv * h.hd, oiq = ov + h.n_kv * h.hd, oik = oiq + h.n_ih * h.idx_dim;
+                const int n_g = oik + h.idx_dim, SC = h.top_k + 2 * h.kpool;
+                const int nq = h.n_head * h.hd, lpart = kChunksB * h.n_head * (ATT_HD + 2), lmine = h.n_head * (ATT_HD + 2);
+                gemm(L.aq, k.mixed_b, E, k.gbuf2_b + oq + L.r0q, n_g, nbp, MB, k.s);
+                gemm(L.ak, k.mixed_b, E, k.gbuf2_b + ok + L.r0k, n_g, nbp, MB, k.s);
+                gemm(L.av, k.mixed_b, E, k.gbuf2_b + ov + L.r0v, n_g, nbp, MB, k.s);
+                gemm(L.aiq, k.mixed_b, E, k.gbuf2_b + oiq + L.r0iq, n_g, nbp, MB, k.s);
+                gemm(L.aik, k.mixed_b, E, k.gbuf2_b + oik + L.r0ik, n_g, nbp, MB, k.s);
+                agb(k, k.gbuf2_b, n_g, ag_qkv);
+                k_norm_rope<<<dim3(h.n_head, MB), 256, 0, k.s>>>(k.gbuf2_b + oq, 2 * h.hd, k.qn_b, h.hd, L.qn_w, st, 0, h.kpool, h.n_rot, h.theta_scale,
+                                                                 h.eps, n_g, nq, nbp);
+                k_norm_rope<<<dim3(h.n_kv, MB), 256, 0, k.s>>>(k.gbuf2_b + ok, h.hd, k.kn_b, h.hd, L.kn_w, st, 0, h.kpool, h.n_rot, h.theta_scale,
+                                                               h.eps, n_g, h.n_kv * h.hd, nbp);
+                k_kv_write<<<dim3(4, MB), 256, 0, k.s>>>(k.kn_b, k.gbuf2_b + ov, L.K, L.V, st, c, C, h.kpool, h.n_kv * h.hd, h.n_kv * h.hd, n_g, nbp);
+                k_norm_rope<<<dim3(h.n_ih, MB), 128, 0, k.s>>>(k.gbuf2_b + oiq, h.idx_dim, k.iqn_b, h.idx_dim, L.iqn_w, st, 0, h.kpool, h.n_rot,
+                                                               h.theta_scale, h.eps, n_g, h.n_ih * h.idx_dim, nbp);
+                k_idx_pool_b<<<1, 128, 0, k.s>>>(k.gbuf2_b + oik, n_g, L.raw, L.pooled, L.ikn_w, st, h.kpool, h.n_rot, h.theta_scale, h.eps, nbp);
+                k_idx_score<<<dim3(56, MB), 256, 0, k.s>>>(k.iqn_b, h.n_ih, L.pooled, st, 1.f / sqrtf((float) h.idx_dim), k.scores_b,
+                                                           h.n_ih * h.idx_dim, (size_t) max_blocks, nbp);
+                k_idx_select<<<MB, 1024, 0, k.s>>>(k.scores_b, st, c, C, h.kpool, h.top_k / h.kpool, k.slots_b, k.nslots_b, (size_t) max_blocks, SC, nbp);
+                const int G = h.n_head / h.n_kv;
+                const dim3 grid(kChunksB, h.n_kv, MB);
+                const float scale = 1.f / sqrtf((float) h.hd);
+                if (G == 8)
+                    attn_qsa_partial<8, 4><<<grid, 256, 0, k.s>>>(L.K, L.V, k.qn_b, st, c, k.slots_b, k.nslots_b, h.n_kv, scale, k.apart_b, nq, SC,
+                                                                  (size_t) lpart, nbp);
+                else if (G == 12)
+                    attn_qsa_partial<12, 6><<<grid, 256, 0, k.s>>>(L.K, L.V, k.qn_b, st, c, k.slots_b, k.nslots_b, h.n_kv, scale, k.apart_b, nq, SC,
+                                                                   (size_t) lpart, nbp);
+                else { std::fprintf(stderr, "no attention kernel for %d query heads per KV head\n", G); std::exit(1); }
+                attn_reduce_partial<<<dim3(h.n_head, MB), 256, 0, k.s>>>(k.apart_b, kChunksB, h.n_head, k.mine_b, (size_t) lpart, (size_t) lmine, nbp);
+                ab_publish<<<56, 256, 0, k.s>>>(k.mine_b, ab, slot_n, c, lmine, nbp, k.epoch_b, k.ab_cnt);
+                ab_attn_combine<<<dim3(L.hn, MB), 256, 0, k.s>>>(ab, slot_n, C, c, h.n_head, L.h0, k.mine_b, nbp, k.epoch_b, k.att_b);
+                ab_next<<<1, 1, 0, k.s>>>(k.epoch_b);
+                const int nqo = L.hn * h.hd;
+                k_attn_gate<<<dim3((nqo + 255) / 256, MB), 256, 0, k.s>>>(k.att_b, k.gbuf2_b + oq + (size_t) L.h0 * 2 * h.hd, h.hd, k.gated_b, nqo, n_g, nbp);
+                gemm(L.ao, k.gated_b, nqo, k.part_b, E, nbp, MB, k.s);
+                arb(k, k.part_b, E, k.blk_b, nullptr);
+            }
+            pend = PendB{inj_a.inj, inj_a.ld, k.blk_b};
+            // the MoE
+            const PendB inj_f = hc_mix_b(k, L.hcf, k.mixed_b, k.lo2_b, k.inj2_b, pend);
+            int* ids = k.ids_b + (size_t) l * MB * K;
+            gemm(L.router, k.mixed_b, E, k.rlog_b, nr, nbp, MB, k.s);
+            k_route<<<MB, 256, 0, k.s>>>(k.rlog_b, h.n_expert, K, ids, k.wts_b, L.place, c, k.lids_b, k.cpu_need_b, nr, nbp);
+            if (cpu_active) {
+                k_any<<<1, 256, 0, k.s>>>(k.cpu_need_b, nbp, k.cpu_any);
+                if (c == 0) {
+                    k_publish_ffn_b<<<56, 256, 0, k.s>>>(k.mixed_b, ids, k.wts_b, K, E, finb, k.cpu_any, nbp);
+                    k_publish_ffn_b_go<<<1, 1, 0, k.s>>>(finb, l, k.epoch_b, k.cpu_any, nbp);
+                }
+            }
+            const int fn = (int) L.shg.rows;
+            gemm(L.shg, k.mixed_b, E, k.shg_y_b, fn, nbp, MB, k.s);
+            gemm(L.shu, k.mixed_b, E, k.shu_y_b, fn, nbp, MB, k.s);
+            gemm(L.shd, k.shg_y_b, fn, k.ysh_b, E, nbp, MB, k.s, k.shu_y_b);
+            if (L.n_loc > 0) {
+                if (L.n_loc > 1024) { std::fprintf(stderr, "layer %d: %d experts on card %d (the batch handles 1024)\n", l, L.n_loc, c); std::exit(1); }
+                k_moe_lists<<<1, 256, (size_t) MB * K * 4, k.s>>>(k.lids_b, K, nbp, L.n_loc, k.lcnt, k.loff, k.list);
+                gemm(L.eg, k.mixed_b, E, k.gy_b, h.ff, nbp, MB, k.s, nullptr, 0.f, k.list, k.loff, k.lcnt, K, L.n_loc);
+                gemm(L.eu, k.mixed_b, E, k.uy_b, h.ff, nbp, MB, k.s, nullptr, 0.f, k.list, k.loff, k.lcnt, K, L.n_loc);
+                gemm(L.ed, k.gy_b, h.ff, k.dy_b, E, nbp, MB, k.s, k.uy_b, 0.f, k.list, k.loff, k.lcnt, 1, L.n_loc);
+            }
+            k_moe_sum<<<dim3((E + 255) / 256, MB), 256, 0, k.s>>>(k.dy_b, k.lids_b, k.wts_b, K, k.ysh_b, k.rlog_b + h.n_expert, E, k.part_b, nr, nbp);
+            arb(k, k.part_b, E, k.blk_b, cpu_active ? k.cpu_any : nullptr);
+            pend = PendB{inj_f.inj, inj_f.ld, k.blk_b};
+        }
+        if (c == 0) CK(cudaMemcpyAsync(ids_b_h, k.ids_b, (size_t) h.n_layer * MB * K * 4, cudaMemcpyDeviceToHost, k.s));
+        if (head) {
+            // the last token's streams and pending block into the one-token buffers, then the head as in capture()
+            k_pick_last<<<32, 256, 0, k.s>>>(k.res_b, k.blk_b, pend.inj, pend.ld, HD, E, HC, nbp, k.res, k.blk, k.inj_last);
+            Pend p1{k.inj_last, k.blk};
+            hc_mix(k, k.hch, k.mixed, k.lo_raw, k.inj_raw, p1);
+            gemv(k.out, k.mixed, k.logits, 1, nullptr, 0, 0, k.s);
+            CK(cudaMemcpyAsync(logits_h + k.r0_out, k.logits, (size_t) k.out.rows * 4, cudaMemcpyDeviceToHost, k.s));
+        }
+        CK(cudaStreamEndCapture(k.s, &g));
+        CK(cudaGraphInstantiate(head ? &k.gb_full : &k.gb_nohead, g, 0));
+        CK(cudaGraphDestroy(g));
+    }
+
+    // the prompt's tokens from the next position on, a batch of up to MB at a time; logits of the last token to
+    // logits_h when want_logits
+    void prefill(const std::vector<int>& toks, bool want_logits) {
+        const double t_start = now_ms();
+        size_t i = 0;
+        while (i < toks.size()) {
+            const int nb = (int) std::min<size_t>((size_t) MB, toks.size() - i);
+            if (pos + nb > ctx_max) { std::fprintf(stderr, "context full (%d)\n", ctx_max); std::exit(1); }
+            *reinterpret_cast<int*>(bst_h) = nb;
+            Step* sts = reinterpret_cast<Step*>(bst_h + 16);
+            for (int t = 0; t < nb; ++t) {
+                const int tok = toks[i + t], p = pos + t;
+                history.resize(p);
+                history.push_back(tok);
+                sts[t] = make_step(p);
+                dequant_row(*tok_embd, tok, emb_b_h + (size_t) t * h.E);
+                if (h.ple_layer >= 0) ple_rows(tok, p, ple_b_h + (size_t) t * h.E);
+            }
+            const bool last = i + nb == toks.size();
+            for (int c = 0; c < C; ++c) {
+                CK(cudaSetDevice(c));
+                CK(cudaGraphLaunch(last && want_logits ? cards[c].gb_full : cards[c].gb_nohead, cards[c].s));
+            }
+            for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(cards[c].s)); }
+            for (int l = 0; l < h.n_layer; ++l)
+                for (int t = 0; t < nb; ++t)
+                    for (int j = 0; j < h.k; ++j) {
+                        const int e = ids_b_h[((size_t) l * MB + t) * h.k + j];
+                        if (e < 0 || e >= h.n_expert) continue;
+                        ++counts[l][e];
+                        ++picks;
+                        cpu_picks += owner[l][e] == 3;
+                    }
+            pos += nb;
+            i += nb;
+            // a line every 16,384 tokens on long prompts
+            if (toks.size() >= 32768 && (i / MB) % std::max(1, 16384 / MB) == 0 && i < toks.size())
+                std::fprintf(stderr, "prefill: %zu of %zu tokens, %.0f s\n", i, toks.size(), (now_ms() - t_start) / 1000.0);
+        }
+    }
+
+    // ---- a token -----------------------------------------------------------------------------------------------------
+    Step make_step(int p) const {
+        Step s{};
+        s.pos = p;
+        s.n_pool = (p + 1) / h.kpool;
+        s.dense = s.n_pool <= h.top_k / h.kpool;
+        const int fb = (p + 1) / h.kpool, part = (p + 1) % h.kpool;
+        for (int c = 0; c < C; ++c) s.n_local[c] = (fb / C + (c < fb % C ? 1 : 0)) * h.kpool + (part > 0 && fb % C == c ? part : 0);
+        return s;
+    }
+    // the n-gram hash rows of token `tok` at position p: the token and up to ngram-1 before it (from history); an EOS (or
+    // the sequence start) cuts the window
+    void ple_rows(int tok, int p, float* out) const {
+        std::vector<int64_t> cx(h.ngram);
+        cx[0] = tok;
+        bool cut = false;
+        for (int s2 = 1; s2 < h.ngram; ++s2) {
+            const int64_t t = cut || p - s2 < 0 ? -1 : history[p - s2];
+            cut = cut || t < 0 || t == h.ple_eos;
+            cx[s2] = cut ? h.ple_eos : t;
+        }
+        for (int n = 2; n <= h.ngram; ++n) {
+            uint64_t mixed = (uint64_t) cx[0] * h.mult[0];
+            for (int j = 1; j < n; ++j) mixed ^= (uint64_t) cx[j] * h.mult[j];
+            const int base = (n - 2) * h.per_gram;
+            for (int gq = 0; gq < h.per_gram; ++gq) {
+                const int hh = base + gq;
+                const int64_t r = (int64_t) (mixed % h.vsz[hh] + h.offs[hh]);
+                dequant_row(*ple_embd, r, out + (size_t) hh * h.ple_dim);
+            }
+        }
+    }
+
+    void set_inputs(int tok) {
+        *step_h = make_step(pos);
+        dequant_row(*tok_embd, tok, emb_h);
+        if (h.ple_layer >= 0) ple_rows(tok, pos, ple_h);
     }
 
     // run token `tok` at the next position; logits to logits_h when want_logits
