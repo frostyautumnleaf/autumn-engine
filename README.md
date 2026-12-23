@@ -15,7 +15,7 @@ It runs Swift-Qwen4-35B-A3B Q8 and Qwen3.8-Flash-Next Q6 end to end: tokenizer, 
 | Routed experts that do not fit on the cards, on the CPU (AVX2 Q8_0 / Q6_K), the CPU a fourth member of each layer's FFN all-reduce | done |
 | Expert placement by a routing profile (counted while running, saved per model) | done |
 | Greedy and temperature / top-k / top-p sampling | done |
-| Prefill | **batched**: 128 prompt tokens at a time through every layer (GEMMs instead of GEMVs), 620 to 680 tok/s on Swift, 8x the token-by-token path (still there: `--no-batch`); **Strata reads prompts at about 3,500 tok/s, so this is about a fifth of it** |
+| Prefill | **layer-split** (prompts of 1,536 tokens or more): whole layers per card on the tensor cores, chunks of 4,096 tokens passed from card to card; **3,984 tok/s on a 44,775-token prompt, 3,471 tok/s on 245,819 tokens**, 2.2x to 7.7x the speed Strata measured on the same prompts (below). Shorter prompts: batches of 128 tokens through the decode's layout (`--no-batch`: token by token) |
 | MTP head / speculative decoding | not written |
 | Server (HTTP / OpenAI API) | not written: `run` is a command-line generator |
 
@@ -30,18 +30,30 @@ fresh prompts, 200 tokens, temperature 0:
 | 262,144 | short prompt | 66.5 tok/s | 7.0% | 1.75x |
 | 262,144 | 250,000 (timing only: an empty cache placed at that position) | 59.9 tok/s | 5.9% | 1.6x |
 
-Prefill (batched, 128 tokens a step): **638 tok/s on a 15,782-token prompt** (24.7 s; token by token it takes 197 s,
-80 tok/s), 680 tok/s on its first 4,096 tokens, 240 to 320 tok/s on prompts of 30 tokens. Loading: 15 to 23 s when the
-file is in the page cache, about 105 s from the SSD at its usual 400 MB/s.
+Prefill, Swift Q8, prompts cut from one long text (`--raw`, `-c 65536`; the 245K row `-c 262144`), against Strata
+started by Natter's own run file (below) on the same PC, the same day, prompts of the same length:
 
-**Strata (the only speed reference here) reads prompts at about 3,500 tok/s on this PC**, so the engine's prefill is
-about a fifth of Strata's, while its decoding is about twice Strata's. Where the prefill's time goes, and what would
-make it faster, is under "How a prompt runs" below.
+| prompt tokens | engine (layer-split) | Strata, thinking off | Strata, thinking on (Natter's default: Loop adapter active) | engine vs Strata |
+|---|---|---|---|---|
+| 1,706 | 621 tok/s (2.7 s) | 285 | 171 | 2.2x / 3.6x |
+| 3,347 | 1,032 | 409 | 221 | 2.5x / 4.7x |
+| 7,312 | 1,844 | 480 | 254 | 3.8x / 7.3x |
+| 11,053 | 2,812 | 494 | 266 | 5.7x / 10.6x |
+| 15,782 | 3,253 (`-c 32768`) | 504 | 264 | 6.5x / 12.3x |
+| 44,775 | **3,984** | 519 | 248 | 7.7x / 16x |
+| 245,819 | **3,471** (70.8 s) | not run | not run | |
+
+The user's own figure for Strata's prompt speed is about 3,500 tok/s; on this PC with Natter's run file Strata measured
+171 to 519 tok/s (its `prompt eval` lines, prompts sent through its `/v1/chat/completions`). The engine passes 3,500
+tok/s from about 20,000 tokens on. Below 1,536 tokens (`AE_LP_MIN`) a prompt takes the batched path: 240 to 320 tok/s
+on prompts of 30 tokens. Loading: 15 to 23 s when the file is in the page cache (plus 17 s for the layer-split copy),
+about 105 s from the SSD at its usual 400 MB/s.
 
 The reference is Strata (strata-autumn-edition) with Natter's own run file for Swift Q8
 (`~/.config/autumn_natter/engines/strata/data/q4_lite/Swift-Qwen4-35B-A3B-Q8_K_XL/run.json`: Loop adapter on, thinking
-on, fp16 KV, `--spec 2`, GPUs 2,1,0): three 500-token answers at temperature 0 gave 35.5, 40.2 and 39.6 tok/s
-(mean about 38). Strata's figure includes its speculative decoding; this engine's is plain decoding, one token a step.
+on, fp16 KV, `--spec 2`, `--prefill 4096`, GPUs 2,1,0): three 500-token answers at temperature 0 gave 35.5, 40.2 and
+39.6 tok/s (mean about 38). Strata's figure includes its speculative decoding; this engine's is plain decoding, one
+token a step.
 
 With every expert on the cards (timing only, `AE_SKIP_CPU=1`) a Swift token takes 12.3 ms (81.1 tok/s): that is the
 cards' own floor at this point. The CPU member adds about 120 us an expert when the router picks one that lives in RAM.
@@ -132,11 +144,11 @@ and decoding at position 250,000 runs at 59.9 tok/s (timing only: `AE_START_POS=
 empty cache, so the attention and indexer read 250,000 positions' worth of cache).
 
 **A real 245,819-token prompt** (a one-line note with a made-up password, then 19 source files, then the question
-"what is the password in the note at the very beginning?"), Swift, `-c 262144`: the batched prefill took 1,340 s
-(183 tok/s); the reply was the password, exactly, generated at 44 tok/s at that position. That prefill is bound by
-the CPU: at this context the cards hold 6,775 experts, the other 3,465 (34%) run on the CPU, which spent 970 of the
-1,340 s on them (its batch path reads each picked expert once per batch but still computes token by token, about
-110 us an expert and token). RAM available to the rest of the PC stayed above 135 GB, swap did not move.
+"what is the password in the note at the very beginning?"), Swift, `-c 262144`: the layer-split prefill took **70.8 s
+(3,471 tok/s)**; the reply was the password, exactly, generated at 43 tok/s at that position. The batched path took
+1,340 s (183 tok/s) on the same prompt: at this context the cards hold 6,775 experts and the other 3,465 (34%) run on
+the CPU, which the layer-split path never uses (it streams every expert a card lacks from its copy in RAM). RAM
+available to the rest of the PC stayed above 99 GB, swap did not move.
 
 ## RAM and the SSD
 
@@ -178,6 +190,16 @@ Switches for measuring: `AE_SKIP_CPU=1` (the CPU's experts left out: timing only
 `AE_CPU_THREADS`, `AE_BATCH` (prefill batch, default 128, 1 to 512), `AE_GG_NT` (tokens a pass in the batch's expert
 kernel: 4, 8 or 16; default 4).
 
+The layer-split prefill: `AE_LP=0` (off: every prompt batched), `AE_LP_MIN` (shortest prompt it takes, default 1,536),
+`AE_LP_CHUNK` (tokens a chunk, default 4,096), `AE_LP_SUB` (tokens a pass inside a chunk, default 4,096), `AE_LP_V`
+(groups of layers a card, default 3), `AE_LP_SPLIT=13,27` (the cuts by hand), `AE_LP_CARDS`, `AE_LP_PLAN_TOKENS`
+(the prompt length the groups are planned for, default 32,768), `AE_LP_COST_ATTN`, `AE_LP_BORROW=0/1` (keep the
+borrowed experts for the whole prompt: never / always; default from 3 chunks), `AE_LP_KV_BORROW=0` (do not borrow the
+decode's empty KV), `AE_LP_ATTN=old` and `AE_LP_IDX=old` (the CUDA-core attention and indexer kernels),
+`AE_LP_VERBOSE=1` (the plan and each prompt's VRAM), `AE_LP_TRACE=1` (each card's waits and each layer's time a chunk),
+`AE_LP_CHECK=1` (the decode's experts checksummed before and after a prompt), `AE_LP_ATTN_CHECK=1` with `AE_DBG` (the
+attention and indexer kernels against double precision on the host).
+
 The earlier benchmark commands are still there: `inspect`, `plan <ctx>`, `check` (every kernel against a CPU
 reference on the model's own weights), `attn <ctx>`, `prof`, `bench <ctx>`, `hybrid`, `arbench` (all-reduce
 latency) and `gemmbench <model> [layer] [experts]` (the batch's expert and projection GEMMs on one layer's real weights,
@@ -205,9 +227,49 @@ its slot, raises a flag and spins on the other cards' flags.
   when a token picked one of its experts), and one all-reduce sums them. The shared expert is split by rows.
 - **Output head**: split by rows; the logits are copied to the host, where the sampling runs.
 
-## How a prompt runs (batched prefill)
+## How a prompt runs (layer-split prefill)
 
-The prompt goes through in batches of 128 tokens (`AE_BATCH`, 1 to 512): each card has a second CUDA graph for a whole
+The decode's layout (every layer split over the three cards) costs a prompt about 2.8 MB of PCIe traffic per token per
+card, which alone caps it near 2,900 tok/s. For prompts of 1,536 tokens or more (`src/lp.cuh`) each layer instead
+runs whole on one card:
+
+- **The plan**, made once at load: the 40 layers in 9 groups of consecutive layers, 3 per card in turn (card 0 runs
+  layers 0-3, 14-17, 27-31; card 1 4-9, 18-22, 32-35; card 2 the rest). The groups are balanced by a cost per layer
+  (an attention layer 1.6 DeltaNet layers at 32K tokens, the PLE layer and layer 0 a little more) and by each card's
+  measured speed (card 2 is held to 100 W: 0.83 of the others).
+- **A copy of the weights in RAM** (28 GiB for Swift, pinned, made at load in 17 s): every matrix in the form the
+  tensor-core kernels read (Q8_0 as int8 + fp16 scales, BF16 as fp16), one record per layer. A card streams the
+  records of the layers it runs into two slots of VRAM, one layer ahead of the one it computes.
+- **VRAM**: a card keeps the decode's experts of its own layers where they are and borrows the VRAM of the decode's
+  experts of the layers other cards run, and the decode's KV (empty at the start of a prompt). In it go the chunk's
+  buffers, the KV of its attention layers for the whole prompt, the two slots and as many of its layers' other
+  experts as fit (filled once a prompt); after each layer's last chunk, the decode's experts in that layer's borrowed
+  VRAM are put back from the copy. At 256K one KV allocation per card (1.8 GB) makes room for a 245K prompt's KV.
+- **Wavefront**: the prompt goes in chunks of 4,096 tokens; chunk k of group g runs as soon as chunk k of group g-1
+  and chunk k-1 of group g are done, so the three cards work on different chunks at once. The residual streams pass
+  from card to card through pinned RAM (4 slots a group boundary, separate copy streams in and out).
+- **Kernels**: every projection and expert GEMM on the tensor cores (fp16 inputs, float sums; int8 weights decoded to
+  fp16 in shared memory); the sparse attention on the tensor cores (q and the probabilities each split into two fp16
+  halves so the products keep float precision; each 16-key step summed into a fresh accumulator and then added in
+  float, which keeps the error at the CUDA-core kernel's level: 1.9e-7 against double precision); the indexer's scores
+  the same way (0 differences in the 1,536 picks a layer checked against double precision).
+- **The hand-over**: at the end each card's state goes to the decode's layout through pinned RAM (KV by blocks of 4
+  positions, the indexer's pooled keys on every card, each DeltaNet layer's state and conv history by key heads, the
+  PLE history), the last token's streams go through the output head, and the rest of the decode's experts are put
+  back. 0.4 s on 16K tokens, 3.4 s on 245K.
+
+Where the time goes (card 0, 44,775 tokens, 9.1 s busy): GEMMs 5.1 s at about 7.4 TFLOP/s (the 3060's tensor cores
+peak near 25), sparse attention 1.4 s, the DeltaNet recurrence 0.6 s, norms and mixes 1.1 s, the indexer 0.4 s. A
+chunk takes about 50 ms a DeltaNet layer and 82 ms an attention layer (card 2: 60 and 95). Short prompts are slower
+because every chunk streams 4 to 7 GiB of weights per card and a single chunk leaves two cards idle.
+
+Checked: the five prompts above give 62, 63, 64, 60 and 64 of 64 top-1 agreements with llama.cpp (313 of 320; the
+batched path gives 312, and the decode alone moves between 310 and 312 when one kernel's rounding changes, so these
+are near-tie flips, not errors); p5_long's mean max|dp| 0.027.
+
+## How a short prompt runs (batched prefill)
+
+Prompts shorter than 1,536 tokens go through in batches of 128 tokens (`AE_BATCH`, 1 to 512): each card has a second CUDA graph for a whole
 batch, which reads the batch's size on the card, so one graph serves every batch. Every part is split over the cards
 as for a token; what changes is that each step works on all of the batch's rows at once.
 
@@ -259,19 +321,9 @@ cards (26.71 on one). The CPU side: one pool of 10 threads on socket 1 with the 
 was best (more threads were worse: every layer waits on a barrier of the whole pool); above 40% of a token's experts
 on the CPU, each expert's rows are split over both sockets with a pool on each.
 
-## Beating Strata's prompt speed: what it takes
+## What would make the prefill faster still
 
-Measured limits on this PC: each card reaches host memory at about 8 GB/s when all three do at once (11 GB/s alone,
-10.5 GB/s by DMA); the GEMMs run at 1.6 to 4.5 TFLOP/s on the CUDA cores against about 25 TFLOP/s for the 3060's
-tensor cores (fp16 inputs, float sums); the CPU's batch path does about 2.8 GMAC/s a core.
-
-1. Tensor-core GEMMs for the projections and the experts (int8 weights to fp16, activations in fp16, float sums: still
-   finer than Strata's 8-bit activations), with batches of 512 or more.
-2. Less exchange per token: reduce-scatter then all-gather instead of every card reading every slot, the exchanges done
-   by the copy engines and overlapped with the next part of the batch.
-3. The CPU's experts not computed on the CPU during a prefill but streamed to the cards (as Strata does), which needs
-   batches of thousands of tokens to pay for the transfer.
-
-Or a different split for the prefill only: whole layers per card (as Strata), the experts each card lacks streamed
-from a copy in RAM, which leaves almost no exchange per token. That is the larger change and the one most likely to
-pass 3,500 tok/s.
+The GEMMs run at a third of the tensor cores' peak (int8 decoded to fp16 in shared memory each tile; an int8 x int8
+path would halve that work but quantise the activations, which Strata does and this engine does not). Prompts under
+10,000 tokens are bound by the weights each chunk streams; splitting a short prompt's chunk over the cards by experts
+rather than by layers would use all three cards at once.

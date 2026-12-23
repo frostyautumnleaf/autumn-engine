@@ -215,6 +215,10 @@ struct Card {
     int64_t r0_out = 0;
     HcW hch;
     std::vector<LayerC> L;
+    uint8_t* arena = nullptr;   // the routed experts' allocation (Q8 experts only)
+    size_t arena_bytes = 0;
+    uint8_t* kv_arena = nullptr;   // every attention layer's K and V, one allocation (the layer-split prefill borrows it)
+    size_t kv_arena_bytes = 0, kv_used = 0;
     cudaGraphExec_t g_full = nullptr, g_nohead = nullptr;
     // the batch (prefill): rows of MB tokens
     void* bst = nullptr;          // [token count | pad] then MB Steps
@@ -427,6 +431,13 @@ struct Engine {
         k.logits = dalloc<float>(nr);
         load_hc(k.hch, "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", nullptr, nullptr, -1, c);
         k.L.resize(h.n_layer);
+        {
+            int na = 0;
+            for (int l = 0; l < h.n_layer; ++l) na += h.attn[l] ? 1 : 0;
+            k.kv_arena_bytes = (size_t) na * 2 * ((size_t) local_cap * h.n_kv * h.hd * 2 + 256);
+            k.kv_arena = dalloc<uint8_t>(k.kv_arena_bytes);
+            k.kv_used = 0;
+        }
         for (int l = 0; l < h.n_layer; ++l) {
             LayerC& L = k.L[l];
             load_hc(L.hca, "hc_attn_norm.weight", "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight", "hc_attn_down_inject.weight", l, c);
@@ -563,7 +574,12 @@ struct Engine {
         L.iqn_w = dvec(m.get(bname(l, "indexer.q_norm.weight")));
         L.ikn_w = dvec(m.get(bname(l, "indexer.k_norm.weight")));
         const size_t kvn = (size_t) local_cap * h.n_kv * h.hd;
-        L.K = dalloc<__half>(kvn); L.V = dalloc<__half>(kvn);
+        Card& kc = cards[c];
+        for (__half** p : {&L.K, &L.V}) {
+            *p = reinterpret_cast<__half*>(kc.kv_arena + kc.kv_used);
+            kc.kv_used += (kvn * 2 + 255) / 256 * 256;
+            if (kc.kv_used > kc.kv_arena_bytes) { std::fprintf(stderr, "the KV allocation is too small\n"); std::exit(1); }
+        }
         L.raw = dalloc<__half>((size_t) h.kpool * h.idx_dim);
         L.pooled = dalloc<__half>((size_t) max_blocks * h.idx_dim);
         L.scores = dalloc<float>(max_blocks);
@@ -590,6 +606,25 @@ struct Engine {
     void load_experts(int c) {
         Card& k = cards[c];
         CK(cudaSetDevice(c));
+        // Q8 experts: one allocation for all of them, in layer order (gate, up, down: quants then scales)
+        bool q8 = true;
+        size_t ab = 0;
+        for (int l = 0; l < h.n_layer; ++l) {
+            int n = 0;
+            for (int e = 0; e < h.n_expert; ++e) n += owner[l][e] == c;
+            const char* nm[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+            for (int i = 0; i < 3; ++i) {
+                const Tensor* t = T(l, nm[i]);
+                if (!t || t->type != T_Q8_0) { q8 = false; continue; }
+                const size_t rows = i == 2 ? h.E : h.ff, cols = t->ne[0];
+                if (n) ab += arena_al((size_t) n * rows * cols) + arena_al((size_t) n * rows * (cols / 32) * 2);
+            }
+        }
+        if (q8 && ab) {
+            CK(cudaMalloc(&k.arena, ab));
+            k.arena_bytes = ab;
+            g_arena = Arena{k.arena, ab};
+        }
         for (int l = 0; l < h.n_layer; ++l) {
             LayerC& L = k.L[l];
             std::vector<int> mine;
@@ -620,6 +655,7 @@ struct Engine {
                 m.release_bytes(*d, (size_t) e * h.E * d->row_bytes(), (size_t) h.E * d->row_bytes(), lean);
             }
         }
+        g_arena = Arena{};
     }
 
     // the CPU's copies as the placement makes them: how many parts (one pool on socket 1, or the rows halved over both

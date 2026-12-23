@@ -169,7 +169,20 @@ struct DevMat {
     uint8_t* w = nullptr;
     __half* d = nullptr;
     std::string name;
+    bool arena = false;   // w and d are part of the card's experts allocation (not freed on their own)
 };
+
+// a card's routed experts in one allocation (load_experts): the layer-split prefill borrows the parts of it that hold
+// layers another card runs, and puts them back after
+struct Arena { uint8_t* p = nullptr; size_t left = 0; };
+static thread_local Arena g_arena;
+static size_t arena_al(size_t n) { return (n + 255) / 256 * 256; }
+template <class T> static void dev_alloc(T** out, size_t n, bool& in_arena) {
+    n = arena_al(n);
+    if (g_arena.p && n <= g_arena.left) { *out = reinterpret_cast<T*>(g_arena.p); g_arena.p += n; g_arena.left -= n; in_arena = true; return; }
+    CK(cudaMalloc(out, n));
+    in_arena = false;
+}
 
 // rows [r0, r0+nr) of matrices [m0, m0+nm) of tensor t, on card `dev`
 static DevMat upload(const Tensor& t, int dev, int64_t m0, int64_t nm, int64_t r0, int64_t nr) {
@@ -190,11 +203,17 @@ static DevMat upload(const Tensor& t, int dev, int64_t m0, int64_t nm, int64_t r
                 const uint8_t* p = t.data + ((size_t) (m0 + mi) * rows_per_mat + r0 + r) * src_row;
                 for (int64_t b = 0; b < m.cols / 32; ++b) {
                     std::memcpy(&d[mi * m.d_stride + r * (m.cols / 32) + b], p + 34 * b, 2);
-                    std::memcpy(&q[mi * m.w_stride + r * m.cols + 32 * b], p + 34 * b + 2, 32);
+                    // a block with a zero scale adds nothing: its quants are zeroed (the prefill's tensor-core GEMM
+                    // takes a zero scale as 1; the file holds such blocks with nonzero quants)
+                    if ((d[mi * m.d_stride + r * (m.cols / 32) + b] & 0x7fff) == 0) std::memset(&q[mi * m.w_stride + r * m.cols + 32 * b], 0, 32);
+                    else std::memcpy(&q[mi * m.w_stride + r * m.cols + 32 * b], p + 34 * b + 2, 32);
                 }
             }
-        CK(cudaMalloc(&m.w, q.size()));
-        CK(cudaMalloc(&m.d, d.size() * 2));
+        bool a1 = false, a2 = false;
+        dev_alloc(&m.w, q.size(), a1);
+        dev_alloc(&m.d, d.size() * 2, a2);
+        m.arena = a1 && a2;
+        if (a1 != a2) { std::fprintf(stderr, "%s: half in the experts allocation\n", t.name.c_str()); std::exit(1); }
         CK(cudaMemcpy(m.w, q.data(), q.size(), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(m.d, d.data(), d.size() * 2, cudaMemcpyHostToDevice));
         m.bytes = q.size() + d.size() * 2;
@@ -236,7 +255,7 @@ static DevMat upload(const Tensor& t, int dev, int64_t m0, int64_t nm, int64_t r
     }
     return m;
 }
-static void release(DevMat& m) { if (m.w) { cudaSetDevice(m.dev); cudaFree(m.w); if (m.d) cudaFree(m.d); } m.w = nullptr; m.d = nullptr; }
+static void release(DevMat& m) { if (m.w && !m.arena) { cudaSetDevice(m.dev); cudaFree(m.w); if (m.d) cudaFree(m.d); } m.w = nullptr; m.d = nullptr; }
 
 // rows a warp: as many as keep at least ~6 blocks an SM (28 SMs), up to 8.  AE_RPW=n fixes it (for the benches).
 static int g_rpw_fixed = std::getenv("AE_RPW") ? std::atoi(std::getenv("AE_RPW")) : 0;
@@ -1797,7 +1816,7 @@ static int run(const Model& m, int argc, char** argv) {
     eng::Engine e(m, ctx);
     if (!strata_profile.empty()) e.strata_profile = strata_profile;
     e.load();
-    eng::Lp* lp = eng::lp_make(e);   // AE_LP=1: the layer-split prefill
+    eng::Lp* lp = eng::lp_make(e);   // the layer-split prefill (AE_LP=0: off)
     const int eos = tok.eos, im_end = tok.id_of("<|im_end|>"), eot = tok.id_of("<|endoftext|>");
     // AE_START_POS=n: timing only, the prompt is placed at position n over an empty cache (the attention and the indexer
     // then read n positions' worth of cache: the decode speed deep into a long context, without the prefill)
@@ -1807,10 +1826,11 @@ static int run(const Model& m, int argc, char** argv) {
         std::fprintf(stderr, "timing only: starting at position %d over an empty cache\n", e.pos);
     }
     const double t0 = now_ms();
+    bool lp_used = false;
     if (no_batch) {
         for (size_t i = 0; i + 1 < ids.size(); ++i) e.step(ids[i], false);
         e.step(ids.back(), true);
-    } else if (!eng::lp_run(lp, ids, true)) {
+    } else if (!(lp_used = eng::lp_run(lp, ids, true))) {
         e.prefill(ids, true);
     }
     const double t1 = now_ms();
@@ -1819,8 +1839,7 @@ static int run(const Model& m, int argc, char** argv) {
         if (FILE* f = std::fopen(std::getenv("AE_DBG"), "wb")) { std::fwrite(e.dbg, 4, (size_t) e.h.n_layer * e.dbg_w() + 28800, f); std::fclose(f); }
     }
     std::fprintf(stderr, "prefill: %zu tokens in %.0f ms (%.1f tok/s, %s)\n", ids.size(), t1 - t0, ids.size() * 1000.0 / (t1 - t0),
-                 no_batch ? "token by token" : lp && lp->ready && e.pos == (int) ids.size() ? ("layer-split, chunks of " + std::to_string(lp->N)).c_str()
-                                                                                               : ("batches of " + std::to_string(e.MB)).c_str());
+                 no_batch ? "token by token" : lp_used ? ("layer-split, chunks of " + std::to_string(lp->N)).c_str() : ("batches of " + std::to_string(e.MB)).c_str());
     if (e.cpu_b_calls)
         std::fprintf(stderr, "CPU member in the prefill: %lld layer calls, %.1f ms in all, %lld expert-token items\n", e.cpu_b_calls, e.cpu_b_ms,
                      e.cpu_b_experts);
