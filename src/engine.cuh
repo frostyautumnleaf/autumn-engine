@@ -19,6 +19,7 @@
 #include "tokenizer.h"
 
 #include <fstream>
+#include <functional>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
@@ -200,11 +201,18 @@ struct LayerC {
     DevMat router, shg, shu, shd, eg, eu, ed;
     int n_loc = 0;
     int* place = nullptr;
+    // the verify step's snapshots, for a rollback: the DeltaNet state after each token but the last and the conv rows,
+    // the indexer's open block, the PLE ring slots a batch overwrites
+    float *snap = nullptr, *ext = nullptr, *pext = nullptr;
+    __half* rsnap = nullptr;
 };
 
 struct Card {
     int dev = 0;
     cudaStream_t s = nullptr;
+    cudaStream_t s2 = nullptr;              // a side branch of the graphs (the CPU member's publish runs there)
+    float* hring = nullptr;                 // the final streams of the prompt's last HR positions (MTP catch-up), slot pos % HR
+    cudaEvent_t evf = nullptr, evj = nullptr;
     int* epoch = nullptr;
     Step* st = nullptr;
     float *res, *xn, *lo_raw, *inj_raw, *lo_raw2, *inj_raw2, *gate, *mixed, *gbuf, *gbuf2, *part, *blk, *emb, *ple_emb;
@@ -233,6 +241,10 @@ struct Card {
     int *slots_b, *nslots_b, *ids_b, *lids_b, *cpu_need_b, *cpu_any, *lcnt, *loff, *list;
     int ld_lo = 0, ld_inj = 1, ld_loc = 0, ld_ba = 0, ld_ch = 0, ld_os = 0, ld_sh = 0, n_g = 0;
     cudaGraphExec_t gb_full = nullptr, gb_nohead = nullptr;
+    // the verify step (speculative decoding): every token's logits; the active experts; the keep count of a rollback
+    float* logits_v = nullptr;
+    int *vact = nullptr, *vnact = nullptr, *keep = nullptr;
+    cudaGraphExec_t gvn[MT_MAX + 1] = {}, groll = nullptr;   // gvn[n]: the verify graph of n rows
 };
 
 // the CPU's experts: rows of each expert it holds copied into memory on the socket that reads them; `parts` 1 (one
@@ -268,6 +280,7 @@ struct Engine {
     std::vector<int> history;   // the tokens of the sequence so far
     int pos = 0;
     long long picks = 0, cpu_picks = 0;   // routed experts used, and how many of them the CPU computed
+    long long own_picks[4] = {};          // routed experts used, by owner (cards, then the CPU)
     const Tensor* tok_embd = nullptr;
     const Tensor* ple_embd = nullptr;
     double load_s = 0;
@@ -285,9 +298,24 @@ struct Engine {
     size_t dbg_w() const { return (size_t) h.HD + 3 * h.E + h.HC; }
     int dbg_layer = std::getenv("AE_DBG_LAYER") ? std::atoi(std::getenv("AE_DBG_LAYER")) : 0;
     long long cpu_b_calls = 0, cpu_b_experts = 0;
+    // the verify step: up to MV tokens a batch (0: none); every token's logits (MV rows of vocab), the keep count
+    int MV = 0;
+    float* logits_v_h = nullptr;
+    int* keep_h = nullptr;
+    int v_nb = 0;   // the tokens of the last verify batch (not yet accepted)
+    int VB = 0;     // the rows of the verify graph being captured (launch sizes; the buffers are MV rows)
+    int HR = 0;     // the h ring's rows (0: none); set before load() by the MTP
+    int h_lo = 0;   // the first position whose final streams are in the h ring (the ring holds h_lo .. pos - 1)
+    double t_launch[4] = {}, t_sync = 0;   // host time in the decode's graph launches (per card) and waits
+    long n_launch = 0;
+    double t_verify[MT_MAX + 1] = {};   // host time of verify(n), by n (the rollback before it included)
+    long n_verify[MT_MAX + 1] = {};
+    std::function<void()> after_cards;   // run once the cards hold everything but the routed experts (the MTP block loads there)
+    bool v_experts_pt = std::getenv("AE_V_EXPERTS") && std::string(std::getenv("AE_V_EXPERTS")) == "pt";
 
     Engine(const Model& model, int ctx) : m(model), h(hp_of(model)) {
         ctx_max = ctx;
+        if (const char* v = std::getenv("AE_VERIFY_MAX")) MV = std::max(0, std::min(MT_MAX, std::atoi(v)));
         if (const char* b = std::getenv("AE_BATCH")) MB = std::max(1, std::min(512, std::atoi(b)));
         max_blocks = (ctx + h.kpool - 1) / h.kpool + 1;
         local_cap = ((max_blocks + C - 1) / C + 1) * h.kpool;
@@ -408,6 +436,9 @@ struct Engine {
         k.dev = c;
         CK(cudaSetDevice(c));
         CK(cudaStreamCreateWithFlags(&k.s, cudaStreamNonBlocking));
+        CK(cudaStreamCreateWithFlags(&k.s2, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&k.evf, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&k.evj, cudaEventDisableTiming));
         k.epoch = dalloc<int>(1);
         k.st = dalloc<Step>(1);
         const int E = h.E, HD = h.HD;
@@ -464,6 +495,7 @@ struct Engine {
     // the prefill's buffers on a card: MB rows of each activation
     void alloc_batch(Card& k) {
         const size_t B = (size_t) MB, E = h.E, HD = h.HD;
+        if (HR > 0) k.hring = dalloc<float>((size_t) HR * HD);
         k.bst = dalloc<uint8_t>(16 + B * sizeof(Step));
         k.b_nb = reinterpret_cast<int*>(k.bst);
         k.b_st = reinterpret_cast<Step*>(reinterpret_cast<uint8_t*>(k.bst) + 16);
@@ -505,6 +537,28 @@ struct Engine {
         k.inj_last = dalloc<float>(64);
         // split-over-columns scratch of the batch GEMM
         if (!g_gpart[k.dev]) { g_gpart_n = (size_t) 4 << 20; g_gpart[k.dev] = dalloc<float>(g_gpart_n); }
+        if (MV > 1) alloc_verify(k);
+    }
+
+    void alloc_verify(Card& k) {
+        const size_t V = (size_t) MV, D = 128;
+        if (MV > MB) { std::fprintf(stderr, "a verify batch of %d is larger than the batch (%d)\n", MV, MB); std::exit(1); }
+        k.logits_v = dalloc<float>(V * (size_t) k.out.rows);
+        k.vact = dalloc<int>(V * h.k); k.vnact = dalloc<int>(1); k.keep = dalloc<int>(1);
+        for (int l = 0; l < h.n_layer; ++l) {
+            LayerC& L = k.L[l];
+            if (!h.attn[l]) {
+                L.snap = dalloc<float>((V - 1) * L.nv_l * D * D);
+                L.ext = dalloc<float>((size_t) (h.conv_k - 1 + MV) * L.ch);
+            } else {
+                L.rsnap = dalloc<__half>((size_t) (h.kpool + MV) * D);
+            }
+            if (l == h.ple_layer) {
+                L.pext = dalloc<float>(V * h.HD);
+                if (MV > (h.ple_k - 1) * h.ngram) { std::fprintf(stderr, "a verify batch of %d is longer than the PLE ring\n", MV); std::exit(1); }
+            }
+        }
+        ensure_mt(k.dev);
     }
 
     void load_gdn(LayerC& L, int l, int c) {
@@ -907,10 +961,15 @@ struct Engine {
         CK(cudaHostAlloc(&ple_h, (size_t) h.E * 4, cudaHostAllocPortable));
         CK(cudaHostAlloc(&logits_h, (size_t) h.vocab * 4, cudaHostAllocPortable));
         CK(cudaHostAlloc(&ids_h, (size_t) h.n_layer * h.k * 4, cudaHostAllocPortable));
+        if (MV > 1) {
+            CK(cudaHostAlloc(&logits_v_h, (size_t) MV * h.vocab * 4, cudaHostAllocPortable));
+            CK(cudaHostAlloc(&keep_h, 4, cudaHostAllocPortable));
+        }
         if (std::getenv("AE_DBG")) CK(cudaHostAlloc(&dbg, ((size_t) h.n_layer * dbg_w() + 28800) * 4, cudaHostAllocPortable));
         std::vector<std::thread> th;
         for (int c = 0; c < C; ++c) th.emplace_back([this, c]() { load_card(c); });
         for (auto& t : th) t.join();
+        if (after_cards) after_cards();
         // the batch's exchange (mapped host memory: every member's slots, two parities) and the CPU's batch input
         {
             const size_t width = std::max<size_t>({(size_t) cards[0].n_g, (size_t) h.HD + h.E, (size_t) h.n_head * (ATT_HD + 2), (size_t) h.E});
@@ -988,6 +1047,11 @@ struct Engine {
                      cpu.parts == 2 ? "both sockets" : "socket 1", counts_any() ? ", placed by the routing profile" : ", no routing profile yet");
         build_segs();
         for (int c = 0; c < C; ++c) { capture(c, true); capture(c, false); capture_batch(c, true); capture_batch(c, false); }
+        if (MV > 1)
+            for (int c = 0; c < C; ++c) {
+                for (VB = 1; VB <= MV; ++VB) capture_verify(c);
+                capture_roll(c);
+            }
     }
     static size_t mem_info(const char* key) {
         std::ifstream f("/proc/meminfo");
@@ -1107,7 +1171,11 @@ struct Engine {
             const float* inj_f = hc_mix(k, L.hcf, k.mixed, k.lo_raw2, k.inj_raw2, pend);
             gemv(L.router, k.mixed, k.rlog, 1, nullptr, 0, 0, k.s);
             k_route<<<1, 256, 0, k.s>>>(k.rlog, h.n_expert, h.k, ids, k.wts, L.place, c, k.lids, k.cpu_need);
-            if (c == 0 && cpu_active) k_publish_ffn<<<1, 256, 0, k.s>>>(k.mixed, ids, k.wts, h.k, E, l, k.epoch, fin, k.cpu_need);
+            const bool side = c == 0 && cpu_active;   // the publish on a side branch, joined before the all-reduce (which moves the epoch on)
+            if (side) {
+                fork_side(k);
+                k_publish_ffn<<<1, 256, 0, k.s2>>>(k.mixed, ids, k.wts, h.k, E, l, k.epoch, fin, k.cpu_need);
+            }
             gemv2(L.shg, L.shu, k.mixed, k.shg_y, k.shu_y, 1, nullptr, 0, k.s);
             gemv(L.shd, k.shg_y, k.ysh, 1, nullptr, 0, 0, k.s, k.shu_y);
             if (L.n_loc > 0) {
@@ -1115,6 +1183,7 @@ struct Engine {
                 gemv(L.ed, k.gy, k.dy, h.k, k.lids, h.ff, E, k.s, k.uy);
             }
             k_moe_sum<<<(E + 255) / 256, 256, 0, k.s>>>(k.dy, k.lids, k.wts, h.k, k.ysh, k.rlog + h.n_expert, E, k.part);
+            if (side) join_side(k);
             ar_fused<<<1, 512, 0, k.s>>>(k.part, sh, c, C, E, k.epoch, k.blk, 0, nullptr, nullptr, 0, cpu_active ? k.cpu_need : nullptr);
             pend = Pend{inj_f, k.blk};
             if (dbg && c == 0) {   // AE_DBG: each layer's streams, pending block and inject of the token, for comparisons
@@ -1308,6 +1377,7 @@ struct Engine {
             arb(k, k.part_b, E, k.blk_b, cpu_active ? k.cpu_any : nullptr);
             pend = PendB{inj_f.inj, inj_f.ld, k.blk_b};
         }
+        if (HR > 0) k_h_ring<<<dim3(HC, MB), 256, 0, k.s>>>(k.res_b, k.blk_b, pend.inj, pend.ld, E, HC, k.b_st, nbp, 0, 0, k.hring, HR);
         if (c == 0) CK(cudaMemcpyAsync(ids_b_h, k.ids_b, (size_t) h.n_layer * MB * K * 4, cudaMemcpyDeviceToHost, k.s));
         if (head) {
             // the last token's streams and pending block into the one-token buffers, then the head as in capture()
@@ -1322,10 +1392,239 @@ struct Engine {
         CK(cudaGraphDestroy(g));
     }
 
+    // ---- the verify step (speculative decoding) ---------------------------------------------------------------------
+    // Up to MV tokens at the next positions in one graph a card: the token graph's kernels and orders (multi-token GEMVs
+    // that give each token the one-token GEMV's bits, the one-token attention's 32 chunks) over the batch's rows, the
+    // head on every row.  Snapshots of the recurrent states and rings let accept() drop the tail.
+    void hc_mix_v(Card& k, HcW& w, float* out, float* lo, float* inj, PendB& pend, PendB& made) {
+        const int E = h.E, HC = h.HC, HD = h.HD;
+        const float inv = 1.f / (float) HC;
+        k_combine_rms<<<dim3(HC, VB), 256, 0, k.s>>>(k.res_b, pend.inj, inv, pend.b, w.norm, k.xn_b, E, h.eps, pend.ld, k.b_nb);
+        pend = PendB{};
+        const int ldl = (int) w.down.rows;
+        gemv_mt_l(w.down, k.xn_b, HD, lo, ldl, k.b_nb, VB, k.s);
+        if (w.sep) gemv_mt_l(w.inject, k.xn_b, HD, inj, (int) w.inject.rows, k.b_nb, VB, k.s);
+        gemv_mt_l(w.up, lo, ldl, k.gate_b, HD, k.b_nb, VB, k.s, nullptr, inv);
+        k_hc_mix<<<dim3((E + 255) / 256, VB), 256, 0, k.s>>>(k.xn_b, k.gate_b, E, HC, inv, out, k.b_nb);
+        made = w.sep ? PendB{inj, (int) w.inject.rows, nullptr} : PendB{lo + h.LR, ldl, nullptr};
+    }
+
+    // the verify graph's exchanges: one kernel each (abv_fused / agv_fused / abv_attn)
+    // a side branch of the graph being captured: fork_side, launches on k.s2, join_side
+    void fork_side(Card& k) { CK(cudaEventRecord(k.evf, k.s)); CK(cudaStreamWaitEvent(k.s2, k.evf, 0)); }
+    void join_side(Card& k) { CK(cudaEventRecord(k.evj, k.s2)); CK(cudaStreamWaitEvent(k.s, k.evj, 0)); }
+    void arv(Card& k, const float* in, int width, float* out, const int* extra) {
+        const int G = (size_t) VB * width <= 8192 ? 1 : 4;
+        abv_fused<<<G, 512, 0, k.s>>>(in, ab, slot_n, k.dev, C, width, k.b_nb, k.epoch_b, out, extra, k.ab_cnt);
+    }
+    void agv(Card& k, float* buf, int ld, const AgSegs& sg) {
+        agv_fused<<<4, 512, 0, k.s>>>(buf, ld, ab, slot_n, k.dev, C, sg, k.b_nb, k.epoch_b, k.ab_cnt);
+    }
+
+    void capture_verify(int c) {
+        Card& k = cards[c];
+        CK(cudaSetDevice(c));
+        const int E = h.E, HC = h.HC, HD = h.HD, K = h.k;
+        const int* nbp = k.b_nb;
+        const Step* st = k.b_st;
+        cudaGraph_t g;
+        CK(cudaStreamBeginCapture(k.s, cudaStreamCaptureModeThreadLocal));
+        CK(cudaMemcpyAsync(k.bst, bst_h, 16 + (size_t) VB * sizeof(Step), cudaMemcpyHostToDevice, k.s));
+        CK(cudaMemcpyAsync(k.emb_b, emb_b_h, (size_t) VB * E * 4, cudaMemcpyHostToDevice, k.s));
+        if (h.ple_layer >= 0) CK(cudaMemcpyAsync(k.ple_emb_b, ple_b_h, (size_t) VB * E * 4, cudaMemcpyHostToDevice, k.s));
+        k_embed<<<dim3((HD + 255) / 256, VB), 256, 0, k.s>>>(k.emb_b, k.res_b, E, HC, nbp);
+        const float inv_hc = 1.f / (float) HC;
+        const int nr = h.n_expert + 1;
+        PendB pend;
+        for (int l = 0; l < h.n_layer; ++l) {
+            LayerC& L = k.L[l];
+            if (l == h.ple_layer) {
+                if (pend.b) k_hc_combine<<<dim3((HD + 255) / 256, VB), 256, 0, k.s>>>(k.res_b, pend.inj, inv_hc, pend.b, E, HC, pend.ld, nbp);
+                pend = PendB{};
+                const int ldp = HD + E;
+                gemv_mt_l(L.pk, k.ple_emb_b, E, k.gbuf2_b + L.r0pk, ldp, nbp, VB, k.s);
+                gemv_mt_l(L.pv, k.ple_emb_b, E, k.gbuf2_b + HD + L.r0pv, ldp, nbp, VB, k.s);
+                agv(k, k.gbuf2_b, ldp, ag_ple);
+                k_ple_gate<<<dim3(HC, VB), 256, 0, k.s>>>(k.gbuf2_b, k.gbuf2_b + HD, k.res_b, L.pn_k, L.pn_q, k.ple_gated_b, E, h.eps, ldp, nbp);
+                k_ple_conv_b<<<HC, 256, 0, k.s>>>(k.ple_gated_b, L.pn_c, L.pconv, L.pconv_f16, L.pring, (h.ple_k - 1) * h.ngram, k.res_b, E, HC,
+                                                  h.ple_k, h.ngram, st, h.eps, nbp, L.pext);
+            }
+            PendB inj_a;
+            hc_mix_v(k, L.hca, k.mixed_b, k.lo_b, k.inj_b, pend, inj_a);
+            if (!h.attn[l]) {
+                const int lq = (int) L.qkvz.rows, lba = (int) L.ba.rows, lo = L.nv_l * h.sd;
+                gemv_mt_l(L.qkvz, k.mixed_b, E, k.loc_b, lq, nbp, VB, k.s);
+                gemv_mt_l(L.ba, k.mixed_b, E, k.bab_b, lba, nbp, VB, k.s);
+                k_gdn_conv_b<<<(L.ch + 255) / 256, 256, 0, k.s>>>(k.loc_b, lq, L.cw, L.ring, k.convout_b, L.ch, h.conv_k, st, nbp, L.ext);
+                k_gdn_prep_b<<<dim3(L.nk_l, VB), 128, 0, k.s>>>(k.convout_b, L.ch, k.bab_b, k.bab_b + L.nv_l, lba, L.dt, L.A, k.qk_b, k.bd_b,
+                                                                L.nk_l, L.nv_l, h.eps, nbp);
+                k_gdn_rec_b<<<dim3(L.nv_l, 8), 256, 0, k.s>>>(k.qk_b, k.convout_b, L.ch, k.bd_b, L.state, k.os_b, L.nk_l, L.nv_l, nbp, L.snap);
+                k_gdn_out_b<<<dim3(L.nv_l, VB), 128, 0, k.s>>>(k.os_b, k.loc_b + L.ch, lq, L.ssm_norm, k.gdn_o_b, L.nv_l, h.eps, nbp);
+                gemv_mt_l(L.ssm_out, k.gdn_o_b, lo, k.part_b, E, nbp, VB, k.s);
+                arv(k, k.part_b, E, k.blk_b, nullptr);
+            } else {
+                const int oq = 0, ok = h.n_head * 2 * h.hd, ov = ok + h.n_kv * h.hd, oiq = ov + h.n_kv * h.hd, oik = oiq + h.n_ih * h.idx_dim;
+                const int n_g = oik + h.idx_dim, SC = h.top_k + 2 * h.kpool;
+                const int nq = h.n_head * h.hd, lpart = kChunks * h.n_head * (ATT_HD + 2), lmine = h.n_head * (ATT_HD + 2);
+                gemv_mt_l(L.aq, k.mixed_b, E, k.gbuf2_b + oq + L.r0q, n_g, nbp, VB, k.s);
+                gemv_mt_l(L.ak, k.mixed_b, E, k.gbuf2_b + ok + L.r0k, n_g, nbp, VB, k.s);
+                gemv_mt_l(L.av, k.mixed_b, E, k.gbuf2_b + ov + L.r0v, n_g, nbp, VB, k.s);
+                gemv_mt_l(L.aiq, k.mixed_b, E, k.gbuf2_b + oiq + L.r0iq, n_g, nbp, VB, k.s);
+                gemv_mt_l(L.aik, k.mixed_b, E, k.gbuf2_b + oik + L.r0ik, n_g, nbp, VB, k.s);
+                agv(k, k.gbuf2_b, n_g, ag_qkv);
+                k_norm_rope<<<dim3(h.n_head, VB), 256, 0, k.s>>>(k.gbuf2_b + oq, 2 * h.hd, k.qn_b, h.hd, L.qn_w, st, 0, h.kpool, h.n_rot, h.theta_scale,
+                                                                 h.eps, n_g, nq, nbp);
+                k_norm_rope<<<dim3(h.n_kv, VB), 256, 0, k.s>>>(k.gbuf2_b + ok, h.hd, k.kn_b, h.hd, L.kn_w, st, 0, h.kpool, h.n_rot, h.theta_scale,
+                                                               h.eps, n_g, h.n_kv * h.hd, nbp);
+                k_kv_write<<<dim3(4, VB), 256, 0, k.s>>>(k.kn_b, k.gbuf2_b + ov, L.K, L.V, st, c, C, h.kpool, h.n_kv * h.hd, h.n_kv * h.hd, n_g, nbp);
+                k_norm_rope<<<dim3(h.n_ih, VB), 128, 0, k.s>>>(k.gbuf2_b + oiq, h.idx_dim, k.iqn_b, h.idx_dim, L.iqn_w, st, 0, h.kpool, h.n_rot,
+                                                               h.theta_scale, h.eps, n_g, h.n_ih * h.idx_dim, nbp);
+                k_idx_pool_b<<<1, 128, 0, k.s>>>(k.gbuf2_b + oik, n_g, L.raw, L.pooled, L.ikn_w, st, h.kpool, h.n_rot, h.theta_scale, h.eps, nbp, L.rsnap);
+                k_idx_score<<<dim3(56, VB), 256, 0, k.s>>>(k.iqn_b, h.n_ih, L.pooled, st, 1.f / sqrtf((float) h.idx_dim), k.scores_b,
+                                                           h.n_ih * h.idx_dim, (size_t) max_blocks, nbp);
+                k_idx_select<<<VB, 1024, 0, k.s>>>(k.scores_b, st, c, C, h.kpool, h.top_k / h.kpool, k.slots_b, k.nslots_b, (size_t) max_blocks, SC, nbp);
+                const int G = h.n_head / h.n_kv;
+                const dim3 grid(kChunks, h.n_kv, VB);
+                const float scale = 1.f / sqrtf((float) h.hd);
+                if (G == 8)
+                    attn_qsa_partial<8, 4><<<grid, 256, 0, k.s>>>(L.K, L.V, k.qn_b, st, c, k.slots_b, k.nslots_b, h.n_kv, scale, k.apart_b, nq, SC,
+                                                                  (size_t) lpart, nbp);
+                else if (G == 12)
+                    attn_qsa_partial<12, 6><<<grid, 256, 0, k.s>>>(L.K, L.V, k.qn_b, st, c, k.slots_b, k.nslots_b, h.n_kv, scale, k.apart_b, nq, SC,
+                                                                   (size_t) lpart, nbp);
+                else { std::fprintf(stderr, "no attention kernel for %d query heads per KV head\n", G); std::exit(1); }
+                attn_reduce_partial<<<dim3(h.n_head, VB), 256, 0, k.s>>>(k.apart_b, kChunks, h.n_head, k.mine_b, (size_t) lpart, (size_t) lmine, nbp);
+                abv_attn<<<4, 256, 0, k.s>>>(ab, slot_n, C, c, h.n_head, L.h0, L.hn, k.mine_b, nbp, k.epoch_b, k.att_b, k.ab_cnt);
+                const int nqo = L.hn * h.hd;
+                k_attn_gate<<<dim3((nqo + 255) / 256, VB), 256, 0, k.s>>>(k.att_b, k.gbuf2_b + oq + (size_t) L.h0 * 2 * h.hd, h.hd, k.gated_b, nqo, n_g, nbp);
+                gemv_mt_l(L.ao, k.gated_b, nqo, k.part_b, E, nbp, VB, k.s);
+                arv(k, k.part_b, E, k.blk_b, nullptr);
+            }
+            pend = PendB{inj_a.inj, inj_a.ld, k.blk_b};
+            // the MoE
+            PendB inj_f;
+            hc_mix_v(k, L.hcf, k.mixed_b, k.lo2_b, k.inj2_b, pend, inj_f);
+            int* ids = k.ids_b + (size_t) l * MB * K;
+            gemv_mt_l(L.router, k.mixed_b, E, k.rlog_b, nr, nbp, VB, k.s);
+            k_route<<<VB, 256, 0, k.s>>>(k.rlog_b, h.n_expert, K, ids, k.wts_b, L.place, c, k.lids_b, k.cpu_need_b, nr, nbp);
+            const bool side = c == 0 && cpu_active;   // the publish on a side branch, joined before the all-reduce
+            if (cpu_active) {
+                k_any<<<1, 256, 0, k.s>>>(k.cpu_need_b, nbp, k.cpu_any);
+                if (side) {
+                    fork_side(k);
+                    k_publish_ffn_b<<<8, 256, 0, k.s2>>>(k.mixed_b, ids, k.wts_b, K, E, finb, k.cpu_any, nbp);
+                    k_publish_ffn_b_go<<<1, 1, 0, k.s2>>>(finb, l, k.epoch_b, k.cpu_any, nbp);
+                }
+            }
+            const int fn = (int) L.shg.rows;
+            gemv_mt_l(L.shg, k.mixed_b, E, k.shg_y_b, fn, nbp, VB, k.s, nullptr, 0.f);
+            gemv_mt_l(L.shu, k.mixed_b, E, k.shu_y_b, fn, nbp, VB, k.s, nullptr, 0.f);
+            gemv_mt_l(L.shd, k.shg_y_b, fn, k.ysh_b, E, nbp, VB, k.s, k.shu_y_b);
+            if (L.n_loc > 0) {
+                if (L.n_loc > 1024) { std::fprintf(stderr, "layer %d: %d experts on card %d (the batch handles 1024)\n", l, L.n_loc, c); std::exit(1); }
+                if (v_experts_pt) {   // the token path's way: every pick a block row, gate and up in one launch
+                    gemv_pt_e(L.eg, &L.eu, k.mixed_b, E, K, nullptr, k.gy_b, k.uy_b, h.ff, k.lids_b, nbp, K, VB * K, k.s);
+                    gemv_pt_e(L.ed, nullptr, k.gy_b, h.ff, 1, k.uy_b, k.dy_b, nullptr, E, k.lids_b, nbp, K, VB * K, k.s);
+                } else {
+                    k_moe_lists_v<<<1, 256, 0, k.s>>>(k.lids_b, K, nbp, L.n_loc, k.lcnt, k.loff, k.list, k.vact, k.vnact);
+                    gemv_mt_grouped(L.eg, k.mixed_b, E, nullptr, k.gy_b, h.ff, k.vact, k.vnact, k.list, k.loff, k.lcnt, K, VB * K, VB, k.s);
+                    gemv_mt_grouped(L.eu, k.mixed_b, E, nullptr, k.uy_b, h.ff, k.vact, k.vnact, k.list, k.loff, k.lcnt, K, VB * K, VB, k.s);
+                    gemv_mt_grouped(L.ed, k.gy_b, h.ff, k.uy_b, k.dy_b, E, k.vact, k.vnact, k.list, k.loff, k.lcnt, 1, VB * K, VB, k.s);
+                }
+            }
+            k_moe_sum<<<dim3((E + 255) / 256, VB), 256, 0, k.s>>>(k.dy_b, k.lids_b, k.wts_b, K, k.ysh_b, k.rlog_b + h.n_expert, E, k.part_b, nr, nbp);
+            if (side) join_side(k);
+            arv(k, k.part_b, E, k.blk_b, cpu_active ? k.cpu_any : nullptr);
+            pend = PendB{inj_f.inj, inj_f.ld, k.blk_b};
+        }
+        if (c == 0) CK(cudaMemcpyAsync(ids_b_h, k.ids_b, (size_t) h.n_layer * MB * K * 4, cudaMemcpyDeviceToHost, k.s));
+        // the head on every row; res_b then holds each token's final streams (the MTP head's input)
+        PendB made;
+        hc_mix_v(k, k.hch, k.mixed_b, k.lo_b, k.inj_b, pend, made);
+        gemv_mt_l(k.out, k.mixed_b, E, k.logits_v, (int) k.out.rows, nbp, VB, k.s);
+        CK(cudaMemcpy2DAsync(logits_v_h + k.r0_out, (size_t) h.vocab * 4, k.logits_v, (size_t) k.out.rows * 4, (size_t) k.out.rows * 4, (size_t) VB,
+                             cudaMemcpyDeviceToHost, k.s));
+        CK(cudaStreamEndCapture(k.s, &g));
+        CK(cudaGraphInstantiate(&k.gvn[VB], g, 0));
+        CK(cudaGraphDestroy(g));
+    }
+
+    // the rollback: the keep count in, then every layer's state and rings put back to the batch's token keep - 1
+    void capture_roll(int c) {
+        Card& k = cards[c];
+        CK(cudaSetDevice(c));
+        cudaGraph_t g;
+        CK(cudaStreamBeginCapture(k.s, cudaStreamCaptureModeThreadLocal));
+        CK(cudaMemcpyAsync(k.keep, keep_h, 4, cudaMemcpyHostToDevice, k.s));
+        for (int l = 0; l < h.n_layer; ++l) {
+            LayerC& L = k.L[l];
+            if (!h.attn[l]) k_roll_gdn<<<56, 256, 0, k.s>>>(L.state, L.snap, (size_t) L.nv_l * 128 * 128, L.ring, L.ext, L.ch, h.conv_k, k.b_st, k.b_nb, k.keep);
+            else k_roll_raw<<<1, 128, 0, k.s>>>(L.raw, L.rsnap, h.kpool, k.b_st, k.b_nb, k.keep);
+            if (l == h.ple_layer) k_roll_ple<<<32, 256, 0, k.s>>>(L.pring, L.pext, (h.ple_k - 1) * h.ngram, h.HD, k.b_st, k.b_nb, k.keep);
+        }
+        CK(cudaStreamEndCapture(k.s, &g));
+        CK(cudaGraphInstantiate(&k.groll, g, 0));
+        CK(cudaGraphDestroy(g));
+    }
+
+    // tokens toks[0 .. n) at the next positions as one verify batch: every token's logits to logits_v_h + t * vocab.
+    // pos does not move until accept().
+    void verify(const int* toks, int n) {
+        if (n < 1 || n > MV) { std::fprintf(stderr, "verify: %d tokens (at most %d)\n", n, MV); std::exit(1); }
+        if (pos + n > ctx_max) { std::fprintf(stderr, "context full (%d)\n", ctx_max); std::exit(1); }
+        *reinterpret_cast<int*>(bst_h) = n;
+        Step* sts = reinterpret_cast<Step*>(bst_h + 16);
+        history.resize(pos);
+        for (int t = 0; t < n; ++t) {
+            const int p = pos + t;
+            history.push_back(toks[t]);
+            sts[t] = make_step(p);
+            dequant_row(*tok_embd, toks[t], emb_b_h + (size_t) t * h.E);
+            if (h.ple_layer >= 0) ple_rows(toks[t], p, ple_b_h + (size_t) t * h.E);
+        }
+        const double tv = now_ms();
+        for (int c = 0; c < C; ++c) {
+            const double t0 = now_ms();
+            CK(cudaSetDevice(c));
+            CK(cudaGraphLaunch(cards[c].gvn[n], cards[c].s));
+            t_launch[c] += now_ms() - t0;
+        }
+        ++n_launch;
+        const double t1 = now_ms();
+        for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(cards[c].s)); }
+        t_sync += now_ms() - t1;
+        t_verify[n] += now_ms() - tv;
+        ++n_verify[n];
+        v_nb = n;
+    }
+    // the first n_keep tokens of the last verify batch stay: pos moves on by n_keep, the states roll back when fewer
+    // than all stay (the rollback runs on the cards' streams; the next graph there follows it)
+    void accept(int n_keep) {
+        if (n_keep < 1 || n_keep > v_nb) { std::fprintf(stderr, "accept: %d of %d\n", n_keep, v_nb); std::exit(1); }
+        for (int l = 0; l < h.n_layer; ++l)
+            for (int t = 0; t < n_keep; ++t)
+                for (int j = 0; j < h.k; ++j) {
+                    const int e = ids_b_h[((size_t) l * MB + t) * h.k + j];
+                    if (e < 0 || e >= h.n_expert) continue;
+                    ++counts[l][e];
+                    ++picks;
+                    cpu_picks += owner[l][e] == 3;
+                    ++own_picks[owner[l][e]];
+                }
+        if (n_keep < v_nb) {
+            *keep_h = n_keep;
+            for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaGraphLaunch(cards[c].groll, cards[c].s)); }
+        }
+        pos += n_keep;
+        history.resize(pos);
+        v_nb = 0;
+    }
+
     // the prompt's tokens from the next position on, a batch of up to MB at a time; logits of the last token to
     // logits_h when want_logits
     void prefill(const std::vector<int>& toks, bool want_logits) {
         const double t_start = now_ms();
+        const int p_start = pos;
         size_t i = 0;
         while (i < toks.size()) {
             const int nb = (int) std::min<size_t>((size_t) MB, toks.size() - i);
@@ -1354,6 +1653,7 @@ struct Engine {
                         ++counts[l][e];
                         ++picks;
                         cpu_picks += owner[l][e] == 3;
+                        ++own_picks[owner[l][e]];
                     }
             pos += nb;
             i += nb;
@@ -1361,6 +1661,7 @@ struct Engine {
             if (toks.size() >= 32768 && (i / MB) % std::max(1, 16384 / MB) == 0 && i < toks.size())
                 std::fprintf(stderr, "prefill: %zu of %zu tokens, %.0f s\n", i, toks.size(), (now_ms() - t_start) / 1000.0);
         }
+        h_lo = std::max(p_start, pos - HR);
     }
 
     // ---- a token -----------------------------------------------------------------------------------------------------
@@ -1408,8 +1709,16 @@ struct Engine {
         history.resize(pos);
         history.push_back(tok);
         set_inputs(tok);
-        for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaGraphLaunch(want_logits ? cards[c].g_full : cards[c].g_nohead, cards[c].s)); }
+        for (int c = 0; c < C; ++c) {
+            const double t0 = now_ms();
+            CK(cudaSetDevice(c));
+            CK(cudaGraphLaunch(want_logits ? cards[c].g_full : cards[c].g_nohead, cards[c].s));
+            t_launch[c] += now_ms() - t0;
+        }
+        ++n_launch;
+        const double t1 = now_ms();
         for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(cards[c].s)); }
+        t_sync += now_ms() - t1;
         for (int l = 0; l < h.n_layer; ++l)
             for (int j = 0; j < h.k; ++j) {
                 const int e = ids_h[l * h.k + j];
@@ -1417,6 +1726,7 @@ struct Engine {
                 ++counts[l][e];
                 ++picks;
                 cpu_picks += owner[l][e] == 3;
+                    ++own_picks[owner[l][e]];
             }
         ++pos;
     }
@@ -1441,14 +1751,11 @@ struct Sampler {
     float temp = 0.f, top_p = 0.95f;
     int top_k = 20;
     std::mt19937_64 rng{42};
-    int operator()(const float* logits, int n) {
-        int best = 0;
-        for (int i = 1; i < n; ++i) if (logits[i] > logits[best]) best = i;
-        if (temp <= 0.f) return best;
-        // the top k in one pass: a min-heap of k (the smallest kept on top)
+    // the tokens that can be drawn (top k, then top p) and their weights (unnormalised), most likely first
+    void cands(const float* logits, int n, std::vector<std::pair<float, int>>& c, std::vector<double>& p) {
         const int kk = top_k > 0 ? std::min(top_k, n) : n;
         auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; };
-        std::vector<std::pair<float, int>> c;
+        c.clear();
         c.reserve(kk);
         for (int i = 0; i < n; ++i) {
             if ((int) c.size() < kk) { c.push_back({logits[i], i}); std::push_heap(c.begin(), c.end(), cmp); }
@@ -1457,16 +1764,56 @@ struct Sampler {
         std::sort(c.begin(), c.end(), cmp);
         const float mx = c[0].first;
         double sum = 0;
-        std::vector<double> p(kk);
+        p.assign(kk, 0.0);
         for (int i = 0; i < kk; ++i) { p[i] = std::exp((c[i].first - mx) / temp); sum += p[i]; }
         double acc = 0;
         int keep = kk;
         for (int i = 0; i < kk; ++i) { acc += p[i] / sum; if (acc >= top_p) { keep = i + 1; break; } }
+        c.resize(keep);
+        p.resize(keep);
+    }
+    int draw(const std::vector<std::pair<float, int>>& c, const std::vector<double>& p) {
         double s2 = 0;
-        for (int i = 0; i < keep; ++i) s2 += p[i];
+        for (double v : p) s2 += v;
         double r = std::uniform_real_distribution<double>(0, s2)(rng);
-        for (int i = 0; i < keep; ++i) { r -= p[i]; if (r <= 0) return c[i].second; }
-        return c[keep - 1].second;
+        for (size_t i = 0; i < p.size(); ++i) { if (p[i] <= 0) continue; r -= p[i]; if (r <= 0) return c[i].second; }
+        for (size_t i = p.size(); i-- > 0;) if (p[i] > 0) return c[i].second;
+        return c[0].second;
+    }
+    int operator()(const float* logits, int n) {
+        int best = 0;
+        for (int i = 1; i < n; ++i) if (logits[i] > logits[best]) best = i;
+        if (temp <= 0.f) return best;
+        std::vector<std::pair<float, int>> c;
+        std::vector<double> p;
+        cands(logits, n, c, p);
+        return draw(c, p);
+    }
+    // speculative decoding with a draft that is the draft model's most likely token (draft < 0: none): greedy, the
+    // draft stays when it is the most likely token; sampling, it stays with the probability the distribution gives it,
+    // else the token is drawn from the distribution without it (so the tokens are drawn as without drafts)
+    int spec(const float* logits, int n, int draft, bool& ok) {
+        ok = false;
+        if (temp <= 0.f) {
+            int best = 0;
+            for (int i = 1; i < n; ++i) if (logits[i] > logits[best]) best = i;
+            ok = draft >= 0 && best == draft;
+            return best;
+        }
+        std::vector<std::pair<float, int>> c;
+        std::vector<double> p;
+        cands(logits, n, c, p);
+        if (draft >= 0) {
+            double s2 = 0;
+            for (double v : p) s2 += v;
+            for (size_t i = 0; i < c.size(); ++i)
+                if (c[i].second == draft) {
+                    if (std::uniform_real_distribution<double>(0, 1)(rng) < p[i] / s2) { ok = true; return draft; }
+                    p[i] = 0;
+                    break;
+                }
+        }
+        return draw(c, p);
     }
 };
 

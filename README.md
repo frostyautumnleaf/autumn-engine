@@ -16,15 +16,26 @@ It runs Swift-Qwen4-35B-A3B Q8 and Qwen3.8-Flash-Next Q6 end to end: tokenizer, 
 | Expert placement by a routing profile (counted while running, saved per model) | done |
 | Greedy and temperature / top-k / top-p sampling | done |
 | Prefill | **layer-split** (prompts of 1,536 tokens or more): whole layers per card on the tensor cores, chunks of 4,096 tokens passed from card to card; **3,984 tok/s on a 44,775-token prompt, 3,471 tok/s on 245,819 tokens**, 2.2x to 7.7x the speed Strata measured on the same prompts (below). Shorter prompts: batches of 128 tokens through the decode's layout (`--no-batch`: token by token) |
-| MTP head / speculative decoding | not written |
+| MTP head / speculative decoding | **done**: the model's own MTP block (`--mtp model`) or an MTP file (`--mtp FILE`), drafts verified in one batch over the cards; greedy output byte-identical to plain decoding; **118 to 121 tok/s** on Swift (plain 74), Strata's own MTP 74 to 90 (below) |
 | Server (HTTP / OpenAI API) | not written: `run` is a command-line generator |
 
 ## Speed
 
 End to end on the remote PC (prompt in, text out, sampling on the host included), Swift-Qwen4-35B-A3B Q8,
-fresh prompts, 200 tokens, temperature 0:
+fresh prompts, temperature 0. Strata measured three ways on the same PC (2026-12-23, its `eval time` lines, 500-token
+answers, four prompts):
 
-| context allocated | position | decode | routed experts from the CPU | vs Strata's 38 tok/s |
+| Strata setting | decode |
+|---|---|
+| Natter's run file (Loop adapter on, thinking on: layers 12-27 run twice a token) | 35.5, 40.2, 39.6 tok/s |
+| single pass (thinking off, no drafting) | 63.6, 64.8, 64.2, 65.0 tok/s |
+| single pass with its MTP drafter (`qwen4_mtp` pack, 3 drafts) | 89.5, 82.3, 73.5, 79.3 tok/s (88, 79, 60, 68% accepted) |
+
+This engine with MTP drafting (`--mtp model --draft 3 --draft-min-p 0.3`, below): **121.3 tok/s** on the CSV prompt
+(Strata with MTP: 89.5 on the same prompt, 1.36x; Strata single pass: 63.6, 1.9x; Natter's setting: 3x). Plain
+decoding, one token a step:
+
+| context allocated | position | decode | routed experts from the CPU | vs Strata's 38 tok/s (Loop on) |
 |---|---|---|---|---|
 | 4,096 | short prompt | **73.9, 75.7, 77.2, 77.2 tok/s** | 1.1 to 3.6% | **1.9x to 2.0x** |
 | 262,144 | short prompt | 66.5 tok/s | 7.0% | 1.75x |
@@ -68,6 +79,56 @@ Loading reads the 173 GB file from the SSD every time (5.5 to 6.5 minutes): it d
 the copies.
 That model is bound by the RAM bandwidth of the two sockets (the CPU reads an expert in about 137 us). No Strata
 figure was measured for it.
+
+## Speculative decoding with the MTP block
+
+`--mtp model` uses the MTP (next-token) block stored in the model's own file (Swift: `blk.40`, BF16, its experts
+turned into Q8_0 at load); `--mtp FILE` reads it from an MTP file (the Qwen4 `mtp-Qwen4-35B-A3B-Q8_0.gguf`, whose
+output head and embedding are byte-identical to Swift's; Qwen3.8's `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, which
+shares the model's). `--draft D` (default 3) drafts a round at most, `--draft-min-p P` stops a round's drafts at the
+first one the head gives less than P (0.3 is best measured).
+
+How a round runs:
+
+1. **Verify.** The token and its D drafts go through the model in one graph a card (`verify`): the token path's
+   kernels over D+1 rows, the multi-token GEMVs giving every row the one-token GEMV's exact bits (swizzled shared
+   memory, R weight rows a warp), the attention's 32 chunks, the head on every row. One graph is captured for every row
+   count, so a short round does not pay for the longest. Before each row the DeltaNet states, conv rings, indexer ring
+   and PLE ring are snapshotted, so rejected rows are rolled back on the cards (`accept`).
+2. **Accept.** Greedy: a draft stays while it is the model's own top token. With `--temp`, a draft d stays with the
+   probability the model's distribution (after top-k / top-p) gives it, else the token is drawn from that
+   distribution without d: the tokens come out distributed as without drafting.
+3. **Draft.** The MTP block catches up on the kept tokens and drafts the first new token in one run of n_acc+1 rows
+   (each row: the token's embedding and the trunk's final streams of the position before, `eh_proj`, a hyper-connected
+   attention + MoE layer, its own head mixer), then chains D-1 one-row runs on its own output streams. The block is
+   split over the cards like a trunk layer (query heads, output columns, shared-expert rows and routed experts a third
+   each, two all-reduces a run); its attention is dense over a ring of the last 2,048 positions (`AE_MTP_WINDOW`); its
+   head is the model's head over the first 65,536 token ids (`AE_MTP_VOCAB`, a third on each card), which drafted
+   exactly the same tokens as the full head on the test prompt at 0.81 instead of 1.22 ms a run.
+4. **Prompt catch-up.** After a prefill the block runs over the prompt's last 256 positions (`AE_MTP_CATCHUP`), from
+   the trunk's final streams the prefill leaves in a ring: 11 ms after a 43-token prompt, 64 ms after 4,433 tokens.
+
+Measured on the remote PC (Swift Q8, 160 or 300 tokens, temperature 0; every run's text byte-identical to plain
+decoding):
+
+| prompt | plain | MTP, `--draft 3 --draft-min-p 0.3` | drafts accepted | tokens a round |
+|---|---|---|---|---|
+| CSV function (43 tokens) | 74.0 tok/s | **121.3 tok/s** (model's block) | 81.2% | 3.38 |
+| CSV function, the external Qwen4 MTP file | | 106.5 tok/s (before the catch-up) | 76.1% | 3.12 |
+| 4,433-token code prompt (comment a function) | 70.1 tok/s | **104.8 tok/s** (58.4% and 92.8 tok/s without the catch-up) | 65.3% | 2.85 |
+
+Drafts a round (no gate): D=1 100.0, D=2 106.2, D=3 111.7, D=4 103.4, D=5 98.4 tok/s; with the gate D=3 p=0.3 is best.
+A verify of n rows costs 14.1 / 19.4 / 22.0 / 24.5 / 31.3 / 34.4 / 44.1 ms for n = 1..7 (one token step: 13.5 ms), a
+draft run 0.8 ms. Qwen3.8 Q6 with its MTP file: 24.6 tok/s against 20.6 plain (82.5% accepted, text identical); its
+verify is bound by the CPU's experts (73% of the picks; a 4-row verify takes 136 ms), and the block's 2.8 GiB on the
+cards leaves 830 fewer trunk experts there.
+
+Why more rows cost what they cost: each exchange segment's card work grows from about 123 us (1 row) to 213 us (4
+rows) while waiting at the exchanges grows only from about 17 to 34 us (`AE_STAMP=1` timestamps every exchange on
+every card; `cmp/stpos.py` breaks it down by position). The decode is bound by per-kernel latency (about 1,000
+kernels and 101 exchanges a token; each card does 12.3 to 13.4 ms of kernel work a token where reading the weights
+needs about 3.3 ms), not by the weights' bytes: fusing kernels is what would speed up both plain decoding and
+verification.
 
 ## Quality: checked against llama.cpp
 
@@ -170,6 +231,7 @@ an hour (a cold Swift load took 20 minutes), then recovered.
     make                                   # nvcc from /usr/local/cuda-13.5, sm_86 only
     ./autumn-engine run <model.gguf> -p "Why is the sky blue?"           # chat format of the model, greedy
     ./autumn-engine run <model.gguf> -f prompt.txt -n 500 -c 262144 --effort high --temp 0.7 --top-k 40 --top-p 0.95
+    ./autumn-engine run <model.gguf> -p "..." --mtp model --draft 3 --draft-min-p 0.3   # MTP drafting (or --mtp mtp-file.gguf)
     ./autumn-engine tokenize <model.gguf> "some text"                   # or -f FILE
 
 `run` options: `-p TEXT` / `-f FILE` the user turn; `--raw` the text as it is, no chat format; `-n N` tokens to
@@ -178,7 +240,9 @@ closes the think block; Qwen3.8: `off` an empty think block, anything else think
 `--top-p`, `--seed`; `--top N` print the top N candidates each step; `--ids "1 2 3"` give the prompt as token ids;
 `--force "4 5 6"` feed these tokens instead of sampling; `--dump FILE` each step's top 8 as JSON lines; `--profile
 FILE` start from a Strata routing profile (STRP) when the engine has none of its own yet; `--no-batch` (or
-`AE_NO_BATCH=1`) prefill token by token instead of in batches.
+`AE_NO_BATCH=1`) prefill token by token instead of in batches; `--mtp model|FILE`, `--draft D`, `--draft-min-p P`
+speculative decoding with the MTP block (above); `--spec D --oracle FILE` (testing) verify D drafts a round taken from a
+file of token ids (a plain run's output), `--oracle-err p` corrupting a share p of them.
 
 The routing profile (how often each expert was picked) is kept in `~/.cache/autumn-engine/<model>.experts` and
 updated at every exit; the next start puts the most-used experts on the cards. Give the first shard of a split model;
@@ -188,7 +252,12 @@ Switches for measuring: `AE_SKIP_CPU=1` (the CPU's experts left out: timing only
 `AE_START_POS=n` (timing only, as above), `AE_VRAM_MARGIN_MIB` (VRAM each card keeps free, default 600),
 `AE_CARD_WEIGHTS=a,b,c` (relative speed of the cards for the expert placement), `AE_RAM_RESERVE_GIB`, `AE_LEAN=1`,
 `AE_CPU_THREADS`, `AE_BATCH` (prefill batch, default 128, 1 to 512), `AE_GG_NT` (tokens a pass in the batch's expert
-kernel: 4, 8 or 16; default 4).
+kernel: 4, 8 or 16; default 4). Speculative decoding: `AE_MTP_WINDOW` (the MTP attention's positions, default 2,048),
+`AE_MTP_VOCAB` (the draft head's ids, default 65,536; 0 all), `AE_MTP_CATCHUP` (prompt positions, default 256),
+`AE_SPEC_D` (drafts a round, forced: timing), `AE_V_EXPERTS=pt` (the verify's experts one block row a pick),
+`AE_MT_R` (weight rows a warp in the multi-token GEMV: 1, 2, 4), `AE_STAMP=1` (every exchange timestamped on every card,
+a report at the end; `AE_STAMP_DUMP=FILE` the raw stamps). Commands `xbench <model>` (the verify's exchanges) and
+`mtbench <model> [layer]` (one-token vs multi-token GEMVs on a layer's real weights, checked bit for bit).
 
 The layer-split prefill: `AE_LP=0` (off: every prompt batched), `AE_LP_MIN` (shortest prompt it takes, default 1,536),
 `AE_LP_CHUNK` (tokens a chunk, default 4,096), `AE_LP_SUB` (tokens a pass inside a chunk, default 4,096), `AE_LP_V`

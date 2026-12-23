@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -314,6 +315,163 @@ static void gemv2(const DevMat& m, const DevMat& v, const float* x, float* ya, f
         case W_Q6K: gemv<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, 0, ya, y_stride, R, Cc, B, rpw, nullptr, v.w, v.d, yb); break;
     }
 }
+// ---- the multi-token GEMV (the verify step): the first *nbp tokens (at most maxb), each weight read once, every token
+// the bits the one-token gemv() gives it (the same choice of the split over columns, the same splits)
+static float* g_mt_part[8] = {};
+static unsigned* g_mt_cnt[8] = {};
+static int g_mt_r = std::getenv("AE_MT_R") ? std::atoi(std::getenv("AE_MT_R")) : 2;   // rows a warp takes at once
+template <int T, int R>
+static void mt_attr() {
+    const int big = 96 << 10;
+    CK(cudaFuncSetAttribute(gemv_mt<T, R>, cudaFuncAttributeMaxDynamicSharedMemorySize, big));
+    CK(cudaFuncSetAttribute(gemv_mt_splitk<T, R>, cudaFuncAttributeMaxDynamicSharedMemorySize, big));
+    CK(cudaFuncSetAttribute(gemv_mt_g<T, R>, cudaFuncAttributeMaxDynamicSharedMemorySize, big));
+}
+template <int R>
+static void mt_attr_all() { mt_attr<W_F32, R>(); mt_attr<W_BF16, R>(); mt_attr<W_Q8, R>(); mt_attr<W_Q6K, R>(); }
+static void ensure_mt(int dev) {
+    if (g_mt_part[dev]) return;
+    CK(cudaSetDevice(dev));
+    CK(cudaMalloc(&g_mt_part[dev], (size_t) MT_MAX << 22));
+    CK(cudaMalloc(&g_mt_cnt[dev], 4 * MT_MAX));
+    CK(cudaMemset(g_mt_cnt[dev], 0, 4 * MT_MAX));
+    mt_attr_all<1>(); mt_attr_all<2>(); mt_attr_all<4>();
+}
+static int mt_stride_of(int type, int cols) {
+    switch (type) {
+        case W_Q8: return mt_stride<W_Q8>(cols);
+        case W_F32: return mt_stride<W_F32>(cols);
+        default: return mt_stride<W_BF16>(cols);
+    }
+}
+static void mt_smem_check(const DevMat& m, size_t smem) {
+    if (smem > (96u << 10)) { std::fprintf(stderr, "gemv_mt %s: %zu bytes of inputs do not fit\n", m.name.c_str(), smem); std::exit(1); }
+}
+static void gemv_pt_l(const DevMat& m, const float* x, int x_ld, float* y, int y_ld, const int* nbp, int maxb, cudaStream_t s, const float* x2 = nullptr,
+                      float xsilu = 0.f);
+template <int R>
+static void gemv_mt_r(const DevMat& m, const float* x, int x_ld, float* y, int y_ld, const int* nbp, int maxb, cudaStream_t s, const float* x2, float xsilu) {
+    const int64_t row_blocks = (m.rows + GEMV_WARPS - 1) / GEMV_WARPS;
+    const int Rw = (int) m.rows, Cc = (int) m.cols, B = (int) m.row_bytes;
+    if (!g_no_splitk && !x2 && xsilu == 0.f && m.cols >= 1024 && m.cols % 256 == 0 && row_blocks < 56 && (row_blocks < 16 || m.cols >= 4096) &&
+        g_part[m.dev]) {
+        int S = (int) std::min<int64_t>(32, (112 + row_blocks - 1) / row_blocks);
+        int clen = (int) ((m.cols / S + 255) / 256 * 256);
+        S = (int) ((m.cols + clen - 1) / clen);
+        if (S > 1 && (size_t) S * m.rows <= ((size_t) 1 << 20)) {
+            // the splits as the one-token GEMV makes them; the rows of a block are ours to choose
+            const int rpw = R;
+            const int per_block = GEMV_WARPS * rpw;
+            dim3 grid((unsigned) ((m.rows + per_block - 1) / per_block), (unsigned) S);
+            const size_t smem = (size_t) maxb * mt_stride_of(m.type, clen) * 4;
+            if (smem > (96u << 10)) { gemv_pt_l(m, x, x_ld, y, y_ld, nbp, maxb, s); return; }
+            float* P = g_mt_part[m.dev]; unsigned* N = g_mt_cnt[m.dev];
+            switch (m.type) {
+                case W_F32: gemv_mt_splitk<W_F32, R><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, x_ld, y, y_ld, Rw, Cc, B, clen, rpw, P, N, nbp); break;
+                case W_BF16: gemv_mt_splitk<W_BF16, R><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, x_ld, y, y_ld, Rw, Cc, B, clen, rpw, P, N, nbp); break;
+                case W_Q8: gemv_mt_splitk<W_Q8, R><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, x_ld, y, y_ld, Rw, Cc, B, clen, rpw, P, N, nbp); break;
+                case W_Q6K: gemv_mt_splitk<W_Q6K, R><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, x_ld, y, y_ld, Rw, Cc, B, clen, rpw, P, N, nbp); break;
+            }
+            return;
+        }
+    }
+    int rpw = R;
+    while (rpw < 8 && (m.rows + GEMV_WARPS * rpw * 2 - 1) / (GEMV_WARPS * rpw * 2) >= 168) rpw *= 2;
+    const int per_block = GEMV_WARPS * rpw;
+    const dim3 grid((unsigned) ((m.rows + per_block - 1) / per_block));
+    const size_t smem = (size_t) maxb * mt_stride_of(m.type, Cc) * 4;
+    if (smem > (96u << 10)) { gemv_pt_l(m, x, x_ld, y, y_ld, nbp, maxb, s, x2, xsilu); return; }
+    switch (m.type) {
+        case W_F32: gemv_mt<W_F32, R><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, x_ld, x2, xsilu, y, y_ld, Rw, Cc, B, rpw, nbp); break;
+        case W_BF16: gemv_mt<W_BF16, R><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, x_ld, x2, xsilu, y, y_ld, Rw, Cc, B, rpw, nbp); break;
+        case W_Q8: gemv_mt<W_Q8, R><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, x_ld, x2, xsilu, y, y_ld, Rw, Cc, B, rpw, nbp); break;
+        case W_Q6K: gemv_mt<W_Q6K, R><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, x_ld, x2, xsilu, y, y_ld, Rw, Cc, B, rpw, nbp); break;
+    }
+}
+static void gemv_mt_l(const DevMat& m, const float* x, int x_ld, float* y, int y_ld, const int* nbp, int maxb, cudaStream_t s, const float* x2 = nullptr,
+                      float xsilu = 0.f) {
+    if (g_mt_r >= 4) gemv_mt_r<4>(m, x, x_ld, y, y_ld, nbp, maxb, s, x2, xsilu);
+    else if (g_mt_r == 2) gemv_mt_r<2>(m, x, x_ld, y, y_ld, nbp, maxb, s, x2, xsilu);
+    else gemv_mt_r<1>(m, x, x_ld, y, y_ld, nbp, maxb, s, x2, xsilu);
+}
+// grouped experts for the verify step: up to max_act active experts (act / n_act), see gemv_mt_g
+template <int R>
+static void gemv_mt_grouped_r(const DevMat& m, const float* x, int x_ld, const float* x2, float* y, int y_ld, const int* act, const int* n_act,
+                              const int* list, const int* loff, const int* lcnt, int xdiv, int max_act, int maxb, cudaStream_t s) {
+    const int Rw = (int) m.rows, Cc = (int) m.cols, B = (int) m.row_bytes;
+    const int rpw = R;
+    const dim3 grid((unsigned) ((m.rows + GEMV_WARPS * rpw - 1) / (GEMV_WARPS * rpw)), (unsigned) max_act);
+    const size_t smem = (size_t) maxb * mt_stride_of(m.type, Cc) * 4;
+    mt_smem_check(m, smem);
+    switch (m.type) {
+        case W_F32: gemv_mt_g<W_F32, R><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, x, x_ld, x2, y, y_ld, Rw, Cc, B, rpw, act, n_act, list, loff, lcnt, xdiv); break;
+        case W_BF16: gemv_mt_g<W_BF16, R><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, x, x_ld, x2, y, y_ld, Rw, Cc, B, rpw, act, n_act, list, loff, lcnt, xdiv); break;
+        case W_Q8: gemv_mt_g<W_Q8, R><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, x, x_ld, x2, y, y_ld, Rw, Cc, B, rpw, act, n_act, list, loff, lcnt, xdiv); break;
+        case W_Q6K: gemv_mt_g<W_Q6K, R><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, x, x_ld, x2, y, y_ld, Rw, Cc, B, rpw, act, n_act, list, loff, lcnt, xdiv); break;
+    }
+}
+// the one-token kernels, the tokens side by side (gemv_pt / gemv_splitk_pt): the same split choice as gemv()
+static void gemv_pt_l(const DevMat& m, const float* x, int x_ld, float* y, int y_ld, const int* nbp, int maxb, cudaStream_t s, const float* x2,
+                      float xsilu) {
+    const int64_t row_blocks = (m.rows + GEMV_WARPS - 1) / GEMV_WARPS;
+    const int R = (int) m.rows, Cc = (int) m.cols, B = (int) m.row_bytes;
+    if (!g_no_splitk && !x2 && xsilu == 0.f && m.cols >= 1024 && m.cols % 256 == 0 && row_blocks < 56 && (row_blocks < 16 || m.cols >= 4096) &&
+        g_part[m.dev]) {
+        int S = (int) std::min<int64_t>(32, (112 + row_blocks - 1) / row_blocks);
+        int clen = (int) ((m.cols / S + 255) / 256 * 256);
+        S = (int) ((m.cols + clen - 1) / clen);
+        if (S > 1 && (size_t) S * m.rows <= ((size_t) 1 << 20)) {
+            dim3 grid((unsigned) row_blocks, (unsigned) S, (unsigned) maxb);
+            const size_t smem = (size_t) clen * 4;
+            float* P = g_mt_part[m.dev]; unsigned* N = g_mt_cnt[m.dev];
+            switch (m.type) {
+                case W_F32: gemv_splitk_pt<W_F32><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, x_ld, y, y_ld, R, Cc, B, clen, P, N, nbp); break;
+                case W_BF16: gemv_splitk_pt<W_BF16><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, x_ld, y, y_ld, R, Cc, B, clen, P, N, nbp); break;
+                case W_Q8: gemv_splitk_pt<W_Q8><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, x_ld, y, y_ld, R, Cc, B, clen, P, N, nbp); break;
+                case W_Q6K: gemv_splitk_pt<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, x, x_ld, y, y_ld, R, Cc, B, clen, P, N, nbp); break;
+            }
+            return;
+        }
+    }
+    int rpw = 1;
+    while (rpw < 8 && (m.rows + GEMV_WARPS * rpw * 2 - 1) / (GEMV_WARPS * rpw * 2) * maxb >= 168) rpw *= 2;
+    const int per_block = GEMV_WARPS * rpw;
+    dim3 grid((unsigned) ((m.rows + per_block - 1) / per_block), (unsigned) maxb);
+    const size_t smem = (size_t) m.cols * 4;
+    switch (m.type) {
+        case W_F32: gemv_pt<W_F32><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, 0, 0, nullptr, x, x_ld, 1, y, y_ld, R, Cc, B, rpw, x2, xsilu, nbp, 1); break;
+        case W_BF16: gemv_pt<W_BF16><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, 0, 0, nullptr, x, x_ld, 1, y, y_ld, R, Cc, B, rpw, x2, xsilu, nbp, 1); break;
+        case W_Q8: gemv_pt<W_Q8><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, 0, 0, nullptr, x, x_ld, 1, y, y_ld, R, Cc, B, rpw, x2, xsilu, nbp, 1); break;
+        case W_Q6K: gemv_pt<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, 0, 0, nullptr, x, x_ld, 1, y, y_ld, R, Cc, B, rpw, x2, xsilu, nbp, 1); break;
+    }
+}
+// experts, the token path's way over a verify batch: item p = t * K + j (< *nbp * K) runs matrix ids[p] on input row
+// p / xdiv (x2 row p), output row p; with v: the second matrix in the same launch (gate and up)
+static void gemv_pt_e(const DevMat& m, const DevMat* v, const float* x, int x_stride, int xdiv, const float* x2, float* ya, float* yb, int y_stride,
+                      const int* ids, const int* nbp, int K, int max_items, cudaStream_t s) {
+    const int mul = v ? 2 : 1;
+    int rpw = 1;
+    while (rpw < 8 && (m.rows + GEMV_WARPS * rpw * 2 - 1) / (GEMV_WARPS * rpw * 2) * max_items * mul >= 168 * 4) rpw *= 2;
+    const int per_block = GEMV_WARPS * rpw;
+    dim3 grid((unsigned) ((m.rows + per_block - 1) / per_block), (unsigned) (mul * max_items));
+    const size_t smem = (size_t) m.cols * 4;
+    const int R = (int) m.rows, Cc = (int) m.cols, B = (int) m.row_bytes;
+    const uint8_t* vw = v ? v->w : nullptr; const __half* vd = v ? v->d : nullptr;
+    switch (m.type) {
+        case W_F32: gemv_pt<W_F32><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, xdiv, ya, y_stride, R, Cc, B, rpw, x2, 0.f, nbp, K, vw, vd, yb); break;
+        case W_BF16: gemv_pt<W_BF16><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, xdiv, ya, y_stride, R, Cc, B, rpw, x2, 0.f, nbp, K, vw, vd, yb); break;
+        case W_Q8: gemv_pt<W_Q8><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, xdiv, ya, y_stride, R, Cc, B, rpw, x2, 0.f, nbp, K, vw, vd, yb); break;
+        case W_Q6K: gemv_pt<W_Q6K><<<grid, GEMV_WARPS * 32, smem, s>>>(m.w, m.d, m.w_stride, m.d_stride, ids, x, x_stride, xdiv, ya, y_stride, R, Cc, B, rpw, x2, 0.f, nbp, K, vw, vd, yb); break;
+    }
+}
+static int g_mt_gr = std::getenv("AE_MT_GR") ? std::atoi(std::getenv("AE_MT_GR")) : 1;
+static void gemv_mt_grouped(const DevMat& m, const float* x, int x_ld, const float* x2, float* y, int y_ld, const int* act, const int* n_act,
+                            const int* list, const int* loff, const int* lcnt, int xdiv, int max_act, int maxb, cudaStream_t s) {
+    if (g_mt_gr >= 4) gemv_mt_grouped_r<4>(m, x, x_ld, x2, y, y_ld, act, n_act, list, loff, lcnt, xdiv, max_act, maxb, s);
+    else if (g_mt_gr == 2) gemv_mt_grouped_r<2>(m, x, x_ld, x2, y, y_ld, act, n_act, list, loff, lcnt, xdiv, max_act, maxb, s);
+    else gemv_mt_grouped_r<1>(m, x, x_ld, x2, y, y_ld, act, n_act, list, loff, lcnt, xdiv, max_act, maxb, s);
+}
+
 // The batch GEMM: Y[t][r] = sum_k W[r][k] X[t][k] for the first *nbp tokens (at most maxb).  x rows of x_ld (x2:
 // the input is silu(x) * x2, same rows; xsilu: silu(x * xsilu)); y rows of y_ld.  Few row-and-token tiles on a long
 // input: the columns are split, each split's sums in per-card scratch, added in order.  Grouped (list != null): matrix z
@@ -1743,6 +1901,7 @@ static void prof(const Model& m) {
 
 #include "engine.cuh"
 #include "lp.cuh"
+#include "mtp.cuh"
 
 // ---- text generation ----------------------------------------------------------------------------------------------
 
@@ -1770,13 +1929,79 @@ static std::vector<int> parse_ids(const std::string& s) {
     return v;
 }
 
+// AE_STAMP: the exchanges' timestamps (kernels.cuh stamp) in mapped host memory, and a report of who the exchanges
+// waited for
+static unsigned long long* g_stamp_h = nullptr;
+static void stamp_setup(int C) {
+    if (!std::getenv("AE_STAMP")) return;
+    CK(cudaHostAlloc(&g_stamp_h, (size_t) 8192 * 8 * 8, cudaHostAllocMapped | cudaHostAllocPortable));
+    std::memset(g_stamp_h, 0, (size_t) 8192 * 8 * 8);
+    for (int c = 0; c < C; ++c) {
+        CK(cudaSetDevice(c));
+        unsigned long long* d = nullptr;
+        CK(cudaHostGetDevicePointer(&d, g_stamp_h, 0));
+        CK(cudaMemcpyToSymbol(g_stamp, &d, sizeof d));
+    }
+}
+static void stamp_clear() { if (g_stamp_h) std::memset(g_stamp_h, 0, (size_t) 8192 * 8 * 8); }
+static void stamp_report(int C, const char* what) {
+    if (!g_stamp_h) return;
+    if (const char* f = std::getenv("AE_STAMP_DUMP")) {
+        FILE* o = std::fopen(f, "wb");
+        if (o) { std::fwrite(g_stamp_h, 8, (size_t) 8192 * 8, o); std::fclose(o); }
+    }
+    for (int region = 0; region < 2; ++region) {
+        // the cards' timers differ by an offset: every card leaves an exchange at about the same moment (once the last
+        // has arrived), so each card's offset is the median of its exit minus card 0's
+        auto at = [&](int s0, int c, int w) -> long long { return (long long) g_stamp_h[(size_t) (s0 + region * 4096) * 8 + c * 2 + w]; };
+        auto full = [&](int s0) { for (int c = 0; c < C; ++c) if (!at(s0, c, 0) || !at(s0, c, 1)) return false; return true; };
+        long long off[4] = {};
+        for (int c = 1; c < C; ++c) {
+            std::vector<long long> d;
+            for (int s0 = 0; s0 < 4096; ++s0) if (full(s0)) d.push_back(at(s0, c, 1) - at(s0, 0, 1));
+            if (d.empty()) break;
+            std::nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
+            off[c] = d[d.size() / 2];
+        }
+        // per card: time between its exit from one exchange and its arrival at the next (its own work), its waits, and
+        // how often and by how much it was the last to arrive
+        double work[4] = {}, wait[4] = {}, late[4] = {}, sk[4] = {};
+        long n_last[4] = {}, n = 0;
+        for (int s0 = 0; s0 < 4096; ++s0) {
+            const int p0 = (s0 + 4095) % 4096;
+            if (!full(s0) || !full(p0)) continue;
+            long long a_[4], x_[4], px[4];
+            for (int c = 0; c < C; ++c) { a_[c] = at(s0, c, 0) - off[c]; x_[c] = at(s0, c, 1) - off[c]; px[c] = at(p0, c, 1) - off[c]; }
+            bool ok = true;
+            for (int c = 0; c < C; ++c) ok = ok && a_[c] - px[c] > 0 && a_[c] - px[c] < 5000000;
+            if (!ok) continue;
+            int last = 0;
+            for (int c = 1; c < C; ++c) if (a_[c] > a_[last]) last = c;
+            long long second = LLONG_MIN;
+            for (int c = 0; c < C; ++c) if (c != last) second = std::max(second, a_[c]);
+            for (int c = 0; c < C; ++c) { work[c] += (double) (a_[c] - px[c]); wait[c] += (double) (x_[c] - a_[c]); sk[c] += (double) std::llabs(x_[c] - x_[0]); }
+            ++n_last[last];
+            late[last] += (double) (a_[last] - second);
+            ++n;
+        }
+        if (!n) continue;
+        std::fprintf(stderr, "stamps (%s, %s exchanges): %ld exchanges\n", what, region ? "one-token" : "batch", n);
+        for (int c = 0; c < C; ++c)
+            std::fprintf(stderr, "  card %d: work %.1f us, wait %.1f us an exchange; last to arrive at %.0f%% of them, by %.1f us on average (exit spread %.1f us)\n", c,
+                         work[c] / n / 1e3, wait[c] / n / 1e3, 100.0 * n_last[c] / n, n_last[c] ? late[c] / n_last[c] / 1e3 : 0.0, sk[c] / n / 1e3);
+    }
+}
+
 static int run(const Model& m, int argc, char** argv) {
     std::string prompt, effort = "off", strata_profile, dump_path;
     bool raw = false;
     bool no_batch = std::getenv("AE_NO_BATCH") != nullptr;
     if (const char* v = std::getenv("AE_GG_NT")) g_gg_nt = std::atoi(v);
-    int n_gen = 128, ctx = 8192, show_top = 0;
-    std::vector<int> given_ids, forced;
+    int n_gen = 128, ctx = 8192, show_top = 0, spec = 0, draft = 3;
+    float draft_min_p = 0.f;
+    std::string mtp_path;
+    double oracle_err = 0.0;
+    std::vector<int> given_ids, forced, oracle;
     eng::Sampler smp;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
@@ -1797,6 +2022,12 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "--ids") given_ids = parse_ids(next());
         else if (a == "--force") forced = parse_ids(next());
         else if (a == "--dump") dump_path = next();
+        else if (a == "--spec") spec = std::max(0, std::min(MT_MAX - 1, std::atoi(next().c_str())));
+        else if (a == "--mtp") mtp_path = next();
+        else if (a == "--draft") draft = std::max(1, std::min(MT_MAX - 1, std::atoi(next().c_str())));
+        else if (a == "--draft-min-p") draft_min_p = (float) std::atof(next().c_str());
+        else if (a == "--oracle") oracle = parse_ids(read_file(next()));
+        else if (a == "--oracle-err") oracle_err = std::atof(next().c_str());
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     Tokenizer tok(m);
@@ -1815,7 +2046,20 @@ static int run(const Model& m, int argc, char** argv) {
     std::fprintf(stderr, "prompt: %zu tokens\n", ids.size());
     eng::Engine e(m, ctx);
     if (!strata_profile.empty()) e.strata_profile = strata_profile;
+    if (spec > 0) e.MV = spec + 1;
+    // the draft model: the model's own MTP block (--mtp model) or an MTP file's
+    std::unique_ptr<Model> mtp_file;
+    std::unique_ptr<eng::Mtp> mtp;
+    if (!mtp_path.empty()) {
+        if (mtp_path != "model") mtp_file = std::make_unique<Model>(mtp_path);
+        mtp = std::make_unique<eng::Mtp>(e, mtp_file ? *mtp_file : m);
+        e.MV = std::max(e.MV, draft + 1);
+        spec = draft;
+        e.after_cards = [&]() { mtp->load(); };
+    }
     e.load();
+    if (mtp) mtp->capture_all();
+    stamp_setup(e.C);
     eng::Lp* lp = eng::lp_make(e);   // the layer-split prefill (AE_LP=0: off)
     const int eos = tok.eos, im_end = tok.id_of("<|im_end|>"), eot = tok.id_of("<|endoftext|>");
     // AE_START_POS=n: timing only, the prompt is placed at position n over an empty cache (the attention and the indexer
@@ -1838,6 +2082,7 @@ static int run(const Model& m, int argc, char** argv) {
         for (int c = 0; c < e.C; ++c) { CK(cudaSetDevice(c)); CK(cudaDeviceSynchronize()); }
         if (FILE* f = std::fopen(std::getenv("AE_DBG"), "wb")) { std::fwrite(e.dbg, 4, (size_t) e.h.n_layer * e.dbg_w() + 28800, f); std::fclose(f); }
     }
+    stamp_clear();
     std::fprintf(stderr, "prefill: %zu tokens in %.0f ms (%.1f tok/s, %s)\n", ids.size(), t1 - t0, ids.size() * 1000.0 / (t1 - t0),
                  no_batch ? "token by token" : lp_used ? ("layer-split, chunks of " + std::to_string(lp->N)).c_str() : ("batches of " + std::to_string(e.MB)).c_str());
     if (e.cpu_b_calls)
@@ -1847,7 +2092,119 @@ static int run(const Model& m, int argc, char** argv) {
     int produced = 0;
     double t_first = 0;
     std::vector<int> gen;
-    for (; produced < n_gen; ++produced) {
+    long long rounds = 0, drafted = 0, accepted = 0;
+    if (mtp) {
+        // speculative decoding with the MTP block's drafts: verify [token, drafts], keep the drafts the model agrees
+        // with and its own next token; the block then catches up on the kept tokens (the trunk's h of each) and drafts on
+        int t = smp(e.logits_h, e.h.vocab);
+        auto emit = [&](int tk) -> bool {
+            gen.push_back(tk);
+            ++produced;
+            if (tk == eos || tk == im_end || tk == eot) return false;
+            const std::string piece = tok.piece(tk);
+            std::fwrite(piece.data(), 1, piece.size(), stdout);
+            std::fflush(stdout);
+            return produced < n_gen;
+        };
+        const int caught = mtp->catch_up();
+        t_first = now_ms();
+        bool go = emit(t);
+        std::vector<int> dr, toks, cu;
+        long long d_hist[MT_MAX] = {};
+        // the drafts after the rows: chained while the head is sure enough of them (a draft below draft_min_p ends the
+        // chain and is not sent)
+        auto drafts = [&](const int* rows, int n, int p0, int from, int nd) {
+            dr.clear();
+            for (int i = 0; i < nd; ++i) {
+                float pr = 1.f;
+                const int d = i == 0 ? mtp->run(rows, n, p0, from, &pr) : mtp->run(&dr.back(), 1, p0 + n - 1 + i, 1, &pr);
+                if (pr < draft_min_p) break;
+                dr.push_back(d);
+            }
+        };
+        int last_from = 2;   // where the next MTP run finds the trunk's h: 0 the verify rows, 2 the token path
+        drafts(&t, 1, e.pos, 2, std::min(draft, n_gen - produced - 1));
+        while (go) {
+            toks.assign(1, t);
+            toks.insert(toks.end(), dr.begin(), dr.end());
+            const int D = (int) dr.size();
+            ++d_hist[D];
+            if (D == 0) {   // nothing to verify: the token path's own step
+                e.step(t, true);
+                ++rounds;
+                const int next = smp(e.logits_h, e.h.vocab);
+                go = emit(next);
+                if (!go) break;
+                t = next;
+                last_from = 2;
+                drafts(&t, 1, e.pos, 2, std::min(draft, n_gen - produced - 1));
+                continue;
+            }
+            last_from = 0;
+            e.verify(toks.data(), D + 1);
+            int n_acc = 0, next = 0;
+            for (;;) {
+                bool ok = false;
+                next = smp.spec(e.logits_v_h + (size_t) n_acc * e.h.vocab, e.h.vocab, n_acc < D ? toks[n_acc + 1] : -1, ok);
+                if (!ok) break;
+                ++n_acc;
+            }
+            e.accept(n_acc + 1);
+            ++rounds; drafted += D; accepted += n_acc;
+            for (int i = 0; i < n_acc && go; ++i) go = emit(toks[i + 1]);
+            if (go) go = emit(next);
+            if (!go) break;
+            t = next;
+            cu.assign(toks.begin() + 1, toks.begin() + 1 + n_acc);
+            cu.push_back(next);
+            drafts(cu.data(), n_acc + 1, e.pos - n_acc, last_from, std::min(draft, n_gen - produced - 1));
+        }
+        std::string dh;
+        for (int i = 0; i <= draft; ++i) dh += " " + std::to_string(d_hist[i]);
+        std::fprintf(stderr, "MTP: rounds by drafts sent (0..%d):%s\n", draft, dh.c_str());
+        std::fprintf(stderr, "MTP: caught up on %d prompt positions in %.1f ms\n", caught, mtp->ms_catchup);
+        if (mtp->runs)
+            std::fprintf(stderr, "MTP: %lld runs (%lld rows), %.2f ms a run\n", mtp->runs, mtp->rows_run, mtp->ms_run / mtp->runs);
+    }
+    if (spec > 0 && !oracle.empty() && !mtp) {
+        // speculative decoding with drafts from a given sequence (--oracle: the tokens a plain greedy run produced),
+        // each draft replaced by another token with probability --oracle-err: a check of the verify step and the rollback
+        std::mt19937_64 rng(7);
+        std::uniform_real_distribution<double> U(0, 1);
+        auto argmax = [&](const float* lg) { int b = 0; for (int i = 1; i < e.h.vocab; ++i) if (lg[i] > lg[b]) b = i; return b; };
+        int t = argmax(e.logits_h);
+        auto emit = [&](int tk) -> bool {
+            gen.push_back(tk);
+            ++produced;
+            if (tk == eos || tk == im_end || tk == eot) return false;
+            const std::string piece = tok.piece(tk);
+            std::fwrite(piece.data(), 1, piece.size(), stdout);
+            std::fflush(stdout);
+            return produced < n_gen;
+        };
+        t_first = now_ms();
+        bool go = emit(t);
+        std::vector<int> toks;
+        while (go) {
+            static const int force_d = std::getenv("AE_SPEC_D") ? std::atoi(std::getenv("AE_SPEC_D")) : -1;   // timing: drafts a round
+            const int D = std::min(force_d >= 0 ? force_d : spec, n_gen - produced);
+            toks.assign(1, t);
+            for (int i = 0; i < D; ++i) {
+                const int o = produced + i < (int) oracle.size() ? oracle[produced + i] : 0;
+                toks.push_back(U(rng) < oracle_err ? (o + 1 + (int) (U(rng) * 1000)) % e.h.vocab : o);
+            }
+            e.verify(toks.data(), (int) toks.size());
+            int n_acc = 0;
+            while (n_acc < D && argmax(e.logits_v_h + (size_t) n_acc * e.h.vocab) == toks[n_acc + 1]) ++n_acc;
+            const int bonus = argmax(e.logits_v_h + (size_t) n_acc * e.h.vocab);
+            e.accept(n_acc + 1);
+            ++rounds; drafted += D; accepted += n_acc;
+            for (int i = 0; i < n_acc && go; ++i) go = emit(toks[i + 1]);
+            if (go) go = emit(bonus);
+            t = bonus;
+        }
+    }
+    for (; produced < n_gen && !(spec > 0 && !oracle.empty()) && !mtp; ++produced) {
         if (dump) {
             std::vector<std::pair<float, int>> v;
             for (int i = 0; i < e.h.vocab; ++i) v.push_back({e.logits_h[i], i});
@@ -1889,7 +2246,22 @@ static int run(const Model& m, int argc, char** argv) {
     std::fprintf(stderr, "tokens: %s\n", idl.c_str());
     if (produced > 1)
         std::fprintf(stderr, "generated %d tokens: %.1f tok/s (after the first)\n", produced, (produced - 1) * 1000.0 / (t2 - t_first));
+    stamp_report(e.C, "decode");
+    if (rounds)
+        std::fprintf(stderr, "speculative: %lld rounds, %lld of %lld drafts accepted (%.1f%%), %.2f tokens a round\n", rounds, accepted, drafted,
+                     drafted ? 100.0 * accepted / drafted : 0.0, (double) (accepted + rounds) / rounds);
     std::fprintf(stderr, "routed experts computed on the CPU: %.1f%%\n", e.picks ? 100.0 * e.cpu_picks / e.picks : 0.0);
+    if (e.picks) std::fprintf(stderr, "routed experts by owner: %.1f%% / %.1f%% / %.1f%% on the cards, %.1f%% CPU\n", 100.0 * e.own_picks[0] / e.picks, 100.0 * e.own_picks[1] / e.picks, 100.0 * e.own_picks[2] / e.picks, 100.0 * e.own_picks[3] / e.picks);
+    {
+        std::string vt;
+        for (int n = 1; n <= MT_MAX; ++n)
+            if (e.n_verify[n]) { char b[64]; std::snprintf(b, sizeof b, " %d:%.2f(%ld)", n, e.t_verify[n] / e.n_verify[n], e.n_verify[n]); vt += b; }
+        if (!vt.empty()) std::fprintf(stderr, "verify ms by rows:%s\n", vt.c_str());
+    }
+    if (e.n_launch) {
+        std::fprintf(stderr, "host: graph launches %.3f / %.3f / %.3f ms a step on the cards, waits %.3f ms a step (%ld steps)\n", e.t_launch[0] / e.n_launch,
+                     e.t_launch[1] / e.n_launch, e.t_launch[2] / e.n_launch, e.t_sync / e.n_launch, e.n_launch);
+    }
     if (e.cpu_calls)
         std::fprintf(stderr, "CPU member: %lld layer calls, %.1f us each, %lld experts (%.1f us an expert)\n", e.cpu_calls,
                      1000.0 * e.cpu_ms / e.cpu_calls, e.cpu_experts_done, e.cpu_experts_done ? 1000.0 * e.cpu_ms / e.cpu_experts_done : 0.0);
@@ -1979,6 +2351,115 @@ int main(int argc, char** argv) {
                 CK(cudaFree(x)); CK(cudaFree(y)); CK(cudaFree(nb));
             }
         }
+        return 0;
+    }
+    if (cmd == "xbench") {   // the verify step's exchanges over the 3 cards: the batch pair against the fused forms, rows of 2048
+        const int cards = std::min(n_cards(), 3), W = argc > 3 ? std::atoi(argv[3]) : 2048;
+        const size_t slot_n = (size_t) MT_MAX * 16384;
+        ArBig* ab = nullptr;
+        CK(cudaHostAlloc(&ab, sizeof(ArBig) + (size_t) 8 * 2 * slot_n * 4, cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memset((void*) ab, 0, sizeof(ArBig));
+        for (int mode = 0; mode < 4; ++mode)
+            for (int nb : {1, 2, 4, 8}) {
+                const int G = mode == 0 ? 56 : mode == 1 ? 1 : mode == 2 ? 4 : 8;
+                std::vector<cudaStream_t> s(cards);
+                std::vector<float*> x(cards);
+                std::vector<int*> ep(cards), nbd(cards);
+                std::vector<unsigned*> cnt(cards);
+                std::vector<cudaGraphExec_t> exec(cards);
+                std::memset((void*) ab, 0, sizeof(ArBig));
+                for (int c = 0; c < cards; ++c) {
+                    CK(cudaSetDevice(c));
+                    CK(cudaStreamCreateWithFlags(&s[c], cudaStreamNonBlocking));
+                    CK(cudaMalloc(&x[c], (size_t) nb * W * 4)); CK(cudaMemset(x[c], 0, (size_t) nb * W * 4));
+                    CK(cudaMalloc(&ep[c], 4)); CK(cudaMemset(ep[c], 0, 4));
+                    CK(cudaMalloc(&cnt[c], 4)); CK(cudaMemset(cnt[c], 0, 4));
+                    CK(cudaMalloc(&nbd[c], 4)); CK(cudaMemcpy(nbd[c], &nb, 4, cudaMemcpyHostToDevice));
+                    cudaGraph_t g;
+                    CK(cudaStreamBeginCapture(s[c], cudaStreamCaptureModeThreadLocal));
+                    for (int r = 0; r < 100; ++r) {
+                        if (mode == 0) {
+                            ab_publish<<<56, 256, 0, s[c]>>>(x[c], ab, slot_n, c, W, nbd[c], ep[c], cnt[c]);
+                            ab_gather<<<56, 256, 0, s[c]>>>(x[c], ab, slot_n, c, cards, W, nbd[c], ep[c], x[c], nullptr);
+                            ab_next<<<1, 1, 0, s[c]>>>(ep[c]);
+                        } else {
+                            abv_fused<<<G, 512, 0, s[c]>>>(x[c], ab, slot_n, c, cards, W, nbd[c], ep[c], x[c], nullptr, cnt[c]);
+                        }
+                    }
+                    CK(cudaStreamEndCapture(s[c], &g));
+                    CK(cudaGraphInstantiate(&exec[c], g, 0));
+                }
+                auto run = [&]() {
+                    for (int c = 0; c < cards; ++c) { CK(cudaSetDevice(c)); CK(cudaGraphLaunch(exec[c], s[c])); }
+                    for (int c = 0; c < cards; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(s[c])); }
+                };
+                run();
+                const double t0 = now_ms();
+                for (int i = 0; i < 10; ++i) run();
+                std::printf("%s G=%2d, %d rows of %d: %.1f us\n", mode == 0 ? "publish+gather" : "fused", G, nb, W, (now_ms() - t0) * 1000.0 / 1000.0);
+                for (int c = 0; c < cards; ++c) { CK(cudaSetDevice(c)); cudaFree(x[c]); cudaFree(ep[c]); cudaFree(cnt[c]); cudaFree(nbd[c]); cudaGraphExecDestroy(exec[c]); cudaStreamDestroy(s[c]); }
+            }
+        std::printf("ar_fused, 1 row of %d: %.1f us\n", W, allreduce_latency(cards, W, 10, true));
+        return 0;
+    }
+    if (cmd == "mtbench") {   // the verify step's multi-token GEMV against the one-token GEMV, card 0, real weights: mtbench <model> [layer]
+        const int layer = argc > 3 ? std::atoi(argv[3]) : 10;
+        CK(cudaSetDevice(0));
+        ensure_mt(0);
+        cudaStream_t s; CK(cudaStreamCreate(&s));
+        cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        auto time_us = [&](auto&& f) {
+            f(); CK(cudaStreamSynchronize(s));
+            CK(cudaEventRecord(e0, s));
+            for (int r = 0; r < 50; ++r) f();
+            CK(cudaEventRecord(e1, s)); CK(cudaEventSynchronize(e1));
+            float ms; CK(cudaEventElapsedTime(&ms, e0, e1));
+            return ms * 1000.f / 50.f;
+        };
+        const std::string pre = "blk." + std::to_string(layer) + ".";
+        std::vector<const Tensor*> ts;
+        for (const Tensor& t : m.tensors)
+            if ((t.name.rfind(pre, 0) == 0 || t.name == "output.weight") && t.ne[1] > 1 && t.ne[0] % 256 == 0) ts.push_back(&t);
+        std::mt19937 rng(3);
+        float *x, *y1, *y2; int* nb;
+        CK(cudaMalloc(&x, (size_t) MT_MAX * 16384 * 4)); CK(cudaMalloc(&nb, 4));
+        CK(cudaMalloc(&y1, (size_t) MT_MAX * 100000 * 4)); CK(cudaMalloc(&y2, (size_t) MT_MAX * 100000 * 4));
+        std::vector<float> hx((size_t) MT_MAX * 16384);
+        for (auto& v : hx) v = (float) ((int) (rng() % 2001) - 1000) / 1000.f;
+        CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+        double t1_all = 0, tm_all[MT_MAX + 1] = {};
+        for (const Tensor* t : ts) {
+            const int64_t nr = std::min<int64_t>(t->ne[1] >= 3000 ? t->ne[1] / 3 : t->ne[1], 100000);
+            DevMat w = upload(*t, 0, 0, 1, 0, nr);
+            const int R = (int) w.rows, Cc = (int) w.cols;
+            if (Cc > 16384 || ((size_t) MT_MAX * Cc * 4 > (96u << 10) && Cc < 4096)) { std::printf("%-34s skipped (%d columns)\n", t->name.c_str(), Cc); continue; }
+            const float one = time_us([&] { gemv(w, x, y1, 1, nullptr, 0, 0, s); });
+            std::printf("%-34s %-5s %6d x %5d: 1 token %6.1f us |", t->name.c_str(), traits(t->type).name, R, Cc, one);
+            t1_all += one;
+            bool same = true;
+            for (int n = 1; n <= MT_MAX; ++n) {
+                CK(cudaMemcpy(nb, &n, 4, cudaMemcpyHostToDevice));
+                const float us0 = time_us([&] { gemv_mt_l(w, x, Cc, y2, R, nb, n, s); });
+                const float us1 = time_us([&] { gemv_pt_l(w, x, Cc, y2, R, nb, n, s); });
+                const float us = std::min(us0, us1);
+                tm_all[n] += us;
+                std::printf(" %d:%5.1f/%5.1f", n, us0, us1);
+                for (int k = 0; k < n; ++k) gemv(w, x + (size_t) k * Cc, y1 + (size_t) k * R, 1, nullptr, 0, 0, s);
+                CK(cudaStreamSynchronize(s));
+                std::vector<float> a((size_t) n * R), b((size_t) n * R);
+                CK(cudaMemcpy(a.data(), y1, a.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b.data(), y2, b.size() * 4, cudaMemcpyDeviceToHost));
+                same &= std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+                gemv_mt_l(w, x, Cc, y2, R, nb, n, s);
+                CK(cudaStreamSynchronize(s));
+                CK(cudaMemcpy(b.data(), y2, b.size() * 4, cudaMemcpyDeviceToHost));
+                same &= std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+            }
+            std::printf("  %s\n", same ? "bit-identical" : "DIFFERENT");
+            release(w);
+        }
+        std::printf("all: 1 token %.1f us |", t1_all);
+        for (int n = 1; n <= MT_MAX; ++n) std::printf(" %d:%6.1f", n, tm_all[n]);
+        std::printf("\n");
         return 0;
     }
     if (cmd == "tcbench") {   // the prefill's tensor-core GEMMs against the CUDA-core ones on card 0, real weights: tcbench <model> [layer]

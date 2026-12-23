@@ -2032,6 +2032,19 @@ struct Lp {
                 std::fprintf(stderr, "trace card %d ms a chunk by layer:%s\n", d.dev, ls.c_str());
             }
         }
+        // the final streams of the prompt's last positions into the h ring (the MTP's catch-up), from the last chunk:
+        // on the card that holds them, then copied to the others
+        if (e.HR > 0) {
+            LpDev& d = D[G.back().card];
+            const int cs = (P - 1) / N * N, p0 = std::max(cs, P - e.HR);
+            CK(cudaSetDevice(d.dev));
+            Card& kd = e.cards[d.dev];
+            k_h_ring<<<dim3(h.HC, P - p0), 256, 0, d.s>>>(d.res, d.pblk, d.pinj, h.HC, h.E, h.HC, nullptr, nullptr, cs, p0 - cs, kd.hring, e.HR);
+            CK(cudaStreamSynchronize(d.s));
+            for (int c = 0; c < e.C; ++c)
+                if (c != d.dev) CK(cudaMemcpyPeer(e.cards[c].hring, c, kd.hring, d.dev, (size_t) e.HR * HD * 4));
+            e.h_lo = p0;
+        }
         // the last token's streams and pending block (before the hand-over: they may be in the decode's KV)
         if (want_logits) {
             const int t = (P - 1) % N;

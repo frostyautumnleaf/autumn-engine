@@ -219,6 +219,87 @@ __global__ void gemv(const uint8_t* __restrict__ w, const __half* __restrict__ d
     }
 }
 
+// ---- the one-token GEMV over a verify batch, the tokens side by side ----------------------------------------------
+// Each block is a block of gemv / gemv_splitk for one token (the same kernel body, so the same bits); a small matrix
+// read by several tokens at once comes from L2 after the first.  gemv_pt: item = blockIdx.y (< *nbp * per), matrix
+// ids[item] of the stack (or 0), input row item / xdiv (x2: row item), output row item; wb: as gemv.
+template <int T>
+__global__ void gemv_pt(const uint8_t* __restrict__ w, const __half* __restrict__ d, size_t w_stride, size_t d_stride,
+                        const int* __restrict__ ids, const float* __restrict__ x, int x_stride, int xdiv, float* __restrict__ y, int y_stride,
+                        int rows, int cols, int row_bytes, int rpw, const float* __restrict__ x2, float xsilu, const int* nbp, int per,
+                        const uint8_t* __restrict__ wb = nullptr, const __half* __restrict__ db = nullptr, float* __restrict__ yb = nullptr) {
+    extern __shared__ float xs[];
+    int item = blockIdx.y;
+    if (wb) {
+        const int half = gridDim.y / 2;
+        if (item >= half) { item -= half; w = wb; d = db; y = yb; }
+    }
+    if (item >= *nbp * per) return;
+    const int m = ids ? ids[item] : 0;
+    if (m < 0) return;
+    const float4* xi = reinterpret_cast<const float4*>(x + (size_t) (item / xdiv) * x_stride);
+    if (x2) {
+        const float4* ui = reinterpret_cast<const float4*>(x2 + (size_t) item * x_stride);
+        for (int k = threadIdx.x; k < cols / 4; k += blockDim.x) {
+            float4 g = xi[k], u = ui[k];
+            reinterpret_cast<float4*>(xs)[k] = make_float4(g.x / (1.f + expf(-g.x)) * u.x, g.y / (1.f + expf(-g.y)) * u.y,
+                                                           g.z / (1.f + expf(-g.z)) * u.z, g.w / (1.f + expf(-g.w)) * u.w);
+        }
+    } else if (xsilu != 0.f) {
+        for (int k = threadIdx.x; k < cols / 4; k += blockDim.x) {
+            float4 g = xi[k];
+            g.x *= xsilu; g.y *= xsilu; g.z *= xsilu; g.w *= xsilu;
+            reinterpret_cast<float4*>(xs)[k] = make_float4(g.x / (1.f + expf(-g.x)), g.y / (1.f + expf(-g.y)), g.z / (1.f + expf(-g.z)),
+                                                           g.w / (1.f + expf(-g.w)));
+        }
+    } else {
+        for (int k = threadIdx.x; k < cols / 4; k += blockDim.x) reinterpret_cast<float4*>(xs)[k] = xi[k];
+    }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* wm = w + (size_t) m * w_stride;
+    const __half* dm = d ? d + (size_t) m * d_stride : nullptr;
+    const int r0 = (blockIdx.x * GEMV_WARPS + warp) * rpw;
+    for (int r = r0; r < min(rows, r0 + rpw); ++r) {
+        float acc = warp_sum(row_dot<T>(wm, dm, r, rows, cols, row_bytes, xs, lane));
+        if (lane == 0) y[(size_t) item * y_stride + r] = acc;
+    }
+}
+
+// gemv_splitk for token blockIdx.z (< *nbp): its own partials and counter
+template <int T>
+__global__ void gemv_splitk_pt(const uint8_t* __restrict__ w, const __half* __restrict__ d, const float* __restrict__ x, int x_ld,
+                               float* __restrict__ y, int y_ld, int rows, int cols, int row_bytes, int clen, float* __restrict__ partial,
+                               unsigned* counter, const int* nbp) {
+    extern __shared__ float xs[];
+    __shared__ bool last;
+    const int z = blockIdx.z;
+    if (z >= *nbp) return;
+    x += (size_t) z * x_ld; y += (size_t) z * y_ld;
+    partial += (size_t) z * gridDim.y * rows; counter += z;
+    const int split = blockIdx.y, c0 = split * clen, len = min(clen, cols - c0);
+    for (int k = threadIdx.x; k < len / 4; k += blockDim.x) reinterpret_cast<float4*>(xs)[k] = reinterpret_cast<const float4*>(x + c0)[k];
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * GEMV_WARPS + warp;
+    if (r < rows) {
+        float acc = warp_sum(row_dot_part<T>(w, d, r, rows, cols, row_bytes, xs, lane, c0, len));
+        if (lane == 0) partial[(size_t) split * rows + r] = acc;
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(counter, 1u) == gridDim.x * gridDim.y - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int i = threadIdx.x; i < rows; i += blockDim.x) {
+        float acc = 0.f;
+        for (int sp = 0; sp < (int) gridDim.y; ++sp) acc += __ldcg(partial + (size_t) sp * rows + i);
+        y[i] = acc;
+    }
+    if (threadIdx.x == 0) *counter = 0;
+}
+
 // ---- the GEMM: a batch of tokens (the prefill) -------------------------------------------------------------------
 // Y[t][r] = sum_k W[r][k] X[t][k] for the first *nbp tokens.  Tiles of 64 rows x 64 tokens, 32 columns a step; 256
 // threads, each 4 rows x 4 tokens.  The weights are decoded into shared memory as floats and the activations stay
@@ -458,6 +539,316 @@ __global__ void __launch_bounds__(256) gemm_g(const uint8_t* __restrict__ w, con
         gg_bfly<16>(acc, lane); gg_bfly<8>(acc, lane); gg_bfly<4>(acc, lane); gg_bfly<2>(acc, lane); gg_bfly<1>(acc, lane);
         const int rr = lane / NT, tk = lane % NT, r = r0 + rr;
         if (r < rows && tk < nt) y[(size_t) items[p0 + tk] * y_ld + r] = acc[0];
+    }
+}
+
+// ---- the multi-token GEMV (speculative decoding's verify step) ---------------------------------------------------
+// Up to MT tokens a launch, each weight read once; every token's dot product is formed in exactly the order of the
+// one-token GEMV above (the same lane split, the same partial sums of 16 / 8 / 4 values, the same warp sum), so a token
+// verified in a batch gets the bits it would get alone.  xs: the tokens' inputs, rows of ldx floats.
+constexpr int MT_MAX = 8;
+
+// The tokens' inputs sit in shared memory swizzled so a warp's 16-byte loads are free of bank conflicts: float4 f of a
+// row goes to mt_swz<T>(f), each token's row mt_stride<T>(cols) floats.  Q8_0: lane v reads float4s 4v .. 4v+3;
+// BF16 and Q6_K: 2v, 2v+1 (Q6_K: lane i of a 256-value block reads values 8i .. 8i+7); F32: v.
+template <int T>
+__host__ __device__ __forceinline__ int mt_swz(int f) {
+    if constexpr (T == W_Q8) return ((f >> 7) << 7) | ((f & 3) << 5) | ((f >> 2) & 31);
+    else if constexpr (T == W_F32) return f;
+    else return ((f >> 6) << 6) | ((f & 1) << 5) | ((f >> 1) & 31);
+}
+template <int T>
+__host__ __device__ __forceinline__ int mt_stride(int cols) {
+    if constexpr (T == W_Q8) return (cols + 511) / 512 * 512;
+    else if constexpr (T == W_F32) return (cols + 3) / 4 * 4;
+    else return (cols + 255) / 256 * 256;
+}
+
+// R rows at once (rows r .. r+R-1, those below rlim), every token: acc[i][t] as rowX gives row r+i, token t; rows: the
+// matrix's (the Q6_K layout)
+template <int T, int R>
+__device__ __forceinline__ void rowmt(const uint8_t* wm, const __half* dm, int r, int rlim, int rows, int cols, int row_bytes, const float4* xs,
+                                      int S4, int nb, int lane, float (*acc)[MT_MAX], int c0 = 0, int len = -1) {
+    if (len < 0) len = cols;
+    const int nr = min(R, rlim - r);
+    if constexpr (T == W_Q8) {
+        const int nv = len / 16;
+        for (int v = lane; v < nv; v += 32) {
+            int4 w[R];
+            float dv[R];
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (i < nr) {
+                    w[i] = __ldg(reinterpret_cast<const int4*>(wm + (size_t) (r + i) * cols + c0) + v);
+                    dv[i] = __half2float(dm[(size_t) (r + i) * (cols / 32) + c0 / 32 + (v >> 1)]);
+                }
+            const float4* xb = xs + (v >> 5) * 128 + (v & 31);
+#pragma unroll
+            for (int t = 0; t < MT_MAX; ++t) {
+                if (t >= nb) break;
+                const float4 x0 = xb[(size_t) t * S4], x1 = xb[(size_t) t * S4 + 32], x2 = xb[(size_t) t * S4 + 64], x3 = xb[(size_t) t * S4 + 96];
+                const float x[16] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w, x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    if (i >= nr) break;
+                    const int8_t* b = reinterpret_cast<const int8_t*>(&w[i]);
+                    float part = 0.f;
+#pragma unroll
+                    for (int k = 0; k < 16; ++k) part += (float) b[k] * x[k];
+                    acc[i][t] += part * dv[i];
+                }
+            }
+        }
+    } else if constexpr (T == W_BF16) {
+        const int nv = len / 8;
+        for (int v = lane; v < nv; v += 32) {
+            uint4 w[R];
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (i < nr) w[i] = __ldg(reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(wm + (size_t) (r + i) * row_bytes) + c0) + v);
+            const float4* xb = xs + (v >> 5) * 64 + (v & 31);
+#pragma unroll
+            for (int t = 0; t < MT_MAX; ++t) {
+                if (t >= nb) break;
+                const float4 xa = xb[(size_t) t * S4], xc = xb[(size_t) t * S4 + 32];
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    if (i >= nr) break;
+                    acc[i][t] += bf16_lo(w[i].x) * xa.x + bf16_hi(w[i].x) * xa.y + bf16_lo(w[i].y) * xa.z + bf16_hi(w[i].y) * xa.w +
+                                 bf16_lo(w[i].z) * xc.x + bf16_hi(w[i].z) * xc.y + bf16_lo(w[i].w) * xc.z + bf16_hi(w[i].w) * xc.w;
+                }
+            }
+        }
+    } else if constexpr (T == W_F32) {
+        const int nv = len / 4;
+        for (int v = lane; v < nv; v += 32) {
+            float4 w[R];
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (i < nr) w[i] = __ldg(reinterpret_cast<const float4*>(reinterpret_cast<const float*>(wm + (size_t) (r + i) * row_bytes) + c0) + v);
+#pragma unroll
+            for (int t = 0; t < MT_MAX; ++t) {
+                if (t >= nb) break;
+                const float4 x = xs[(size_t) t * S4 + v];
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    if (i >= nr) break;
+                    acc[i][t] += w[i].x * x.x + w[i].y * x.y + w[i].z * x.z + w[i].w * x.w;
+                }
+            }
+        }
+    } else {
+        const int nbk = cols / 256, b0 = c0 / 256, nbl = len / 256;
+        const size_t rb = (size_t) rows * nbk;
+        const int h = lane >> 4, q = (lane >> 2) & 3, l0 = (lane & 3) * 8;
+        const int ql_off = h * 64 + (q & 1) * 32 + l0, ql_shift = (q >> 1) * 4;
+        const int qh_off = h * 32 + l0, qh_shift = q * 2;
+        const int sc_off = h * 8 + (l0 >> 4) + 2 * q;
+        for (int b = 0; b < nbl; ++b) {
+            uint32_t q0[R], q1[R];
+            float ds[R], ss[R];
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (i < nr) {
+                    const size_t rbk = (size_t) (r + i) * nbk + b0 + b;
+                    const uint2 lq = __ldg(reinterpret_cast<const uint2*>(wm + rbk * 128 + ql_off));
+                    const uint2 hq = __ldg(reinterpret_cast<const uint2*>(wm + rb * 128 + rbk * 64 + qh_off));
+                    q0[i] = ((lq.x >> ql_shift) & 0x0F0F0F0Fu) | (((hq.x >> qh_shift) & 0x03030303u) << 4);
+                    q1[i] = ((lq.y >> ql_shift) & 0x0F0F0F0Fu) | (((hq.y >> qh_shift) & 0x03030303u) << 4);
+                    ds[i] = __half2float(dm[rbk]);
+                    ss[i] = (float) reinterpret_cast<const int8_t*>(wm + rb * 192)[rbk * 16 + sc_off];
+                }
+            const float4* xb = xs + b * 64 + lane;
+#pragma unroll
+            for (int t = 0; t < MT_MAX; ++t) {
+                if (t >= nb) break;
+                const float4 xa = xb[(size_t) t * S4], xc = xb[(size_t) t * S4 + 32];
+                const float x[8] = {xa.x, xa.y, xa.z, xa.w, xc.x, xc.y, xc.z, xc.w};
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    if (i >= nr) break;
+                    float part = 0.f;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) part += byte_f(q0[i], k, 8388640.0f) * x[k];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) part += byte_f(q1[i], k, 8388640.0f) * x[4 + k];
+                    acc[i][t] += part * ds[i] * ss[i];
+                }
+            }
+        }
+    }
+}
+
+// the tokens' inputs into shared memory (swizzled, rows of mt_stride<T>(cols)): x (x rows of x_ld), or silu(x) * x2, or
+// silu(x * xsilu); row t of the block's input is row rowof(t) of x
+template <int T, typename F>
+__device__ __forceinline__ void mt_load_x(float4* xs, const float* x, int x_ld, const float* x2, float xsilu, int c0, int cols, int nb, F rowof) {
+    const int c4 = cols / 4, S4 = mt_stride<T>(cols) / 4;
+    for (int i = threadIdx.x; i < nb * c4; i += blockDim.x) {
+        const int t = i / c4, k = i - t * c4;
+        const size_t row = (size_t) rowof(t) * x_ld + c0;
+        float4 g = reinterpret_cast<const float4*>(x + row)[k];
+        if (x2) {
+            const float4 u = reinterpret_cast<const float4*>(x2 + row)[k];
+            g = make_float4(g.x / (1.f + expf(-g.x)) * u.x, g.y / (1.f + expf(-g.y)) * u.y, g.z / (1.f + expf(-g.z)) * u.z, g.w / (1.f + expf(-g.w)) * u.w);
+        } else if (xsilu != 0.f) {
+            g.x *= xsilu; g.y *= xsilu; g.z *= xsilu; g.w *= xsilu;
+            g = make_float4(g.x / (1.f + expf(-g.x)), g.y / (1.f + expf(-g.y)), g.z / (1.f + expf(-g.z)), g.w / (1.f + expf(-g.w)));
+        }
+        xs[(size_t) t * S4 + mt_swz<T>(k)] = g;
+    }
+}
+
+// rows x cols, the first *nbp tokens (rows of x_ld in, y_ld out); every warp takes R rows at a time, rpw rows in all
+template <int T, int R>
+__global__ void gemv_mt(const uint8_t* __restrict__ w, const __half* __restrict__ d, const float* __restrict__ x, int x_ld,
+                        const float* __restrict__ x2, float xsilu, float* __restrict__ y, int y_ld, int rows, int cols, int row_bytes, int rpw,
+                        const int* nbp) {
+    extern __shared__ float4 xs4[];
+    const int nb = *nbp, S4 = mt_stride<T>(cols) / 4;
+    mt_load_x<T>(xs4, x, x_ld, x2, xsilu, 0, cols, nb, [](int t) { return t; });
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.x * GEMV_WARPS + warp) * rpw;
+    for (int r = r0; r < min(rows, r0 + rpw); r += R) {
+        float acc[R][MT_MAX];
+#pragma unroll
+        for (int i = 0; i < R; ++i)
+#pragma unroll
+            for (int t = 0; t < MT_MAX; ++t) acc[i][t] = 0.f;
+        rowmt<T, R>(w, d, r, min(rows, r0 + rpw), rows, cols, row_bytes, xs4, S4, nb, lane, acc);
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            if (r + i >= min(rows, r0 + rpw)) break;
+#pragma unroll
+            for (int t = 0; t < MT_MAX; ++t) {
+                if (t >= nb) break;
+                const float s = warp_sum(acc[i][t]);
+                if (lane == 0) y[(size_t) t * y_ld + r + i] = s;
+            }
+        }
+    }
+}
+
+// as gemv_splitk<T>: block (bx, split) over the split's columns, every token; the last block adds the splits in order
+template <int T, int R>
+__global__ void gemv_mt_splitk(const uint8_t* __restrict__ w, const __half* __restrict__ d, const float* __restrict__ x, int x_ld,
+                               float* __restrict__ y, int y_ld, int rows, int cols, int row_bytes, int clen, int rpw, float* __restrict__ partial,
+                               unsigned* counter, const int* nbp) {
+    extern __shared__ float4 xs4[];
+    __shared__ bool last;
+    const int nb = *nbp;
+    const int split = blockIdx.y, c0 = split * clen, len = min(clen, cols - c0), S4 = mt_stride<T>(len) / 4;
+    mt_load_x<T>(xs4, x, x_ld, nullptr, 0.f, c0, len, nb, [](int t) { return t; });
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.x * GEMV_WARPS + warp) * rpw, r1 = min(rows, r0 + rpw);
+    for (int r = r0; r < r1; r += R) {
+        float acc[R][MT_MAX];
+#pragma unroll
+        for (int i = 0; i < R; ++i)
+#pragma unroll
+            for (int t = 0; t < MT_MAX; ++t) acc[i][t] = 0.f;
+        rowmt<T, R>(w, d, r, r1, rows, cols, row_bytes, xs4, S4, nb, lane, acc, c0, len);
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            if (r + i >= r1) break;
+#pragma unroll
+            for (int t = 0; t < MT_MAX; ++t) {
+                if (t >= nb) break;
+                const float s = warp_sum(acc[i][t]);
+                if (lane == 0) partial[((size_t) t * gridDim.y + split) * rows + r + i] = s;
+            }
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(counter, 1u) == gridDim.x * gridDim.y - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int i = threadIdx.x; i < nb * rows; i += blockDim.x) {
+        const int t = i / rows, rr = i - t * rows;
+        float acc = 0.f;
+        for (int sp = 0; sp < (int) gridDim.y; ++sp) acc += __ldcg(partial + ((size_t) t * gridDim.y + sp) * rows + rr);
+        y[(size_t) t * y_ld + rr] = acc;
+    }
+    if (threadIdx.x == 0) *counter = 0;
+}
+
+// grouped experts: block y takes active expert act[y] (of *n_act), its items list[off[s] ..] (at most MT_MAX); item p
+// reads input row p / xdiv (and x2 row p) and writes output row p; as gemv<T> on that expert's matrix
+template <int T, int R>
+__global__ void gemv_mt_g(const uint8_t* __restrict__ w, const __half* __restrict__ d, size_t w_stride, size_t d_stride, const float* __restrict__ x,
+                          int x_ld, const float* __restrict__ x2, float* __restrict__ y, int y_ld, int rows, int cols, int row_bytes, int rpw,
+                          const int* __restrict__ act, const int* n_act, const int* __restrict__ list, const int* __restrict__ loff,
+                          const int* __restrict__ lcnt, int xdiv) {
+    extern __shared__ float4 xs4[];
+    if ((int) blockIdx.y >= *n_act) return;
+    const int s = act[blockIdx.y], n = min(lcnt[s], MT_MAX), S4 = mt_stride<T>(cols) / 4;
+    const int* items = list + loff[s];
+    mt_load_x<T>(xs4, x, x_ld, x2, 0.f, 0, cols, n, [&](int t) { return items[t] / xdiv; });
+    __syncthreads();
+    const uint8_t* wm = w + (size_t) s * w_stride;
+    const __half* dm = d ? d + (size_t) s * d_stride : nullptr;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.x * GEMV_WARPS + warp) * rpw, r1 = min(rows, r0 + rpw);
+    for (int r = r0; r < r1; r += R) {
+        float acc[R][MT_MAX];
+#pragma unroll
+        for (int i = 0; i < R; ++i)
+#pragma unroll
+            for (int t = 0; t < MT_MAX; ++t) acc[i][t] = 0.f;
+        rowmt<T, R>(wm, dm, r, r1, rows, cols, row_bytes, xs4, S4, n, lane, acc);
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            if (r + i >= r1) break;
+#pragma unroll
+            for (int t = 0; t < MT_MAX; ++t) {
+                if (t >= n) break;
+                const float v = warp_sum(acc[i][t]);
+                if (lane == 0) y[(size_t) items[t] * y_ld + r + i] = v;
+            }
+        }
+    }
+}
+
+// the verify batch's routed items by local expert (one block of at least nb * k threads): for each expert picked,
+// cnt / off / list as k_moe_lists makes them (items in token order), and the experts in act[0 .. *n_act) in order of
+// first pick
+__global__ void k_moe_lists_v(const int* lids, int k, const int* nbp, int n_loc, int* cnt, int* off, int* list, int* act, int* n_act) {
+    __shared__ int sl[MT_MAX * 32], first[MT_MAX * 32], cg[MT_MAX * 32];
+    const int n = *nbp * k, i = threadIdx.x;
+    if (i < n) sl[i] = lids[i];
+    __syncthreads();
+    int s = -1;
+    if (i < n) {
+        s = sl[i];
+        int f = s >= 0, c = 0;
+        for (int j = 0; j < n; ++j)
+            if (sl[j] == s) { if (j < i) f = 0; ++c; }
+        first[i] = f;
+        cg[i] = c;
+    }
+    __syncthreads();
+    if (i < n && first[i]) {
+        int g = 0, o = 0;
+        for (int j = 0; j < i; ++j)
+            if (first[j]) { ++g; o += cg[j]; }
+        act[g] = s;
+        cnt[s] = cg[i];
+        off[s] = o;
+    }
+    if (i == 0) {
+        int g = 0;
+        for (int j = 0; j < n; ++j) g += first[j];
+        *n_act = g;
+    }
+    __syncthreads();
+    if (i < n && s >= 0) {
+        int r = 0;
+        for (int j = 0; j < i; ++j) r += sl[j] == s;
+        list[off[s] + r] = i;
     }
 }
 
@@ -763,6 +1154,18 @@ __global__ void ar_gather(float* out, ArShared* sh, int cards, int n, const int*
 }
 
 
+// AE_STAMP (diagnostics): each card's arrival at and exit from every exchange, by epoch, in mapped host memory
+// (g_stamp[slot * 8 + card * 2 + 0/1], ns of the GPU's global timer; slot e % 4096 for the batch exchanges, 4096 +
+// e % 4096 for the one-token ones); null: off
+__device__ unsigned long long* g_stamp = nullptr;
+__device__ __forceinline__ void stamp(unsigned e, int card, int which, bool one = false) {
+    unsigned long long* p = g_stamp;
+    if (!p) return;
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    p[(size_t) ((e & 4095u) + (one ? 4096u : 0u)) * 8 + card * 2 + which] = t;
+}
+
 // The two halves in one kernel: write this card's vector, raise the flag, wait for the others, sum.  float4 stores and
 // cache-bypassing float4 loads; this card's own part comes from its own memory (it is the same values the others read,
 // and the sum runs in card order on every card, so every card gets the same bits).
@@ -773,7 +1176,7 @@ __global__ void ar_fused(const float* local, ArShared* sh, int card, int cards, 
                          const float* parts = nullptr, const float* weights = nullptr, int kparts = 0, const int* extra = nullptr) {
     __shared__ int e;
     if (extra && *extra) ++cards;
-    if (threadIdx.x == 0) e = *epoch + 1;
+    if (threadIdx.x == 0) { e = *epoch + 1; stamp((unsigned) e, card, 0, true); }
     __syncthreads();
     float4* dst = reinterpret_cast<float4*>(sh->slot[card][e & 1]);
     const float4* src = reinterpret_cast<const float4*>(local);
@@ -799,6 +1202,7 @@ __global__ void ar_fused(const float* local, ArShared* sh, int card, int cards, 
     // back off between polls: each poll is a read across PCIe into host memory
     if (threadIdx.x < cards && threadIdx.x != card) while (sh->flag[threadIdx.x] < e) { if (backoff_ns) __nanosleep(backoff_ns); }
     __syncthreads();
+    if (threadIdx.x == 0) stamp((unsigned) e, card, 1, true);
     __threadfence_system();
     for (int i = threadIdx.x; i < n4; i += blockDim.x) {
         float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -907,6 +1311,44 @@ __global__ void ab_gather(const float* __restrict__ own, ArBig* sh, size_t slot_
 
 __global__ void ab_next(int* epoch) { *epoch = *epoch + 1; }
 
+// The verify step's all-reduce (a few rows): publish, flag, wait and sum in one kernel of gridDim.x blocks (all resident:
+// a few), as ar_fused but over the batch exchange.  The last block to publish raises the card's flag and moves the epoch
+// on (every block has read it by then).  Sums in member order, this card's own rows read locally: ab_gather's bits.
+__global__ void abv_fused(const float* __restrict__ own, ArBig* sh, size_t slot_n, int card, int cards, int width, const int* nbp, int* epoch,
+                          float* __restrict__ out, const int* extra, unsigned* counter) {
+    __shared__ unsigned e;
+    __shared__ bool last;
+    if (extra && *extra) ++cards;
+    if (threadIdx.x == 0) { e = (unsigned) *epoch + 1u; if (blockIdx.x == 0) stamp(e, card, 0); }
+    __syncthreads();
+    const int n4 = *nbp * width / 4;
+    float* dst = ab_slot(sh, slot_n, card, e);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x)
+        reinterpret_cast<float4*>(dst)[i] = reinterpret_cast<const float4*>(own)[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(counter, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (last && threadIdx.x == 0) {
+        __threadfence_system();
+        sh->flag[card] = (int) e;
+        *epoch = (int) e;
+        *counter = 0;
+    }
+    if (threadIdx.x < cards && threadIdx.x != card) while (sh->flag[threadIdx.x] < (int) e) { }
+    __syncthreads();
+    if (threadIdx.x == 0 && blockIdx.x == 0) stamp(e, card, 1);
+    __threadfence_system();
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
+        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int c = 0; c < cards; ++c) {
+            const float4 v = c == card ? reinterpret_cast<const float4*>(own)[i] : __ldcv(reinterpret_cast<const float4*>(ab_slot(sh, slot_n, c, e)) + i);
+            acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+        }
+        reinterpret_cast<float4*>(out)[i] = acc;
+    }
+}
+
 // ---- all-gather of a batch's rows: each card computed some ranges of every token's row (its segments) -----------
 // A card publishes only its segments, packed (w[card] floats a token), and copies in the others' segments.  Offsets
 // and lengths are multiples of 4, as is the row's ld.
@@ -952,6 +1394,53 @@ __global__ void ag_gather(float* __restrict__ out, int ld, ArBig* sh, size_t slo
             for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nb * l4; i += gridDim.x * blockDim.x) {
                 const int t = i / l4, j = (i % l4) * 4;
                 *reinterpret_cast<float4*>(out + (size_t) t * ld + off + j) = __ldcv(reinterpret_cast<const float4*>(src + (size_t) t * w + co + j));
+            }
+        }
+    }
+}
+
+// the verify step's all-gather in one kernel (as abv_fused: the last block to publish raises the flag)
+__global__ void agv_fused(float* __restrict__ buf, int ld, ArBig* sh, size_t slot_n, int card, int cards, AgSegs sg, const int* nbp, int* epoch,
+                          unsigned* counter) {
+    __shared__ unsigned e;
+    __shared__ bool last;
+    if (threadIdx.x == 0) { e = (unsigned) *epoch + 1u; if (blockIdx.x == 0) stamp(e, card, 0); }
+    __syncthreads();
+    const int nb = *nbp;
+    {
+        const int w = sg.w[card];
+        float* dst = ab_slot(sh, slot_n, card, e);
+        for (int s = 0; s < sg.n[card]; ++s) {
+            const int l4 = sg.len[card][s] / 4, off = sg.off[card][s], co = sg.coff[card][s];
+            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nb * l4; i += gridDim.x * blockDim.x) {
+                const int t = i / l4, j = (i % l4) * 4;
+                *reinterpret_cast<float4*>(dst + (size_t) t * w + co + j) = *reinterpret_cast<const float4*>(buf + (size_t) t * ld + off + j);
+            }
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(counter, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (last && threadIdx.x == 0) {
+        __threadfence_system();
+        sh->flag[card] = (int) e;
+        *epoch = (int) e;
+        *counter = 0;
+    }
+    if (threadIdx.x < cards && threadIdx.x != card) while (sh->flag[threadIdx.x] < (int) e) { }
+    __syncthreads();
+    if (threadIdx.x == 0 && blockIdx.x == 0) stamp(e, card, 1);
+    __threadfence_system();
+    for (int c = 0; c < cards; ++c) {
+        if (c == card) continue;
+        const float* src = ab_slot(sh, slot_n, c, e);
+        const int w = sg.w[c];
+        for (int s = 0; s < sg.n[c]; ++s) {
+            const int l4 = sg.len[c][s] / 4, off = sg.off[c][s], co = sg.coff[c][s];
+            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nb * l4; i += gridDim.x * blockDim.x) {
+                const int t = i / l4, j = (i % l4) * 4;
+                *reinterpret_cast<float4*>(buf + (size_t) t * ld + off + j) = __ldcv(reinterpret_cast<const float4*>(src + (size_t) t * w + co + j));
             }
         }
     }
@@ -1030,6 +1519,53 @@ __global__ void ab_attn_combine(ArBig* sh, size_t slot_n, int cards, int card, i
         float s = 0.f;
         for (int c = 0; c < cards; ++c) s += buf[c][2 + i] * __expf(buf[c][0] - M);
         out[((size_t) t * gridDim.x + blockIdx.x) * ATT_HD + i] = s / L;
+    }
+}
+
+// the verify step's attention exchange in one kernel: every card's partials (nb x n_q heads) published, then this card's
+// heads h_off .. h_off + hn of every token combined as ab_attn_combine does (block j takes pairs j, j + gridDim.x, ..)
+__global__ void abv_attn(ArBig* sh, size_t slot_n, int cards, int card, int n_q, int h_off, int hn, const float* __restrict__ own, const int* nbp,
+                         int* epoch, float* out, unsigned* counter) {
+    __shared__ unsigned e;
+    __shared__ bool last;
+    __shared__ float buf[4][ATT_HD + 2];
+    if (threadIdx.x == 0) { e = (unsigned) *epoch + 1u; if (blockIdx.x == 0) stamp(e, card, 0); }
+    __syncthreads();
+    const int nb = *nbp, n = nb * n_q * (ATT_HD + 2);
+    float* dst = ab_slot(sh, slot_n, card, e);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = own[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(counter, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (last && threadIdx.x == 0) {
+        __threadfence_system();
+        sh->flag[card] = (int) e;
+        *epoch = (int) e;
+        *counter = 0;
+    }
+    if (threadIdx.x < cards && threadIdx.x != card) while (sh->flag[threadIdx.x] < (int) e) { }
+    __syncthreads();
+    if (threadIdx.x == 0 && blockIdx.x == 0) stamp(e, card, 1);
+    __threadfence_system();
+    for (int pr = blockIdx.x; pr < nb * hn; pr += gridDim.x) {
+        const int t = pr / hn, hh = pr - t * hn, h = h_off + hh;
+        const size_t base = ((size_t) t * n_q + h) * (ATT_HD + 2);
+        for (int idx = threadIdx.x; idx < cards * (ATT_HD + 2); idx += blockDim.x) {
+            const int c = idx / (ATT_HD + 2), i = idx % (ATT_HD + 2);
+            buf[c][i] = c == card ? own[base + i] : __ldcv(ab_slot(sh, slot_n, c, e) + base + i);
+        }
+        __syncthreads();
+        float M = -1e30f;
+        for (int c = 0; c < cards; ++c) M = fmaxf(M, buf[c][0]);
+        float L = 0.f;
+        for (int c = 0; c < cards; ++c) L += buf[c][1] * __expf(buf[c][0] - M);
+        for (int i = threadIdx.x; i < ATT_HD; i += blockDim.x) {
+            float s = 0.f;
+            for (int c = 0; c < cards; ++c) s += buf[c][2 + i] * __expf(buf[c][0] - M);
+            out[((size_t) t * hn + hh) * ATT_HD + i] = s / L;
+        }
+        __syncthreads();
     }
 }
 
