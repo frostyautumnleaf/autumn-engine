@@ -2191,6 +2191,19 @@ static std::string read_file(const std::string& p) {
 //   --profile FILE      a Strata expert profile (STRP) to place the experts by, when the engine has none of its own
 //   --ids "1 2 3"       the prompt as token ids     --force "4 5"   feed these tokens as the continuation (no sampling)
 //   --dump FILE         the top 8 tokens and probabilities of each step, as JSON lines
+// "0,1,2" -> {0, 1, 2}
+static std::vector<int> parse_cards(const std::string& s) {
+    std::vector<int> v;
+    size_t p = 0;
+    while (p < s.size()) {
+        const size_t c = s.find(',', p);
+        v.push_back(std::atoi(s.substr(p, c == std::string::npos ? std::string::npos : c - p).c_str()));
+        if (c == std::string::npos) break;
+        p = c + 1;
+    }
+    return v;
+}
+
 static std::vector<int> parse_ids(const std::string& s) {
     std::vector<int> v;
     for (const char* p = s.c_str(); *p;) {
@@ -2537,7 +2550,8 @@ static int serve(const Model& m, int argc, char** argv) {
     srv::Server S(m, tok);
     int ctx = 65536;
     std::string mtp_opt = "auto", alias, strata_profile, mmproj;
-    int vcard = 0, vmin = 1024, vmax = 4096;
+    std::vector<int> vcards;   // the reader's cards: all by default
+    int vmin = 1024, vmax = 4096;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -2566,7 +2580,7 @@ static int serve(const Model& m, int argc, char** argv) {
         else if (a == "--profile") strata_profile = next();
         else if (a == "--mmproj") mmproj = next();
         else if (a == "--no-mmproj") mmproj = "off";
-        else if (a == "--vision-card") vcard = std::atoi(next().c_str());
+        else if (a == "--vision-card" || a == "--vision-cards") vcards = parse_cards(next());
         else if (a == "--image-min-tokens") vmin = std::max(1, std::atoi(next().c_str()));
         else if (a == "--image-max-tokens") vmax = std::max(1, std::atoi(next().c_str()));
         else if (a == "--allow-files") S.allow_files = true;
@@ -2610,7 +2624,8 @@ static int serve(const Model& m, int argc, char** argv) {
     std::unique_ptr<vis::Tower> tower;
     if (!mmproj.empty() && mmproj != "off") {
         tower = std::make_unique<vis::Tower>();
-        tower->load(mmproj, vcard, vmin, vmax);
+        if (vcards.empty()) { int nd = 0; CK(cudaGetDeviceCount(&nd)); for (int c = 0; c < std::min(nd, 3); ++c) vcards.push_back(c); }
+        tower->load(mmproj, vcards, vmin, vmax);
         S.vision = tower.get();
         S.vision_desc = mmproj.substr(mmproj.find_last_of('/') + 1);
     }
@@ -2643,7 +2658,8 @@ static int serve(const Model& m, int argc, char** argv) {
     srv::g_state = 1;
     std::fprintf(stderr, "ready: %s, context %d, MTP %s, chat format %s, %d prompt-cache snapshots of %.1f MiB, pictures %s\n", alias.c_str(), ctx,
                  S.mtp_desc.c_str(), S.fmt == chat::Fmt::Qwen4 ? "Qwen4" : "Qwen3.5/3.8", S.n_snap, S.snaps->total() / 1048576.0,
-                 tower ? (S.vision_desc + " on card " + std::to_string(vcard) + ", " + std::to_string(vmin) + "-" + std::to_string(vmax) + " tokens").c_str() : "off");
+                 tower ? (S.vision_desc + " on " + std::to_string(tower->parts.size()) + " card" + (tower->parts.size() > 1 ? "s" : "") + ", " + std::to_string(vmin) + "-" +
+                          std::to_string(vmax) + " tokens").c_str() : "off");
     S.worker();
     std::fprintf(stderr, "stopping\n");
     ::shutdown(S.listen_fd, SHUT_RDWR);
@@ -2652,11 +2668,12 @@ static int serve(const Model& m, int argc, char** argv) {
     return 0;
 }
 
-// the picture reader alone: autumn-engine vision <mmproj.gguf> <picture>... [--card N] [--reps N] [--min-tokens N]
+// the picture reader alone: autumn-engine vision <mmproj.gguf> <picture>... [--cards 0,1,2] [--reps N] [--min-tokens N]
 // [--max-tokens N] [--dump FILE] (the tokens as float32 rows) [--dump-pixels FILE] (the resized picture, RGB bytes)
 static int vision_cmd(int argc, char** argv) {
     std::vector<std::string> pics;
-    int card = 0, reps = 3, mn = 1024, mx = 4096;
+    std::vector<int> cards;
+    int reps = 3, mn = 1024, mx = 4096;
     std::string dump, dump_px;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2664,7 +2681,7 @@ static int vision_cmd(int argc, char** argv) {
             if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
-        if (a == "--card") card = std::stoi(val());
+        if (a == "--card" || a == "--cards") cards = parse_cards(val());
         else if (a == "--reps") reps = std::stoi(val());
         else if (a == "--min-tokens") mn = std::stoi(val());
         else if (a == "--max-tokens") mx = std::stoi(val());
@@ -2672,8 +2689,9 @@ static int vision_cmd(int argc, char** argv) {
         else if (a == "--dump-pixels") dump_px = val();
         else pics.push_back(a);
     }
+    if (cards.empty()) { int nd = 0; CK(cudaGetDeviceCount(&nd)); for (int c = 0; c < std::min(nd, 3); ++c) cards.push_back(c); }
     vis::Tower T;
-    T.load(argv[2], card, mn, mx);
+    T.load(argv[2], cards, mn, mx);
     std::vector<uint8_t> px;
     for (const auto& p : pics) {
         FILE* f = std::fopen(p.c_str(), "rb");
@@ -2690,14 +2708,11 @@ static int vision_cmd(int argc, char** argv) {
             const auto t0 = std::chrono::steady_clock::now();
             if (!T.encode_file(bytes.data(), bytes.size(), nx, ny, err)) { std::fprintf(stderr, "%s: %s\n", p.c_str(), err.c_str()); return 1; }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            std::printf("%s: %dx%d -> %d tokens (%dx%d): read %.1f ms, resize and patches %.1f ms, tower %.1f ms, in all %.1f ms\n", p.c_str(), T.last_w,
-                        T.last_h, nx * ny, nx, ny, T.t_decode, T.t_prep, T.t_tower, ms);
+            std::printf("%s: %dx%d -> %d tokens (%dx%d) on %d card%s: read %.1f ms, resize and patches %.1f ms, tower %.1f ms, in all %.1f ms\n", p.c_str(),
+                        T.last_w, T.last_h, nx * ny, nx, ny, T.last_parts, T.last_parts > 1 ? "s" : "", T.t_decode, T.t_prep, T.t_tower, ms);
             if (k == 0 && !dump.empty()) {
-                std::vector<float> e((size_t) nx * ny * T.P);
-                CK(cudaSetDevice(card));
-                CK(cudaMemcpy(e.data(), T.emb, e.size() * 4, cudaMemcpyDeviceToHost));
                 FILE* o = std::fopen(dump.c_str(), "wb");
-                std::fwrite(e.data(), 4, e.size(), o);
+                std::fwrite(T.out_h, 4, (size_t) nx * ny * T.P, o);
                 std::fclose(o);
             }
             if (T.debug_px) {

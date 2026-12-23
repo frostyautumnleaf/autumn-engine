@@ -2,7 +2,7 @@
 //
 // A ViT of 27 blocks (width 1152, 16 heads of 72, FFN 4304 with GELU) over the picture's 16x16 patches, a learned
 // position embedding (a 48x48 grid resized to the patch grid) and 2-D rope, then a merger that makes each 2x2 block of
-// patches one token of the language model's width (2048). One card does all of it:
+// patches one token of the language model's width (2048). The cards share each picture by rows (see Part):
 //   - the picture is resized on the card (bicubic in Pillow's fixed-point form, as llama.cpp's mtmd does), normalized
 //     and cut into patches in the merger's order (the 4 patches of a 2x2 block next to each other)
 //   - every matrix product on the tensor cores (fp16 inputs, float sums), the attention flash-style in one kernel
@@ -60,6 +60,7 @@ struct GemmArgs {
     // EP_QKV: the rope of q and k (columns < rope_cols, pairs in neighbouring columns), cos/sin by (position, pair)
     const float2* cs;
     int rope_cols, npx;
+    int m_off;   // EP_QKV: row 0's patch in the picture (a card's part of the rows)
 };
 
 // the patch at row m of the merger's order: (y, x) on the patch grid of npx columns
@@ -197,7 +198,7 @@ __global__ void __launch_bounds__(256, 2) k_gemm(GemmArgs a) {
                     if (n < a.rope_cols) {   // pair i of the head (columns 2i, 2i+1 = dims i, i+36): y for i < 18, x after
                         const int i = (n % 72) >> 1;
                         int y, x;
-                        patch_yx(m, a.npx, y, x);
+                        patch_yx(m + a.m_off, a.npx, y, x);
                         const float2 cs = a.cs[(i < 18 ? y : x) * 18 + (i < 18 ? i : i - 18)];
                         const float r0 = v0 * cs.x - v1 * cs.y, r1 = v0 * cs.y + v1 * cs.x;
                         v0 = r0;
@@ -245,34 +246,37 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     return *reinterpret_cast<const unsigned*>(&h);
 }
 
-// grid (ceil(n / 64), heads), 128 threads. q, k, v: rows of `ld` halves, head h at h*72, k after E, v after 2E.
-// sl2 = log2(e) / sqrt(72). out: rows of ldo halves, head h at h*72. PV16: each key tile's P V summed in fp16, then
-// added to the fp32 sums (the scores stay fp32)
+// grid (ceil(nq / 64), heads), 128 threads. Q: rows of ldq halves; K, V: rows of ldkv halves; head h at h*72 in each.
+// sl2 = log2(e) / sqrt(72). out: rows of ldo halves, head h at h*72. PV16: each key tile's P V summed in fp16, QK16:
+// each 16 dims of the scores, then added to the fp32 sums. MODE 0: all the keys; 1: the first keys, the running
+// state (sums, maxima, totals) left in st; 2: the rest of the keys after the state in st, then the output.
 __device__ __forceinline__ void mma8_h0(unsigned* c, const unsigned* a, unsigned b) {
     const unsigned z = 0;
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%5,%5};\n"
                  : "=r"(c[0]), "=r"(c[1])
                  : "r"(a[0]), "r"(a[1]), "r"(b), "r"(z));
 }
-template <bool PV16, bool QK16>
-__global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ qkv, int ld, int E, int n, float sl2, __half* __restrict__ out, int ldo) {
+template <bool PV16, bool QK16, int MODE>
+__global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ Qp, int ldq, const __half* __restrict__ Kp, const __half* __restrict__ Vp, int ldkv,
+                                              int nq, int n, float sl2, __half* __restrict__ out, int ldo, float* __restrict__ st) {
     __shared__ __align__(16) __half sQ[AT][AD];
     __shared__ __align__(16) __half sK[2][AT][AD];
     __shared__ __align__(16) __half sV[2][AT][AD];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int q0 = blockIdx.x * AT, h = blockIdx.y;
-    const __half* Q = qkv + h * AD;
-    const __half* K = qkv + E + h * AD;
-    const __half* V = qkv + 2 * E + h * AD;
+    const __half* Q = Qp + h * AD;
+    const __half* K = Kp + h * AD;
+    const __half* V = Vp + h * AD;
+    float* stb = st + (size_t) (blockIdx.y * gridDim.x + blockIdx.x) * 40 * 128 + tid;   // this thread's state: 40 floats, 128 apart
 
     for (int id = tid; id < AT * 9; id += 128) {
         const int r = id / 9, c = id % 9, q = q0 + r;
-        cp16(&sQ[r][c * 8], Q + (size_t) (q < n ? q : 0) * ld + c * 8, q < n);
+        cp16(&sQ[r][c * 8], Q + (size_t) (q < nq ? q : 0) * ldq + c * 8, q < nq);
     }
     auto load_kv = [&](int buf, int k0) {
         for (int id = tid; id < AT * 9; id += 128) {
             const int r = id / 9, c = id % 9, k = k0 + r;
-            const size_t off = (size_t) (k < n ? k : 0) * ld + c * 8;
+            const size_t off = (size_t) (k < n ? k : 0) * ldkv + c * 8;
             cp16(&sK[buf][r][c * 8], K + off, k < n);
             cp16(&sV[buf][r][c * 8], V + off, k < n);
         }
@@ -288,11 +292,19 @@ __global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ qkv, in
     ldsm2(qa8, &sQ[warp * 16 + (lane & 15)][64]);
 
     float o[9][4];
-#pragma unroll
-    for (int d = 0; d < 9; ++d)
-#pragma unroll
-        for (int e = 0; e < 4; ++e) o[d][e] = 0.f;
     float mx[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    if constexpr (MODE == 2) {
+#pragma unroll
+        for (int d = 0; d < 9; ++d)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) o[d][e] = stb[(d * 4 + e) * 128];
+        mx[0] = stb[36 * 128]; mx[1] = stb[37 * 128]; l[0] = stb[38 * 128]; l[1] = stb[39 * 128];
+    } else {
+#pragma unroll
+        for (int d = 0; d < 9; ++d)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) o[d][e] = 0.f;
+    }
 
     const int nt = (n + AT - 1) / AT;
     for (int kt = 0; kt < nt; ++kt) {
@@ -401,6 +413,14 @@ __global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ qkv, in
         if (kt + 1 < nt) cp_wait<0>();
         __syncthreads();
     }
+    if constexpr (MODE == 1) {
+#pragma unroll
+        for (int d = 0; d < 9; ++d)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) stb[(d * 4 + e) * 128] = o[d][e];
+        stb[36 * 128] = mx[0]; stb[37 * 128] = mx[1]; stb[38 * 128] = l[0]; stb[39 * 128] = l[1];
+        return;
+    }
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
         float s = l[hh];
@@ -408,7 +428,7 @@ __global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ qkv, in
         s += __shfl_xor_sync(0xffffffffu, s, 2);
         const float inv = 1.f / s;
         const int q = q0 + warp * 16 + g + hh * 8;
-        if (q >= n) continue;
+        if (q >= nq) continue;
         __half* orow = out + (size_t) q * ldo + h * AD;
 #pragma unroll
         for (int d = 0; d < 9; ++d)
@@ -476,10 +496,10 @@ __global__ void k_resample(const uint8_t* __restrict__ src, int src_pitch, uint8
 // the resized picture (uint8 RGB, w x h) to patches in the merger's order: row m = patch (y, x), its 768 values in the
 // patch weight's order (channel, row, column), each (v / 255 - mean) / std
 __global__ void k_patchify(const uint8_t* __restrict__ img, int pitch, int npx, float* __restrict__ out, float m0, float m1, float m2, float s0,
-                           float s1, float s2) {
+                           float s1, float s2, int m_off) {
     const int m = blockIdx.x;
     int py, px;
-    patch_yx(m, npx, py, px);
+    patch_yx(m + m_off, npx, py, px);
     for (int i = threadIdx.x; i < 768; i += blockDim.x) {
         const int c = i >> 8, ky = (i >> 4) & 15, kx = i & 15;
         const float v = img[(size_t) (py * 16 + ky) * pitch + (size_t) (px * 16 + kx) * 3 + c] / 255.0f;
@@ -490,10 +510,10 @@ __global__ void k_patchify(const uint8_t* __restrict__ img, int pitch, int npx, 
 
 // the 48x48 position embedding resized to the patch grid (bilinear, corners aligned: ggml_interpolate), in the merger's
 // order: pos[m][e]
-__global__ void k_pos_resize(const float* __restrict__ pe, int side, int E, int npx, int npy, float* __restrict__ pos) {
+__global__ void k_pos_resize(const float* __restrict__ pe, int side, int E, int npx, int npy, float* __restrict__ pos, int m_off) {
     const int m = blockIdx.x;
     int py, px;
-    patch_yx(m, npx, py, px);
+    patch_yx(m + m_off, npx, py, px);
     const float sf0 = npx > 1 && side > 1 ? (float) (npx - 1) / (side - 1) : (float) npx / side;
     const float sf1 = npy > 1 && side > 1 ? (float) (npy - 1) / (side - 1) : (float) npy / side;
     const float fy = (float) py / sf1, fx = (float) px / sf0;
@@ -560,6 +580,32 @@ __global__ void k_rope_table(float2* cs, int n_pos, float theta_scale) {
 }
 
 // ---- the tower ---------------------------------------------------------------------------------------------------
+// One part a card: the patches (rows) of a picture are cut between the cards by their speed; each card runs every
+// block on its rows, and in each block the cards trade their keys and values through pinned RAM (the cards have no
+// peer access): a card's attention first runs over its own keys while the others' arrive, then over theirs.
+struct Part {
+    int dev = 0;
+    double share = 1.0;           // of the rows
+    int cap = 0;                  // rows the buffers hold
+    int r0 = 0, n = 0;            // this picture's rows: r0 .. r0 + n
+    cudaStream_t s = nullptr, sc = nullptr, sx = nullptr;   // compute; the weights; the keys' and values' trade
+    cudaEvent_t ev_in[2], ev_free[2], ev_qkv, ev_sent[2], ev_recv[2], ev_used, ev_rgb, ev_a, ev_b, ev_c;
+    uint8_t* slot[2] = {nullptr, nullptr};
+    uint8_t* arena = nullptr;
+    size_t arena_bytes = 0;
+    float* x = nullptr;           // the residual stream, n x E
+    __half *hbuf = nullptr, *qkv = nullptr, *mid = nullptr;
+    __half* kvo = nullptr;        // the other parts' keys and values, rows of 2E
+    float* ast = nullptr;         // the attention's running state between its two passes
+    float* emb = nullptr;         // this part's tokens, n / 4 x P
+    float *patch_w = nullptr, *patch_b = nullptr, *pos48 = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
+    __half *mm0_w = nullptr, *mm2_w = nullptr;
+    float2* rope_cs = nullptr;
+    int* rs_tab = nullptr;
+    size_t rs_cap = 0;
+    size_t bytes_dev = 0;
+};
+
 struct Tower {
     // shape (from the mmproj)
     int L = 0, E = 0, H = 0, F = 0, FP = 0, PS = 16, P = 2048, side = 48;
@@ -570,37 +616,29 @@ struct Tower {
     // their power limit, so the tower gains about a fifth); against a float32 reference the tokens' relative error
     // goes from 1.3e-3 to 1.9e-3 (AE_VIS_ACC=32: fp32 throughout; 16: all three; gemm, pv: one of them)
     bool h16 = true, pv16 = true, qk16 = true;
-    int card = 0;
+    int card = 0;                 // the first part's card (it decodes and resizes the picture)
+    int min_split = 1536;         // fewer patches: the first card alone
     bool loaded = false;
+    std::vector<Part> parts;
 
     // one block's weights, the same layout in pinned RAM and in a card slot
     size_t o_qkv = 0, o_out = 0, o_up = 0, o_down = 0, o_vec = 0, rec = 0;
     size_t v_qkv_b = 0, v_out_b = 0, v_up_b = 0, v_down_b = 0, v_ln1_w = 0, v_ln1_b = 0, v_ln2_w = 0, v_ln2_b = 0, n_vec = 0;
-    uint8_t* host = nullptr;   // L records
-    uint8_t* slot[2] = {nullptr, nullptr};
-
-    float *patch_w = nullptr, *patch_b = nullptr, *pos48 = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
-    __half *mm0_w = nullptr, *mm2_w = nullptr;
-    // activations for up to max_tokens * 4 patches
-    int max_patches = 0;
-    float* x = nullptr;
-    __half *hbuf = nullptr, *qkv = nullptr, *mid = nullptr;
-    float* emb = nullptr;   // the output: tokens x P floats
-    float2* rope_cs = nullptr;
-    int rope_n = 0;
-    int* rs_tab = nullptr;   // resize bounds and weights
-    size_t rs_cap = 0;
-    size_t bytes_dev = 0;
-    cudaStream_t s = nullptr, sc = nullptr;
-    cudaEvent_t ev_in[2], ev_free[2], ev_a, ev_b, ev_c;
+    uint8_t* host = nullptr;      // L records
+    __half* kvh[2] = {nullptr, nullptr};   // the trade's pinned rows: every row's keys and values (2E), by block parity
+    uint8_t* rgb_pin = nullptr;   // the resized picture on its way to the other cards
+    float* out_h = nullptr;       // the tokens of the last picture (pinned): nx * ny rows of P floats
+    int max_patches = 0, rope_n = 2048;
+    size_t bytes_pinned = 0;
 
     std::vector<uint8_t>* debug_px = nullptr;   // when set: the resized picture is copied here
     // timings of the last picture (ms)
     double t_prep = 0, t_tower = 0;
+    int last_parts = 1;
 
-    void dev_alloc(void** p, size_t bytes) {
-        if (cudaMalloc(p, bytes) != cudaSuccess) throw std::runtime_error("picture reader: out of memory on card " + std::to_string(card));
-        bytes_dev += bytes;
+    void dev_alloc(Part& pt, void** p, size_t bytes) {
+        if (cudaMalloc(p, bytes) != cudaSuccess) throw std::runtime_error("picture reader: out of memory on card " + std::to_string(pt.dev));
+        pt.bytes_dev += bytes;
     }
 
     // the size a w x h picture is resized to (qwen3vl smart_resize: multiples of 32, at least min_tokens and at most
@@ -622,9 +660,29 @@ struct Tower {
         th = std::max(f, h_bar);
     }
 
-    // load the mmproj; the card's buffers sized for pictures up to max_tok tokens
-    void load(const std::string& path, int card_, int min_tok, int max_tok) {
-        card = card_;
+    // a part's arena: x, hbuf, qkv, mid, kvo, ast, emb for `rows` rows of its own and `others` of the other cards
+    // (the first part's also takes the picture while it is decoded and resized: see encode)
+    struct Lay { size_t x, hbuf, qkv, mid, kvo, ast, emb, total; };
+    Lay layout(int rows, int others) const {
+        auto al = [](size_t v) { return (v + 255) / 256 * 256; };
+        const size_t R = (size_t) rows + GBM;
+        Lay y{};
+        size_t o = 0;
+        y.x = o; o += al(R * E * 4);
+        y.hbuf = o; o += al(R * E * 2);
+        y.qkv = o; o += al(R * 3 * E * 2);
+        y.mid = o; o += al(R * std::max(FP, 4 * E) * 2);
+        y.kvo = o; o += al((size_t) others * 2 * E * 2);
+        y.ast = o; o += al((R / AT + 1) * H * 40 * 128 * 4);
+        y.emb = o; o += al((R / 4 + 1) * P * 4);
+        y.total = o;
+        return y;
+    }
+
+    // load the mmproj onto the cards (the first decodes and resizes); buffers for pictures up to max_tok tokens
+    void load(const std::string& path, const std::vector<int>& cards, int min_tok, int max_tok) {
+        if (cards.empty()) throw std::runtime_error("picture reader: no card");
+        card = cards[0];
         min_tokens = min_tok;
         max_tokens = max_tok;
         if (const char* v = std::getenv("AE_VIS_ACC")) {
@@ -633,6 +691,7 @@ struct Tower {
             pv16 = a == "16" || a == "pv";
             qk16 = a == "16";
         }
+        if (const char* v = std::getenv("AE_VIS_MIN_SPLIT")) min_split = std::atoi(v);
         const auto t0 = std::chrono::steady_clock::now();
         Model m(path);
         if (m.s("clip.projector_type") != "qwen3vl_merger") throw std::runtime_error("picture reader: projector " + m.s("clip.projector_type") + " is not qwen3vl_merger");
@@ -667,7 +726,11 @@ struct Tower {
         int dev0 = 0;
         cudaGetDevice(&dev0);
         cudaSetDevice(card);
-        if (cudaHostAlloc((void**) &host, rec * L, cudaHostAllocPortable) != cudaSuccess) throw std::runtime_error("picture reader: no pinned RAM for the weights");
+        auto pin = [&](void** p, size_t bytes) {
+            if (cudaHostAlloc(p, bytes, cudaHostAllocPortable) != cudaSuccess) throw std::runtime_error("picture reader: no pinned RAM");
+            bytes_pinned += bytes;
+        };
+        pin((void**) &host, rec * L);
 
         auto to_f32 = [&](const Tensor& tt, size_t i) -> float {
             if (tt.type == T_F32) return reinterpret_cast<const float*>(tt.data)[i];
@@ -702,104 +765,180 @@ struct Tower {
             return base + (hd < AD / 2 ? 2 * hd : 2 * (hd - AD / 2) + 1);
         };
         auto same = [](int r) { return r; };
-        std::vector<std::thread> th;
-        const int NT = 16;
-        for (int w = 0; w < NT; ++w)
-            th.emplace_back([&, w]() {
-                for (int l = w; l < L; l += NT) {
-                    uint8_t* R = host + rec * l;
-                    const std::string p = "v.blk." + std::to_string(l) + ".";
-                    put_mat(m.get(p + "attn_qkv.weight"), (__half*) (R + o_qkv), 3 * E, E, E, qk_perm);
-                    put_mat(m.get(p + "attn_out.weight"), (__half*) (R + o_out), E, E, E, same);
-                    put_mat(m.get(p + "ffn_up.weight"), (__half*) (R + o_up), F, E, E, same);
-                    put_mat(m.get(p + "ffn_down.weight"), (__half*) (R + o_down), E, F, FP, same);
-                    float* vec = (float*) (R + o_vec);
-                    put_vec(m.get(p + "attn_qkv.bias"), vec + v_qkv_b, 3 * E, qk_perm);
-                    put_vec(m.get(p + "attn_out.bias"), vec + v_out_b, E, same);
-                    put_vec(m.get(p + "ffn_up.bias"), vec + v_up_b, F, same);
-                    put_vec(m.get(p + "ffn_down.bias"), vec + v_down_b, E, same);
-                    put_vec(m.get(p + "ln1.weight"), vec + v_ln1_w, E, same);
-                    put_vec(m.get(p + "ln1.bias"), vec + v_ln1_b, E, same);
-                    put_vec(m.get(p + "ln2.weight"), vec + v_ln2_w, E, same);
-                    put_vec(m.get(p + "ln2.bias"), vec + v_ln2_b, E, same);
-                }
-            });
-        for (auto& t : th) t.join();
-
-        // the rest stays on the card
-        std::vector<float> f32;
-        auto up_f32 = [&](const Tensor& tt, float** dst, size_t n) {
-            f32.resize(n);
-            for (size_t i = 0; i < n; ++i) f32[i] = to_f32(tt, i);
-            dev_alloc((void**) dst, n * 4);
-            CK(cudaMemcpy(*dst, f32.data(), n * 4, cudaMemcpyHostToDevice));
-        };
-        // the still picture's patch weights: the two temporal halves of the 3-D patch kernel added (the same frame twice)
+        {
+            std::vector<std::thread> th;
+            const int NT = 16;
+            for (int w = 0; w < NT; ++w)
+                th.emplace_back([&, w]() {
+                    for (int l = w; l < L; l += NT) {
+                        uint8_t* R = host + rec * l;
+                        const std::string p = "v.blk." + std::to_string(l) + ".";
+                        put_mat(m.get(p + "attn_qkv.weight"), (__half*) (R + o_qkv), 3 * E, E, E, qk_perm);
+                        put_mat(m.get(p + "attn_out.weight"), (__half*) (R + o_out), E, E, E, same);
+                        put_mat(m.get(p + "ffn_up.weight"), (__half*) (R + o_up), F, E, E, same);
+                        put_mat(m.get(p + "ffn_down.weight"), (__half*) (R + o_down), E, F, FP, same);
+                        float* vec = (float*) (R + o_vec);
+                        put_vec(m.get(p + "attn_qkv.bias"), vec + v_qkv_b, 3 * E, qk_perm);
+                        put_vec(m.get(p + "attn_out.bias"), vec + v_out_b, E, same);
+                        put_vec(m.get(p + "ffn_up.bias"), vec + v_up_b, F, same);
+                        put_vec(m.get(p + "ffn_down.bias"), vec + v_down_b, E, same);
+                        put_vec(m.get(p + "ln1.weight"), vec + v_ln1_w, E, same);
+                        put_vec(m.get(p + "ln1.bias"), vec + v_ln1_b, E, same);
+                        put_vec(m.get(p + "ln2.weight"), vec + v_ln2_w, E, same);
+                        put_vec(m.get(p + "ln2.bias"), vec + v_ln2_b, E, same);
+                    }
+                });
+            for (auto& t : th) t.join();
+        }
+        // what every card keeps: the patch embedding, the position grid, the merger
+        std::vector<float> patch_f((size_t) E * 3 * PS * PS), patch_bf(E), pos_f((size_t) E * side * side), post_wf(E), post_bf(E), mm0_bf(4 * E), mm2_bf(P);
         {
             const Tensor& w0 = m.get("v.patch_embd.weight");
-            const Tensor* w1 = m.find("v.patch_embd.weight.1");
-            const size_t n = (size_t) E * 3 * PS * PS;
-            f32.resize(n);
-            for (size_t i = 0; i < n; ++i) f32[i] = to_f32(w0, i) + (w1 ? to_f32(*w1, i) : 0.f);
-            dev_alloc((void**) &patch_w, n * 4);
-            CK(cudaMemcpy(patch_w, f32.data(), n * 4, cudaMemcpyHostToDevice));
+            const Tensor* w1 = m.find("v.patch_embd.weight.1");   // the two temporal halves of the 3-D kernel added (one frame twice)
+            for (size_t i = 0; i < patch_f.size(); ++i) patch_f[i] = to_f32(w0, i) + (w1 ? to_f32(*w1, i) : 0.f);
+            auto fill = [&](const Tensor& tt, std::vector<float>& v) { for (size_t i = 0; i < v.size(); ++i) v[i] = to_f32(tt, i); };
+            fill(m.get("v.patch_embd.bias"), patch_bf);
+            fill(pe, pos_f);
+            fill(m.get("v.post_ln.weight"), post_wf);
+            fill(m.get("v.post_ln.bias"), post_bf);
+            fill(m.get("mm.0.bias"), mm0_bf);
+            fill(m.get("mm.2.bias"), mm2_bf);
         }
-        up_f32(m.get("v.patch_embd.bias"), &patch_b, E);
-        up_f32(pe, &pos48, (size_t) E * side * side);
-        up_f32(m.get("v.post_ln.weight"), &post_w, E);
-        up_f32(m.get("v.post_ln.bias"), &post_b, E);
-        up_f32(m.get("mm.0.bias"), &mm0_b, 4 * E);
-        up_f32(m.get("mm.2.bias"), &mm2_b, P);
-        {
-            std::vector<__half> hb((size_t) 4 * E * 4 * E);
-            auto up_h = [&](const Tensor& tt, __half** dst, int rows, int cols) {
-                hb.resize((size_t) rows * cols);
-                put_mat(tt, hb.data(), rows, cols, cols, same);
-                dev_alloc((void**) dst, hb.size() * 2);
-                CK(cudaMemcpy(*dst, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice));
-            };
-            up_h(m.get("mm.0.weight"), &mm0_w, 4 * E, 4 * E);
-            up_h(m.get("mm.2.weight"), &mm2_w, P, 4 * E);
-        }
+        std::vector<__half> mm0_h((size_t) 4 * E * 4 * E), mm2_h((size_t) P * 4 * E);
+        put_mat(m.get("mm.0.weight"), mm0_h.data(), 4 * E, 4 * E, 4 * E, same);
+        put_mat(m.get("mm.2.weight"), mm2_h.data(), P, 4 * E, 4 * E, same);
         if (out_of_range) std::fprintf(stderr, "picture reader: %ld weights are outside fp16's range\n", (long) out_of_range);
 
         max_patches = max_tokens * 4;
-        const size_t MP = (size_t) max_patches + GBM;
-        dev_alloc((void**) &slot[0], rec);
-        dev_alloc((void**) &slot[1], rec);
-        dev_alloc((void**) &x, MP * E * 4);
-        dev_alloc((void**) &hbuf, MP * E * 2);
-        dev_alloc((void**) &qkv, MP * 3 * E * 2);
-        dev_alloc((void**) &mid, MP * FP * 2);
-        CK(cudaMemset(mid, 0, MP * FP * 2));
-        dev_alloc((void**) &emb, (size_t) max_tokens * P * 4);
-        rope_n = 2048;
-        dev_alloc((void**) &rope_cs, (size_t) rope_n * 18 * sizeof(float2));
-        k_rope_table<<<(rope_n * 18 + 255) / 256, 256>>>(rope_cs, rope_n, powf(10000.f, -2.0f / (AD / 2)));
-        CK(cudaGetLastError());
-        CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-        CK(cudaStreamCreateWithFlags(&sc, cudaStreamNonBlocking));
-        for (int i = 0; i < 2; ++i) {
-            CK(cudaEventCreateWithFlags(&ev_in[i], cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&ev_free[i], cudaEventDisableTiming));
+        parts.assign(cards.size(), Part{});
+        for (size_t i = 0; i < cards.size(); ++i) parts[i].dev = cards[i];
+        // the rows by the cards' speed: a few matrix products on each
+        set_shares();
+        for (size_t i = 0; i < parts.size(); ++i) {
+            Part& pt = parts[i];
+            CK(cudaSetDevice(pt.dev));
+            pt.cap = parts.size() == 1 ? max_patches : std::min(max_patches, (int) std::ceil(max_patches * pt.share) + 4 * AT);
+            if (i == 0) pt.cap = std::max(pt.cap, std::min(max_patches, min_split + 4 * AT));   // small pictures: the first card alone
+            auto up = [&](float** d, const std::vector<float>& v) { dev_alloc(pt, (void**) d, v.size() * 4); CK(cudaMemcpy(*d, v.data(), v.size() * 4, cudaMemcpyHostToDevice)); };
+            auto uph = [&](__half** d, const std::vector<__half>& v) { dev_alloc(pt, (void**) d, v.size() * 2); CK(cudaMemcpy(*d, v.data(), v.size() * 2, cudaMemcpyHostToDevice)); };
+            up(&pt.patch_w, patch_f); up(&pt.patch_b, patch_bf); up(&pt.pos48, pos_f); up(&pt.post_w, post_wf); up(&pt.post_b, post_bf);
+            up(&pt.mm0_b, mm0_bf); up(&pt.mm2_b, mm2_bf);
+            uph(&pt.mm0_w, mm0_h); uph(&pt.mm2_w, mm2_h);
+            dev_alloc(pt, (void**) &pt.slot[0], rec);
+            dev_alloc(pt, (void**) &pt.slot[1], rec);
+            // the others' rows: at most a picture's rows less this card's least share of them
+            const int others = parts.size() == 1 ? 0 : max_patches - (int) std::floor(max_patches * pt.share) + 2 * AT;
+            const Lay y = layout(pt.cap, std::min(others, max_patches));
+            pt.arena_bytes = y.total;
+            dev_alloc(pt, (void**) &pt.arena, y.total);
+            pt.x = (float*) (pt.arena + y.x);
+            pt.hbuf = (__half*) (pt.arena + y.hbuf);
+            pt.qkv = (__half*) (pt.arena + y.qkv);
+            pt.mid = (__half*) (pt.arena + y.mid);
+            pt.kvo = (__half*) (pt.arena + y.kvo);
+            pt.ast = (float*) (pt.arena + y.ast);
+            pt.emb = (float*) (pt.arena + y.emb);
+            dev_alloc(pt, (void**) &pt.rope_cs, (size_t) rope_n * 18 * sizeof(float2));
+            k_rope_table<<<(rope_n * 18 + 255) / 256, 256>>>(pt.rope_cs, rope_n, powf(10000.f, -2.0f / (AD / 2)));
+            CK(cudaGetLastError());
+            CK(cudaStreamCreateWithFlags(&pt.s, cudaStreamNonBlocking));
+            CK(cudaStreamCreateWithFlags(&pt.sc, cudaStreamNonBlocking));
+            CK(cudaStreamCreateWithFlags(&pt.sx, cudaStreamNonBlocking));
+            for (int k = 0; k < 2; ++k) {
+                CK(cudaEventCreateWithFlags(&pt.ev_in[k], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&pt.ev_free[k], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&pt.ev_sent[k], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&pt.ev_recv[k], cudaEventDisableTiming));
+            }
+            CK(cudaEventCreateWithFlags(&pt.ev_qkv, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&pt.ev_used, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&pt.ev_rgb, cudaEventDisableTiming));
+            CK(cudaEventCreate(&pt.ev_a));
+            CK(cudaEventCreate(&pt.ev_b));
+            CK(cudaEventCreate(&pt.ev_c));
+            CK(cudaDeviceSynchronize());
         }
-        CK(cudaEventCreate(&ev_a));
-        CK(cudaEventCreate(&ev_b));
-        CK(cudaEventCreate(&ev_c));
-        CK(cudaDeviceSynchronize());
+        cudaSetDevice(card);
+        if (parts.size() > 1) {
+            pin((void**) &kvh[0], (size_t) max_patches * 2 * E * 2);
+            pin((void**) &kvh[1], (size_t) max_patches * 2 * E * 2);
+            pin((void**) &rgb_pin, (size_t) max_patches * PS * PS * 3);
+        }
+        pin((void**) &out_h, (size_t) max_tokens * P * 4);
         cudaSetDevice(dev0);
         loaded = true;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "picture reader: %d blocks, width %d, card %d: %.0f MiB on the card, %.0f MiB of pinned RAM, %d to %d tokens a picture, loaded in %.1f s\n",
-                     L, E, card, bytes_dev / 1048576.0, rec * L / 1048576.0, min_tokens, max_tokens, ms / 1000);
+        std::string where;
+        for (auto& pt : parts) {
+            char b[96];
+            std::snprintf(b, sizeof b, "%scard %d (%.0f%% of the rows, %.0f MiB)", where.empty() ? "" : ", ", pt.dev, 100 * pt.share, pt.bytes_dev / 1048576.0);
+            where += b;
+        }
+        std::fprintf(stderr, "picture reader: %d blocks, width %d, on %s; %.0f MiB of pinned RAM, %d to %d tokens a picture, loaded in %.1f s\n",
+                     L, E, where.c_str(), bytes_pinned / 1048576.0, min_tokens, max_tokens, ms / 1000);
+    }
+
+    // each card's share of the rows: AE_VIS_SPLIT=a,b,c, else by the speed of a matrix product the size of a
+    // block's QKV for a 1920x1080 picture, run long enough for the power limit to show
+    void set_shares() {
+        std::vector<double> sp(parts.size(), 1.0);
+        if (const char* v = std::getenv("AE_VIS_SPLIT")) {
+            std::string a = v;
+            size_t i = 0, p0 = 0;
+            while (i < parts.size() && p0 <= a.size()) {
+                const size_t c = a.find(',', p0);
+                sp[i++] = std::max(0.05, std::atof(a.substr(p0, c == std::string::npos ? std::string::npos : c - p0).c_str()));
+                if (c == std::string::npos) break;
+                p0 = c + 1;
+            }
+        } else if (parts.size() > 1) {
+            const int M = 4096, N = 3 * E, K = E;
+            for (size_t i = 0; i < parts.size(); ++i) {
+                CK(cudaSetDevice(parts[i].dev));
+                __half *a = nullptr, *b = nullptr, *c = nullptr;
+                CK(cudaMalloc(&a, (size_t) M * K * 2));
+                CK(cudaMalloc(&b, (size_t) N * K * 2));
+                CK(cudaMalloc(&c, (size_t) M * N * 2));
+                CK(cudaMemset(a, 0, (size_t) M * K * 2));
+                CK(cudaMemset(b, 0, (size_t) N * K * 2));
+                cudaStream_t st;
+                CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+                cudaEvent_t e0, e1;
+                CK(cudaEventCreate(&e0));
+                CK(cudaEventCreate(&e1));
+                GemmArgs ga{a, K, b, K, M, N, K, nullptr, c, N, nullptr, 0, 0, 0};
+                const dim3 grid((N + GBN - 1) / GBN, (M + GBM - 1) / GBM);
+                for (int r = 0; r < 60; ++r) {   // warm up and reach the clocks the card holds
+                    if (r == 40) CK(cudaEventRecord(e0, st));
+                    k_gemm<EP_F16, true><<<grid, 256, GST * (GBM + GBN) * 64, st>>>(ga);
+                }
+                CK(cudaEventRecord(e1, st));
+                CK(cudaEventSynchronize(e1));
+                float ms = 1;
+                CK(cudaEventElapsedTime(&ms, e0, e1));
+                sp[i] = 1.0 / std::max(1e-3f, ms);
+                CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1)); CK(cudaStreamDestroy(st));
+                CK(cudaFree(a)); CK(cudaFree(b)); CK(cudaFree(c));
+            }
+        }
+        double tot = 0;
+        for (double v : sp) tot += v;
+        for (size_t i = 0; i < parts.size(); ++i) parts[i].share = sp[i] / tot;
     }
 
     template <int EPI>
-    void gemm(const __half* A, int lda, const __half* B, int ldb, int M, int N, int K, const float* bias, void* C, int ldc, int npx = 0) {
-        GemmArgs a{A, lda, B, ldb, M, N, K, bias, C, ldc, rope_cs, 2 * E, npx};
+    void gemm(Part& pt, const __half* A, int lda, const __half* B, int ldb, int M, int N, int K, const float* bias, void* C, int ldc, int npx = 0) {
+        GemmArgs a{A, lda, B, ldb, M, N, K, bias, C, ldc, pt.rope_cs, 2 * E, npx, pt.r0};
         dim3 grid((N + GBN - 1) / GBN, (M + GBM - 1) / GBM);
-        if (h16) k_gemm<EPI, true><<<grid, 256, GST * (GBM + GBN) * 64, s>>>(a);
-        else k_gemm<EPI, false><<<grid, 256, GST * (GBM + GBN) * 64, s>>>(a);
+        if (h16) k_gemm<EPI, true><<<grid, 256, GST * (GBM + GBN) * 64, pt.s>>>(a);
+        else k_gemm<EPI, false><<<grid, 256, GST * (GBM + GBN) * 64, pt.s>>>(a);
+    }
+    template <int MODE>
+    void attn(Part& pt, const __half* K, const __half* V, int ldkv, int nk, float sl2) {
+        const dim3 ag((pt.n + AT - 1) / AT, H);
+        if (pv16 && qk16) k_attn<true, true, MODE><<<ag, 128, 0, pt.s>>>(pt.qkv, 3 * E, K, V, ldkv, pt.n, nk, sl2, pt.hbuf, E, pt.ast);
+        else if (pv16) k_attn<true, false, MODE><<<ag, 128, 0, pt.s>>>(pt.qkv, 3 * E, K, V, ldkv, pt.n, nk, sl2, pt.hbuf, E, pt.ast);
+        else k_attn<false, false, MODE><<<ag, 128, 0, pt.s>>>(pt.qkv, 3 * E, K, V, ldkv, pt.n, nk, sl2, pt.hbuf, E, pt.ast);
     }
 
     // the resize's weights for one dimension (llama.cpp's precompute_weights: bicubic a = -0.5, 22 fraction bits)
@@ -842,10 +981,14 @@ struct Tower {
         return ksize;
     }
 
-    // a picture already on the card (uint8 RGB rows of `pitch` bytes) to its tokens: emb[0 .. nx*ny) x P floats on
-    // the card (row = ty * nx + tx). The source may sit in `mid` (the decoders put it there).
+    // where the first card keeps the picture while it is decoded and resized: from the start of its qkv to the end of
+    // its arena (free until the blocks start), the decoded picture at the end
+    size_t pic_room() const { const Part& p = parts[0]; return p.arena_bytes - (size_t) ((uint8_t*) p.qkv - p.arena); }
+    uint8_t* pic_src(size_t bytes) const { const Part& p = parts[0]; return p.arena + p.arena_bytes - (bytes + 255) / 256 * 256; }
+
+    // a picture already on the first card (uint8 RGB rows of `pitch` bytes, at pic_src) to its tokens: out_h[0 ..
+    // nx*ny) x P floats (row = ty * nx + tx)
     void encode(const uint8_t* src, int w, int h, int pitch, int& nx, int& ny) {
-        cudaSetDevice(card);
         int tw, th;
         target(w, h, tw, th);
         const int npx = tw / PS, npy = th / PS, M = npx * npy;
@@ -853,20 +996,40 @@ struct Tower {
         nx = npx / 2;
         ny = npy / 2;
         if (std::max(npx, npy) > rope_n) throw std::runtime_error("picture reader: the picture is too large");
-        const auto t0 = std::chrono::steady_clock::now();
-        CK(cudaEventRecord(ev_a, s));
+        // the rows of each card: by share, in whole tiles of the attention's 64 queries
+        const int np = M < min_split || parts.size() == 1 ? 1 : (int) parts.size();
+        last_parts = np;
+        {
+            double acc = 0;
+            int r = 0;
+            for (int i = 0; i < (int) parts.size(); ++i) {
+                Part& pt = parts[i];
+                if (i >= np) { pt.r0 = M; pt.n = 0; continue; }
+                acc += np == 1 ? 1.0 : pt.share;
+                int e = i == np - 1 ? M : std::min(M, (int) std::lround(M * acc / AT) * AT);
+                e = std::max(e, r);
+                pt.r0 = r;
+                pt.n = e - r;
+                if (pt.n > pt.cap) throw std::runtime_error("picture reader: a card's part is above its buffers");
+                r = e;
+            }
+        }
+        Part& p0 = parts[0];
+        CK(cudaSetDevice(p0.dev));
+        CK(cudaEventRecord(p0.ev_a, p0.s));
 
-        // resize: horizontal into x's memory (as bytes), vertical into hbuf's memory, both only when the size changes
+        // resize on the first card: horizontal into the start of its qkv (as bytes), vertical into its x, both only
+        // when the size changes
         std::vector<int> bh, wh, bv, wv;
         const bool need_h = tw != w, need_v = th != h;
         int kh = 0, kv = 0;
         if (need_h) kh = resize_weights(w, tw, bh, wh);
         if (need_v) kv = resize_weights(h, th, bv, wv);
         const size_t tab = bh.size() + wh.size() + bv.size() + wv.size();
-        if (tab > rs_cap) {
-            if (rs_tab) cudaFree(rs_tab);
-            rs_cap = tab + 4096;
-            dev_alloc((void**) &rs_tab, rs_cap * 4);
+        if (tab > p0.rs_cap) {
+            if (p0.rs_tab) cudaFree(p0.rs_tab);
+            p0.rs_cap = tab + 4096;
+            dev_alloc(p0, (void**) &p0.rs_tab, p0.rs_cap * 4);
         }
         std::vector<int> all;
         all.reserve(tab);
@@ -874,85 +1037,167 @@ struct Tower {
         all.insert(all.end(), wh.begin(), wh.end());
         all.insert(all.end(), bv.begin(), bv.end());
         all.insert(all.end(), wv.begin(), wv.end());
-        if (!all.empty()) CK(cudaMemcpyAsync(rs_tab, all.data(), all.size() * 4, cudaMemcpyHostToDevice, s));
-        const int* d_bh = rs_tab;
+        if (!all.empty()) CK(cudaMemcpyAsync(p0.rs_tab, all.data(), all.size() * 4, cudaMemcpyHostToDevice, p0.s));
+        const int* d_bh = p0.rs_tab;
         const int* d_wh = d_bh + bh.size();
         const int* d_bv = d_wh + wh.size();
         const int* d_wv = d_bv + bv.size();
         const uint8_t* cur = src;
         int cur_pitch = pitch;
-        uint8_t* tmp_h = (uint8_t*) x;
-        uint8_t* tmp_v = (uint8_t*) hbuf;
+        uint8_t* tmp_h = (uint8_t*) p0.qkv;
+        uint8_t* tmp_v = (uint8_t*) p0.x;
+        const size_t rgb = (size_t) tw * th * 3;
+        if (rgb > (size_t) ((uint8_t*) p0.qkv - (uint8_t*) p0.x)) throw std::runtime_error("picture reader: the picture is too large");
         if (need_h) {
-            if ((size_t) tw * 3 * h > (size_t) (max_patches + GBM) * E * 4) throw std::runtime_error("picture reader: the picture is too large");
-            k_resample<<<dim3((tw * 3 + 255) / 256, h), 256, 0, s>>>(cur, cur_pitch, tmp_h, tw * 3, tw, h, d_bh, d_wh, kh, 1);
+            if ((uint8_t*) p0.qkv + (size_t) tw * 3 * h > src) throw std::runtime_error("picture reader: the picture is too large");
+            k_resample<<<dim3((tw * 3 + 255) / 256, h), 256, 0, p0.s>>>(cur, cur_pitch, tmp_h, tw * 3, tw, h, d_bh, d_wh, kh, 1);
             cur = tmp_h;
             cur_pitch = tw * 3;
         }
         if (need_v) {
-            k_resample<<<dim3((tw * 3 + 255) / 256, th), 256, 0, s>>>(cur, cur_pitch, tmp_v, tw * 3, tw, th, d_bv, d_wv, kv, 0);
+            k_resample<<<dim3((tw * 3 + 255) / 256, th), 256, 0, p0.s>>>(cur, cur_pitch, tmp_v, tw * 3, tw, th, d_bv, d_wv, kv, 0);
+            cur = tmp_v;
+            cur_pitch = tw * 3;
+        } else if (cur != tmp_v) {   // the resized picture in x's memory, packed, for the other cards and the patches
+            CK(cudaMemcpy2DAsync(tmp_v, (size_t) tw * 3, cur, cur_pitch, (size_t) tw * 3, th, cudaMemcpyDeviceToDevice, p0.s));
             cur = tmp_v;
             cur_pitch = tw * 3;
         }
         if (debug_px) {
-            debug_px->resize((size_t) tw * th * 3);
-            CK(cudaMemcpy2DAsync(debug_px->data(), (size_t) tw * 3, cur, cur_pitch, (size_t) tw * 3, th, cudaMemcpyDeviceToHost, s));
-            CK(cudaStreamSynchronize(s));
+            debug_px->resize(rgb);
+            CK(cudaMemcpyAsync(debug_px->data(), cur, rgb, cudaMemcpyDeviceToHost, p0.s));
+            CK(cudaStreamSynchronize(p0.s));
         }
-        // patches (fp32, M x 768) into qkv's memory, the resized position embedding into mid's
-        float* patches = (float*) qkv;
-        float* pos = (float*) mid;
-        k_patchify<<<M, 256, 0, s>>>(cur, cur_pitch, npx, patches, mean[0], mean[1], mean[2], sd[0], sd[1], sd[2]);
-        k_pos_resize<<<M, 256, 0, s>>>(pos48, side, E, npx, npy, pos);
-        k_patch_embed<<<dim3((E + 63) / 64, (M + 63) / 64), 256, 0, s>>>(patches, patch_w, patch_b, pos, x, M, E);
-        if (FP > F) CK(cudaMemset2DAsync(mid + F, (size_t) FP * 2, 0, (size_t) (FP - F) * 2, M, s));   // the FFN's padding columns: 0
-        CK(cudaEventRecord(ev_b, s));
+        // the resized picture to the other cards (into the start of their qkv)
+        if (np > 1) {
+            CK(cudaMemcpyAsync(rgb_pin, cur, rgb, cudaMemcpyDeviceToHost, p0.s));
+            CK(cudaEventRecord(p0.ev_rgb, p0.s));
+            for (int i = 1; i < np; ++i) {
+                Part& pt = parts[i];
+                CK(cudaSetDevice(pt.dev));
+                CK(cudaEventRecord(pt.ev_a, pt.s));
+                CK(cudaStreamWaitEvent(pt.s, p0.ev_rgb, 0));
+                CK(cudaMemcpyAsync(pt.qkv, rgb_pin, rgb, cudaMemcpyHostToDevice, pt.s));
+            }
+        }
+        // each card: its rows' patches and position embedding (fp32, into mid), the patch embedding into x
+        for (int i = 0; i < np; ++i) {
+            Part& pt = parts[i];
+            CK(cudaSetDevice(pt.dev));
+            const uint8_t* img = i == 0 ? cur : (const uint8_t*) pt.qkv;
+            float* patches = (float*) pt.mid;
+            float* pos = patches + (size_t) pt.n * 768;
+            if (i == 0) {   // x holds the picture until the patches are cut: they go to qkv's memory first
+                patches = (float*) pt.qkv;
+                pos = (float*) pt.mid;
+            }
+            k_patchify<<<pt.n, 256, 0, pt.s>>>(img, tw * 3, npx, patches, mean[0], mean[1], mean[2], sd[0], sd[1], sd[2], pt.r0);
+            k_pos_resize<<<pt.n, 256, 0, pt.s>>>(pt.pos48, side, E, npx, npy, pos, pt.r0);
+            k_patch_embed<<<dim3((E + 63) / 64, (pt.n + 63) / 64), 256, 0, pt.s>>>(patches, pt.patch_w, pt.patch_b, pos, pt.x, pt.n, E);
+            if (FP > F) CK(cudaMemset2DAsync(pt.mid + F, (size_t) FP * 2, 0, (size_t) (FP - F) * 2, pt.n, pt.s));   // the FFN's padding columns: 0
+            CK(cudaEventRecord(pt.ev_b, pt.s));
+        }
 
-        // the blocks, weights streamed one ahead
-        auto fetch = [&](int l) {
+        // the blocks, weights streamed one ahead on every card
+        auto fetch = [&](Part& pt, int l) {
             const int sl = l & 1;
-            if (l >= 2) CK(cudaStreamWaitEvent(sc, ev_free[sl], 0));
-            CK(cudaMemcpyAsync(slot[sl], host + rec * l, rec, cudaMemcpyHostToDevice, sc));
-            CK(cudaEventRecord(ev_in[sl], sc));
+            if (l >= 2) CK(cudaStreamWaitEvent(pt.sc, pt.ev_free[sl], 0));
+            CK(cudaMemcpyAsync(pt.slot[sl], host + rec * l, rec, cudaMemcpyHostToDevice, pt.sc));
+            CK(cudaEventRecord(pt.ev_in[sl], pt.sc));
         };
-        fetch(0);
-        if (L > 1) fetch(1);
+        for (int i = 0; i < np; ++i) {
+            CK(cudaSetDevice(parts[i].dev));
+            fetch(parts[i], 0);
+            if (L > 1) fetch(parts[i], 1);
+        }
         const float sl2 = 1.4426950408889634f / std::sqrt((float) AD);
         for (int l = 0; l < L; ++l) {
             const int sl = l & 1;
-            CK(cudaStreamWaitEvent(s, ev_in[sl], 0));
-            const uint8_t* R = slot[sl];
-            const float* vec = (const float*) (R + o_vec);
-            k_ln<<<(M + 7) / 8, 256, 0, s>>>(x, E, vec + v_ln1_w, vec + v_ln1_b, hbuf, E, M, eps);
-            gemm<EP_QKV>(hbuf, E, (const __half*) (R + o_qkv), E, M, 3 * E, E, vec + v_qkv_b, qkv, 3 * E, npx);
-            const dim3 ag((M + AT - 1) / AT, H);
-            if (pv16 && qk16) k_attn<true, true><<<ag, 128, 0, s>>>(qkv, 3 * E, E, M, sl2, hbuf, E);
-            else if (pv16) k_attn<true, false><<<ag, 128, 0, s>>>(qkv, 3 * E, E, M, sl2, hbuf, E);
-            else k_attn<false, false><<<ag, 128, 0, s>>>(qkv, 3 * E, E, M, sl2, hbuf, E);
-            gemm<EP_RES>(hbuf, E, (const __half*) (R + o_out), E, M, E, E, vec + v_out_b, x, E);
-            k_ln<<<(M + 7) / 8, 256, 0, s>>>(x, E, vec + v_ln2_w, vec + v_ln2_b, hbuf, E, M, eps);
-            gemm<EP_GELU>(hbuf, E, (const __half*) (R + o_up), E, M, F, E, vec + v_up_b, mid, FP);
-            gemm<EP_RES>(mid, FP, (const __half*) (R + o_down), FP, M, E, FP, vec + v_down_b, x, E);
-            CK(cudaEventRecord(ev_free[sl], s));
-            if (l + 2 < L) fetch(l + 2);
+            for (int i = 0; i < np; ++i) {   // LN, QKV with the rope
+                Part& pt = parts[i];
+                CK(cudaSetDevice(pt.dev));
+                CK(cudaStreamWaitEvent(pt.s, pt.ev_in[sl], 0));
+                const uint8_t* R = pt.slot[sl];
+                const float* vec = (const float*) (R + o_vec);
+                k_ln<<<(pt.n + 7) / 8, 256, 0, pt.s>>>(pt.x, E, vec + v_ln1_w, vec + v_ln1_b, pt.hbuf, E, pt.n, eps);
+                gemm<EP_QKV>(pt, pt.hbuf, E, (const __half*) (R + o_qkv), E, pt.n, 3 * E, E, vec + v_qkv_b, pt.qkv, 3 * E, npx);
+                if (np > 1) CK(cudaEventRecord(pt.ev_qkv, pt.s));
+            }
+            if (np > 1) {
+                for (int i = 0; i < np; ++i) {   // its keys and values out to RAM (once every card has taken block l - 2's)
+                    Part& pt = parts[i];
+                    CK(cudaSetDevice(pt.dev));
+                    CK(cudaStreamWaitEvent(pt.sx, pt.ev_qkv, 0));
+                    if (l >= 2) for (int q = 0; q < np; ++q) CK(cudaStreamWaitEvent(pt.sx, parts[q].ev_recv[sl], 0));
+                    CK(cudaMemcpy2DAsync(kvh[sl] + (size_t) pt.r0 * 2 * E, (size_t) 2 * E * 2, pt.qkv + E, (size_t) 3 * E * 2, (size_t) 2 * E * 2, pt.n,
+                                         cudaMemcpyDeviceToHost, pt.sx));
+                    CK(cudaEventRecord(pt.ev_sent[sl], pt.sx));
+                }
+                for (int i = 0; i < np; ++i) {   // the attention over its own keys
+                    Part& pt = parts[i];
+                    CK(cudaSetDevice(pt.dev));
+                    attn<1>(pt, pt.qkv + E, pt.qkv + 2 * E, 3 * E, pt.n, sl2);
+                }
+                for (int i = 0; i < np; ++i) {   // the others' keys and values in (the rows before its own, then after)
+                    Part& pt = parts[i];
+                    CK(cudaSetDevice(pt.dev));
+                    if (l >= 1) CK(cudaStreamWaitEvent(pt.sx, pt.ev_used, 0));
+                    size_t row = 0;
+                    for (int q = 0; q < np; ++q) {
+                        if (q == i) continue;
+                        CK(cudaStreamWaitEvent(pt.sx, parts[q].ev_sent[sl], 0));
+                        CK(cudaMemcpyAsync(pt.kvo + row * 2 * E, kvh[sl] + (size_t) parts[q].r0 * 2 * E, (size_t) parts[q].n * 2 * E * 2,
+                                           cudaMemcpyHostToDevice, pt.sx));
+                        row += parts[q].n;
+                    }
+                    CK(cudaEventRecord(pt.ev_recv[sl], pt.sx));
+                }
+            }
+            for (int i = 0; i < np; ++i) {   // the attention's rest, then the block's other half
+                Part& pt = parts[i];
+                CK(cudaSetDevice(pt.dev));
+                const uint8_t* R = pt.slot[sl];
+                const float* vec = (const float*) (R + o_vec);
+                if (np > 1) {
+                    CK(cudaStreamWaitEvent(pt.s, pt.ev_recv[sl], 0));
+                    attn<2>(pt, pt.kvo, pt.kvo + E, 2 * E, M - pt.n, sl2);
+                    CK(cudaEventRecord(pt.ev_used, pt.s));
+                } else attn<0>(pt, pt.qkv + E, pt.qkv + 2 * E, 3 * E, pt.n, sl2);
+                gemm<EP_RES>(pt, pt.hbuf, E, (const __half*) (R + o_out), E, pt.n, E, E, vec + v_out_b, pt.x, E);
+                k_ln<<<(pt.n + 7) / 8, 256, 0, pt.s>>>(pt.x, E, vec + v_ln2_w, vec + v_ln2_b, pt.hbuf, E, pt.n, eps);
+                gemm<EP_GELU>(pt, pt.hbuf, E, (const __half*) (R + o_up), E, pt.n, F, E, vec + v_up_b, pt.mid, FP);
+                gemm<EP_RES>(pt, pt.mid, FP, (const __half*) (R + o_down), FP, pt.n, E, FP, vec + v_down_b, pt.x, E);
+                CK(cudaEventRecord(pt.ev_free[sl], pt.s));
+                if (l + 2 < L) fetch(pt, l + 2);
+            }
         }
-        // the merger: post-norm, 4 neighbouring patches as one row of 4E, then mm.0, GELU, mm.2
-        k_ln<<<(M + 7) / 8, 256, 0, s>>>(x, E, post_w, post_b, hbuf, E, M, eps);
-        const int T = M / 4;
-        gemm<EP_GELU>(hbuf, 4 * E, mm0_w, 4 * E, T, 4 * E, 4 * E, mm0_b, mid, 4 * E);
-        gemm<EP_F32>(mid, 4 * E, mm2_w, 4 * E, T, P, 4 * E, mm2_b, emb, P);
-        CK(cudaGetLastError());
-        CK(cudaEventRecord(ev_c, s));
-        CK(cudaEventSynchronize(ev_c));
+        // the merger on each card's rows: post-norm, 4 neighbouring patches as one row of 4E, then mm.0, GELU, mm.2;
+        // the tokens to RAM
+        for (int i = 0; i < np; ++i) {
+            Part& pt = parts[i];
+            CK(cudaSetDevice(pt.dev));
+            k_ln<<<(pt.n + 7) / 8, 256, 0, pt.s>>>(pt.x, E, pt.post_w, pt.post_b, pt.hbuf, E, pt.n, eps);
+            const int T = pt.n / 4;
+            gemm<EP_GELU>(pt, pt.hbuf, 4 * E, pt.mm0_w, 4 * E, T, 4 * E, 4 * E, pt.mm0_b, pt.mid, 4 * E);
+            gemm<EP_F32>(pt, pt.mid, 4 * E, pt.mm2_w, 4 * E, T, P, 4 * E, pt.mm2_b, pt.emb, P);
+            CK(cudaGetLastError());
+            CK(cudaMemcpyAsync(out_h + (size_t) (pt.r0 / 4) * P, pt.emb, (size_t) T * P * 4, cudaMemcpyDeviceToHost, pt.s));
+            CK(cudaEventRecord(pt.ev_c, pt.s));
+        }
+        for (int i = 0; i < np; ++i) { CK(cudaSetDevice(parts[i].dev)); CK(cudaEventSynchronize(parts[i].ev_c)); }
         float a_ms = 0, b_ms = 0;
-        CK(cudaEventElapsedTime(&a_ms, ev_a, ev_b));
-        CK(cudaEventElapsedTime(&b_ms, ev_b, ev_c));
+        CK(cudaSetDevice(p0.dev));
+        CK(cudaEventElapsedTime(&a_ms, p0.ev_a, p0.ev_b));
         t_prep = a_ms;
-        t_tower = b_ms;
-        (void) t0;
+        t_tower = 0;
+        for (int i = 0; i < np; ++i) {   // to the last card's end (each card's own clock, from its own start)
+            CK(cudaSetDevice(parts[i].dev));
+            CK(cudaEventElapsedTime(&b_ms, parts[i].ev_b, parts[i].ev_c));
+            t_tower = std::max(t_tower, (double) b_ms);
+        }
     }
 
-    // a picture file's bytes (PNG or JPEG) to its tokens (see encode); false with `err` when it cannot be read
+    // a picture file's bytes (PNG or JPEG) to its tokens in out_h (see encode); false with `err` when it cannot be read
     img::Jpeg jpeg;
     double t_decode = 0;
     int last_w = 0, last_h = 0;
@@ -962,19 +1207,25 @@ struct Tower {
         cudaGetDevice(&dev0);
         cudaSetDevice(card);
         const auto t0 = std::chrono::steady_clock::now();
-        const size_t cap = (size_t) (max_patches + GBM) * FP * 2;
         int w = 0, h = 0;
         const img::Fmt f = img::sniff(data, n);
         bool ok = false;
+        uint8_t* src = nullptr;
+        auto room = [&](int ww, int hh) {   // the decoded picture at the end of the first card's room, the resize's first pass before it
+            int tw, th;
+            target(ww, hh, tw, th);
+            const size_t need = (size_t) ww * hh * 3 + 256 + (tw != ww ? (size_t) tw * 3 * hh : 0);
+            if (need > pic_room()) { err = "the picture is too large (" + std::to_string(ww) + "x" + std::to_string(hh) + ")"; return false; }
+            src = pic_src((size_t) ww * hh * 3);
+            return true;
+        };
         if (f == img::F_PNG) {
-            ok = img::png_decode(data, n, rgb_h, w, h, err);
-            if (ok && (size_t) w * h * 3 > cap) { ok = false; err = "the picture is too large (" + std::to_string(w) + "x" + std::to_string(h) + ")"; }
-            if (ok) CK(cudaMemcpyAsync(mid, rgb_h.data(), (size_t) w * h * 3, cudaMemcpyHostToDevice, s));
+            ok = img::png_decode(data, n, rgb_h, w, h, err) && room(w, h);
+            if (ok) CK(cudaMemcpyAsync(src, rgb_h.data(), (size_t) w * h * 3, cudaMemcpyHostToDevice, parts[0].s));
         } else if (f == img::F_JPEG) {
             if (!jpeg.init()) err = "nvJPEG could not start";
             else if (!jpeg.info(data, n, w, h)) err = "the JPEG could not be read";
-            else if ((size_t) w * h * 3 > cap) err = "the picture is too large (" + std::to_string(w) + "x" + std::to_string(h) + ")";
-            else ok = jpeg.decode(data, n, (uint8_t*) mid, w, s, err);
+            else if (room(w, h)) ok = jpeg.decode(data, n, src, w, parts[0].s, err);
         } else {
             err = "the picture is neither PNG nor JPEG";
         }
@@ -982,7 +1233,7 @@ struct Tower {
         if (ok) {
             last_w = w;
             last_h = h;
-            encode((const uint8_t*) mid, w, h, w * 3, nx, ny);
+            encode(src, w, h, w * 3, nx, ny);
         }
         cudaSetDevice(dev0);
         return ok;

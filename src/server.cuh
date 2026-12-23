@@ -535,9 +535,7 @@ struct Server {
                     return fail(j, 400, "picture " + std::to_string(&pc - j.pics.data() + 1) + ": " + (vision ? err : "no picture reader"));
                 }
                 if (nx != pc.nx || ny != pc.ny) { --met.busy; e->trim_spans(start); return fail(j, 500, "picture reader: unexpected token grid"); }
-                pc.emb.resize((size_t) pc.n * e->h.E);
-                CK(cudaSetDevice(vision->card));
-                CK(cudaMemcpy(pc.emb.data(), vision->emb, pc.emb.size() * 4, cudaMemcpyDeviceToHost));
+                pc.emb.assign(vision->out_h, vision->out_h + (size_t) pc.n * e->h.E);
                 e->spans.push_back({pc.p0, pc.n, nx, ny, pc.key, pc.emb.data()});
                 ++s.pictures;
                 s.picture_tokens += pc.n;
@@ -1114,7 +1112,9 @@ struct Server {
         if (vision) {
             Value v = Value::object();
             v.set("mmproj", vision_desc);
-            v.set("card", vision->card);
+            Value vc = Value::array();
+            for (const auto& pt : vision->parts) vc.push(pt.dev);
+            v.set("cards", vc);
             v.set("image_min_tokens", vision->min_tokens);
             v.set("image_max_tokens", vision->max_tokens);
             o.set("vision", v);
