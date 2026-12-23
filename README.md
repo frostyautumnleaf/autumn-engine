@@ -45,7 +45,7 @@ started by Natter's own run file (below) on the same PC, the same day, prompts o
 
 The user's own figure for Strata's prompt speed is about 3,500 tok/s; on this PC with Natter's run file Strata measured
 171 to 519 tok/s (its `prompt eval` lines, prompts sent through its `/v1/chat/completions`). The engine passes 3,500
-tok/s from about 20,000 tokens on. Below 1,536 tokens (`AE_LP_MIN`) a prompt takes the batched path: 240 to 320 tok/s
+tok/s somewhere between 16,000 and 45,000 tokens. Below 1,536 tokens (`AE_LP_MIN`) a prompt takes the batched path: 240 to 320 tok/s
 on prompts of 30 tokens. Loading: 15 to 23 s when the file is in the page cache (plus 17 s for the layer-split copy),
 about 105 s from the SSD at its usual 400 MB/s.
 
@@ -264,8 +264,8 @@ chunk takes about 50 ms a DeltaNet layer and 82 ms an attention layer (card 2: 6
 because every chunk streams 4 to 7 GiB of weights per card and a single chunk leaves two cards idle.
 
 Checked: the five prompts above give 62, 63, 64, 60 and 64 of 64 top-1 agreements with llama.cpp (313 of 320; the
-batched path gives 312, and the decode alone moves between 310 and 312 when one kernel's rounding changes, so these
-are near-tie flips, not errors); p5_long's mean max|dp| 0.027.
+batched path gives 312, and changing the rounding of one prefill kernel alone moves the total between 310 and 312, so
+these are near-tie flips, not errors); p5_long's mean max|dp| 0.027.
 
 ## How a short prompt runs (batched prefill)
 
