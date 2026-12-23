@@ -15,8 +15,9 @@ It runs Swift-Qwen4-35B-A3B Q8 and Qwen3.8-Flash-Next Q6 end to end: tokenizer, 
 | Routed experts that do not fit on the cards, on the CPU (AVX2 Q8_0 / Q6_K), the CPU a fourth member of each layer's FFN all-reduce | done |
 | Expert placement by a routing profile (counted while running, saved per model) | done |
 | Greedy and temperature / top-k / top-p sampling | done |
-| Prefill | **layer-split** (prompts of 1,536 tokens or more): whole layers per card on the tensor cores, chunks of 4,096 tokens passed from card to card; **3,984 tok/s on a 44,775-token prompt, 3,471 tok/s on 245,819 tokens**, 2.2x to 7.7x the speed Strata measured on the same prompts (below). Shorter prompts: batches of 128 tokens through the decode's layout (`--no-batch`: token by token) |
+| Prefill | **layer-split** (prompts of 1,536 tokens or more): whole layers per card on the tensor cores, chunks of 4,096 tokens passed from card to card, also for the new tokens of a conversation's next turn; **3,984 tok/s on a 44,775-token prompt, 3,471 tok/s on 245,819 tokens**, 2.2x to 7.7x the speed Strata measured on the same prompts (below). Shorter prompts: batches of 128 tokens through the decode's layout (`--no-batch`: token by token) |
 | MTP head / speculative decoding | **done**: the model's own MTP block (`--mtp model`) or an MTP file (`--mtp FILE`), drafts verified in one batch over the cards; greedy output the same as plain decoding's (every verified row gets the one-token path's exact bits; see "Same input, same output"); **118 to 121 tok/s** on Swift (plain 74), Strata's own MTP 74 to 90 (below) |
+| Pictures | **done**: the Qwen3-VL picture reader of the model's mmproj on all three cards, PNG and JPEG, `image_url` in the server; a 1920x1080 picture read in 0.28-0.29 s (one card: 0.69 s), its tokens within 1.2-2.2e-3 of a float32 reference; **time to the first token 2.65-2.70 s against Strata's 5.76-5.88 s (2.2x)** on a ~2,090-token prompt with one picture (below) |
 | Server (HTTP / OpenAI API) | **done** (`serve`): chat and text completions, streaming with the speed in every chunk, tool calls, reasoning, logprobs, a prompt cache with snapshots of the recurrent state, metrics; experts moved between the CPU and the cards as the requests' routing changes. Against Strata with its MTP drafter through the same client: time to the first token 1.4x to 7x shorter, decoding 1.3x to 1.6x faster on code and tool use, the same on prose (below) |
 
 ## Speed
@@ -145,7 +146,7 @@ socket is open from the start; `/health` says `loading` (503) until the model is
 
 | endpoint | what |
 |---|---|
-| `POST /v1/chat/completions` (`/chat/completions`) | the model's chat format (Qwen4 for Swift, Qwen3.8's own), `tools` and `tool_choice` (`auto`, `none`, `required`, a named function), reasoning in `reasoning_content` (`reasoning_effort` / `chat_template_kwargs.enable_thinking`, `reasoning_format: none` leaves the `<think>` text in the content), `stop`, `logprobs` / `top_logprobs` (up to 20), `seed`, `temperature` / `top_p` / `top_k` / `min_p`, presence / frequency / repetition penalties, `logit_bias`, `max_tokens` / `max_completion_tokens` |
+| `POST /v1/chat/completions` (`/chat/completions`) | the model's chat format (Qwen4 for Swift, Qwen3.8's own), pictures as `image_url` parts (next section), `tools` and `tool_choice` (`auto`, `none`, `required`, a named function), reasoning in `reasoning_content` (`reasoning_effort` / `chat_template_kwargs.enable_thinking`, `reasoning_format: none` leaves the `<think>` text in the content), `stop`, `logprobs` / `top_logprobs` (up to 20), `seed`, `temperature` / `top_p` / `top_k` / `min_p`, presence / frequency / repetition penalties, `logit_bias`, `max_tokens` / `max_completion_tokens` |
 | `POST /v1/completions` (`/completion`) | raw text or token ids, no chat format |
 | `GET /v1/models`, `/props`, `/health` | the model, its context, MTP, sampling defaults, snapshot size |
 | `GET /metrics` | Prometheus text: requests, prompt and generated tokens, cached prompt tokens, drafts kept, time in prefill and decode |
@@ -174,7 +175,8 @@ ids; `"timings_per_token": false` leaves the per-chunk timings out.
 `prompt_n` (prompt tokens taken from the cache / computed), `prompt_ms`, `prompt_per_second`, `prompt_path` (`cache`,
 `batched`, `layer-split`, or two parts with `+`), `predicted_n`, `predicted_per_second` (after the first token),
 `draft_n`, `draft_n_accepted`, `draft_acceptance`, `rounds`, `tokens_per_round`, `ngram_rounds`, `restore_ms`,
-`snapshot_ms`, `mtp_catchup_ms`, `cpu_experts_prefill_ms`, `cpu_experts_share` (the share of the decode's expert picks
+`snapshot_ms`, `mtp_catchup_ms`, `images_n` / `image_tokens` / `image_ms` (the pictures read for this request),
+`cpu_experts_prefill_ms`, `cpu_experts_share` (the share of the decode's expert picks
 the CPU computed), `experts_moved`, `total_ms`. The server's log has one line a request with the same figures.
 
 **The prompt cache.** The DeltaNet layers' state cannot be rolled back to an earlier position, so the server keeps
@@ -208,6 +210,86 @@ experts and has about a fifth of them in RAM, so prose that picks experts the ca
 section). `tests/server_test.py` checks the server's answers against `run`'s, streaming against non-streaming, the
 cache and snapshots against fresh prompts, tool calls, stop strings, logprobs, errors and cancellation (a client that
 goes away stops its request).
+
+## Pictures
+
+    ./autumn-engine serve <model.gguf> --port 8080 -c 65536        # finds mmproj*.gguf next to the model
+    ./autumn-engine vision <mmproj.gguf> a.png b.jpg --reps 3       # the reader alone: its timings, --dump FILE its tokens
+
+A chat message's content may hold `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` parts
+(PNG or JPEG; `--allow-files` also takes `file://` URLs and absolute paths on the server's machine). Options:
+`--mmproj FILE` (default: the first `mmproj*.gguf` in the model's folder), `--no-mmproj`, `--vision-cards 0,1,2`
+(default all three), `--image-min-tokens N` / `--image-max-tokens N` (1,024 and 4,096, llama.cpp's and Strata's
+settings: a picture is resized to a multiple of 32 pixels a side with its token count in that range, so 1920x1080
+becomes 1920x1088, 60x34 = 2,040 tokens). `/props` lists the reader under `vision`. The prompt cache keys picture
+tokens by a hash of the picture's bytes: a conversation's next turn takes an earlier picture from the cache with the
+rest of the prompt, and only pictures the cache does not hold are read.
+
+**The reader** (`src/vision.cuh`, `src/image.cuh`), for the mmproj of the Qwen3.5 / 3.6 / 4 models (`qwen3vl_merger`:
+27 ViT blocks of width 1152, 16 heads, 16x16 patches, 2-D rope, then a 2x2 merger to the language model's width):
+
+- **Reading the file**: PNG with libpng, JPEG with libjpeg-turbo (its default decoding, so the pixels are Pillow's,
+  which the model's own processor uses; `AE_JPEG=gpu`: nvJPEG on the card, 5-15 ms faster, but it enlarges the
+  colour planes by repeating samples, which moves pixels at colour edges by up to 91 levels).
+- **Resize, normalise, patches** on the first card: bicubic in Pillow's fixed-point form, as llama.cpp's reader does
+  (byte for byte the same pixels as Pillow on every test picture), the patches cut in the merger's order. 2 ms.
+- **The blocks on all three cards**: each card takes a share of the patches (rows), measured at load from a matrix
+  product on each card (34 / 35 / 31% here; card 2 is held to 100 W), and runs every block on them. In each block the
+  cards trade their keys and values through pinned RAM (no P2P between the cards): each card's go out in two pieces,
+  and a card's attention runs over its own keys first, then over each piece of the others' as it lands (the softmax
+  state carried between the passes). The weights (824 MB as fp16) wait in pinned RAM and stream into three slots on
+  each card, behind the keys and values on the same copy engine. Pictures under 1,536 patches stay on the first card.
+- **Kernels**: tensor-core matrix products with fp32 sums, the rope applied to the products' float results, flash
+  attention in one kernel with the softmax in float. `AE_VIS_ACC=16` sums in fp16 within each tile instead: 43 ms
+  faster on 1920x1080 (216 against 259 ms), the tokens' error 2.0e-3 instead of 1.2e-3, the answers the same on the 12
+  test requests; not the default.
+
+1920x1080 (2,040 tokens), `autumn-engine vision`, three cards:
+
+| picture | read | resize, patches | tower | in all |
+|---|---|---|---|---|
+| ui / chart / scene PNG | 17-19 ms | 2.0 ms | 265-268 ms | 287-290 ms |
+| ui / chart / scene JPEG | 5.6-6.3 ms | 2.0 ms | 268-270 ms | 278-280 ms |
+| noise PNG / JPEG (random texture) | 22 / 21 ms | 2.0 ms | 266-267 ms | 292-293 ms |
+| ui PNG on one card | 19 ms | 3.3 ms | 673 ms | 695 ms |
+
+Against a float32 numpy reference written from llama.cpp's graph (`tests/vit_ref.py`, picture resized by Pillow),
+every picture at 1,024 tokens or more:
+
+| picture | tokens | cosine, lowest token | relative error, mean |
+|---|---|---|---|
+| crop640 (640x480, scaled up) | 1,036 | 0.999901 | 1.23e-3 |
+| scene333 (333x250, scaled up) | 1,036 | 0.999647 | 2.19e-3 |
+| ui (1920x1080) | 2,040 | 0.999779 | 1.23e-3 |
+| noise (1920x1080) | 2,040 | 0.999791 | 1.43e-3 |
+
+**In the language model** a picture's tokens take the reader's rows in place of token embeddings, at M-RoPE
+positions (t, t + row, t + column; sections 11/11/10 of each head's rope pairs), the positions after the picture
+moving on by its larger side; the per-layer n-gram embeddings hash the picture token id at picture cells, as llama.cpp
+does. Text without pictures is unchanged (the CSV run's output byte for byte the same, the server tests pass).
+
+**End to end** (`tests/bench_pictures.py`): one synthetic 1920x1080 picture (`tests/make_pictures.py`: an invoice,
+a bar chart, a drawn scene, a word over noise) and a question whose answer is known, ~2,090 prompt tokens, each request
+with a fresh nonce and one changed pixel so nothing comes from a cache, streamed, temperature 0, thinking off. Swift
+Q8, `-c 65536`, 2026-12-23, 16 requests each:
+
+| | time to the first token | answers right |
+|---|---|---|
+| Strata (`strata-mtp-vision.json`: Natter's run file, Loop off, its MTP drafter, its reader on) | 5.76-5.88 s (5.99-6.30 with a 170 W card listed first) | 16 of 16 |
+| this engine | **2.65-2.70 s** (2.2x) | 16 of 16 |
+
+The engine's 2.66 s: the picture 0.29-0.31 s (reading, the tower, the tokens to RAM), the prompt 2.36 s through the
+layer-split prefill, then the first token. A picture in a conversation's next turn costs the same: the layer-split
+prefill continues the cached sequence (2.36 s for the turn's 2,064 tokens, where the batched path took 3.32 s).
+**The second token** comes about 0.33 s after the first: the layer-split prefill borrows the VRAM of some of the
+decode's experts and puts them back once the first token is out, and the decode waits for them.
+
+**Quality against llama.cpp** (stock, CPU, the same mmproj and token range, `tests/pic_quality.py` and
+`pic_quality_cmp.py`): 12 requests (the four pictures as PNG and JPEG, a two-sentence description, the invoice's line
+items, 32 tokens each). The eight short answers are the same token for token (logprobs within 0.11). The longer
+answers part at near-ties (" with" -1.28 against " featuring" -1.47), except one: the scene JPEG's description starts
+"This" in the engine and "A" in llama.cpp. That first word is a knife-edge for the model: in the engine, re-saving
+the picture as a quality-95 JPEG makes it "A" (-0.07), and changing one pixel moves "A" from -3.60 to -1.31.
 
 ## Moving experts while serving
 
@@ -391,6 +473,13 @@ decode's empty KV), `AE_LP_ATTN=old` and `AE_LP_IDX=old` (the CUDA-core attentio
 `AE_LP_CHECK=1` (the decode's experts checksummed before and after a prompt), `AE_LP_ATTN_CHECK=1` with `AE_DBG` (the
 attention and indexer kernels against double precision on the host).
 
+The picture reader: `AE_VIS_ACC=16` (fp16 sums, above), `AE_VIS_SPLIT=a,b,c` (each card's share of the rows, by
+hand), `AE_VIS_PIECES` (the pieces each card's keys and values go out in, default 2), `AE_VIS_MIN_SPLIT` (patches
+below which the first card works alone, default 1,536), `AE_JPEG=gpu` (nvJPEG). `vision` options: `--cards 0,1,2`,
+`--reps N`, `--min-tokens N`, `--max-tokens N`, `--dump FILE` (the tokens as float32), `--dump-pixels FILE` (the
+resized picture as RGB bytes, for `tests/vit_ref.py --pixels`). `AE_LP_OFFSET=0`: the layer-split prefill only from
+position 0 (a cached turn's new tokens batched).
+
 The earlier benchmark commands are still there: `inspect`, `plan <ctx>`, `check` (every kernel against a CPU
 reference on the model's own weights), `attn <ctx>`, `prof`, `bench <ctx>`, `hybrid`, `arbench` (all-reduce
 latency) and `gemmbench <model> [layer] [experts]` (the batch's expert and projection GEMMs on one layer's real weights,
@@ -444,6 +533,11 @@ runs whole on one card:
   halves so the products keep float precision; each 16-key step summed into a fresh accumulator and then added in
   float, which keeps the error at the CUDA-core kernel's level: 1.9e-7 against double precision); the indexer's scores
   the same way (0 differences in the 1,536 picks a layer checked against double precision).
+- **A conversation's next turn**: when the prompt continues the sequence, the decode's state of the earlier positions
+  comes first into the layers' buffers through pinned RAM (KV blocks from every card, the DeltaNet states and conv
+  histories gathered by head: 58 ms after 2,207 tokens); the indexer's keys and the PLE history are the decode's own
+  buffers on the layer's card already. The answers then match a run of the whole prompt as closely as the batched
+  path's did (the chosen tokens' logprobs 0.05 apart on average on a 4,493-token code prompt, against 0.06).
 - **The hand-over**: at the end each card's state goes to the decode's layout through pinned RAM (KV by blocks of 4
   positions, the indexer's pooled keys on every card, each DeltaNet layer's state and conv history by key heads, the
   PLE history), the last token's streams go through the output head, and the rest of the decode's experts are put

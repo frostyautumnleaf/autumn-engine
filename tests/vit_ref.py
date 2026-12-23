@@ -155,27 +155,41 @@ def ln(v, w, b):
 def gelu(v):
     return 0.5 * v * (1.0 + np.tanh(np.float32(0.7978845608028654) * v * (1.0 + np.float32(0.044715) * v * v)))
 
+# the products split by rows over threads (numpy lets go of the GIL inside BLAS; each row is the same sum as in one
+# call, so the results are bit-identical), the attention's heads one a thread
+from concurrent.futures import ThreadPoolExecutor
+NT = int(__import__("os").environ.get("REF_THREADS", "40"))
+pool = ThreadPoolExecutor(NT)
+def mm(a, b):
+    out = np.empty((a.shape[0], b.shape[1]), np.float32)
+    bounds = np.linspace(0, a.shape[0], min(NT, a.shape[0]) + 1).astype(int)
+    def f(i): out[bounds[i]:bounds[i + 1]] = a[bounds[i]:bounds[i + 1]] @ b
+    list(pool.map(f, range(len(bounds) - 1)))
+    return out
+
 scale = np.float32(1.0 / math.sqrt(D))
 for l in range(L):
     p = "v.blk.%d." % l
     cur = ln(hcur, T[p + "ln1.weight"], T[p + "ln1.bias"])
-    qkv = cur @ T[p + "attn_qkv.weight"].T + T[p + "attn_qkv.bias"]
+    qkv = mm(cur, T[p + "attn_qkv.weight"].T) + T[p + "attn_qkv.bias"]
     q = rope(qkv[:, :E].reshape(M, H, D)); k = rope(qkv[:, E:2 * E].reshape(M, H, D)); v = qkv[:, 2 * E:].reshape(M, H, D)
     out = np.empty((M, H, D), np.float32)
-    for hh in range(H):
-        s = (q[:, hh] @ k[:, hh].T) * scale
+    qc, kc, vc = [np.ascontiguousarray(t.transpose(1, 0, 2)) for t in (q, k, v)]
+    def head(hh):
+        s = (qc[hh] @ kc[hh].T) * scale
         s -= s.max(1, keepdims=True)
         np.exp(s, out=s)
         s /= s.sum(1, keepdims=True)
-        out[:, hh] = s @ v[:, hh]
-    hcur = hcur + (out.reshape(M, E) @ T[p + "attn_out.weight"].T + T[p + "attn_out.bias"])
+        out[:, hh] = s @ vc[hh]
+    list(pool.map(head, range(H)))
+    hcur = hcur + (mm(out.reshape(M, E), T[p + "attn_out.weight"].T) + T[p + "attn_out.bias"])
     cur = ln(hcur, T[p + "ln2.weight"], T[p + "ln2.bias"])
-    cur = gelu(cur @ T[p + "ffn_up.weight"].T + T[p + "ffn_up.bias"])
-    hcur = hcur + (cur @ T[p + "ffn_down.weight"].T + T[p + "ffn_down.bias"])
+    cur = gelu(mm(cur, T[p + "ffn_up.weight"].T) + T[p + "ffn_up.bias"])
+    hcur = hcur + (mm(cur, T[p + "ffn_down.weight"].T) + T[p + "ffn_down.bias"])
     print("block %d done (%.0f s)" % (l, time.time() - t0), file=sys.stderr, flush=True)
 hcur = ln(hcur, T["v.post_ln.weight"], T["v.post_ln.bias"])
 m4 = hcur.reshape(M // 4, 4 * E)
-ref = gelu(m4 @ T["mm.0.weight"].T + T["mm.0.bias"]) @ T["mm.2.weight"].T + T["mm.2.bias"]
+ref = mm(gelu(mm(m4, T["mm.0.weight"].T) + T["mm.0.bias"]), T["mm.2.weight"].T) + T["mm.2.bias"]
 ref = ref.astype(np.float32)
 print("reference: %d tokens x %d in %.0f s" % (ref.shape[0], ref.shape[1], time.time() - t0))
 if args.out:

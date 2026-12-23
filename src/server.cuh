@@ -434,7 +434,7 @@ struct Server {
 
     std::string prefill(const std::vector<int>& T, int a, int b, bool want) {
         std::vector<int> part(T.begin() + a, T.begin() + b);
-        if (e->pos == 0 && lp && (int) part.size() >= 2) {
+        if (lp && e->pos == a && (int) part.size() >= 2) {
             if (eng::lp_run(lp, part, want)) return "layer-split";
         }
         e->prefill(part, want);

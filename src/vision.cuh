@@ -249,7 +249,8 @@ __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
 // grid (ceil(nq / 64), heads), 128 threads. Q: rows of ldq halves; K, V: rows of ldkv halves; head h at h*72 in each.
 // sl2 = log2(e) / sqrt(72). out: rows of ldo halves, head h at h*72. PV16: each key tile's P V summed in fp16, QK16:
 // each 16 dims of the scores, then added to the fp32 sums. MODE 0: all the keys; 1: the first keys, the running
-// state (sums, maxima, totals) left in st; 2: the rest of the keys after the state in st, then the output.
+// state (sums, maxima, totals) left in st; 3: more keys after the state in st, the state back; 2: the last keys after
+// the state in st, then the output.
 __device__ __forceinline__ void mma8_h0(unsigned* c, const unsigned* a, unsigned b) {
     const unsigned z = 0;
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%5,%5};\n"
@@ -293,7 +294,7 @@ __global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ Qp, int
 
     float o[9][4];
     float mx[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-    if constexpr (MODE == 2) {
+    if constexpr (MODE == 2 || MODE == 3) {
 #pragma unroll
         for (int d = 0; d < 9; ++d)
 #pragma unroll
@@ -413,7 +414,7 @@ __global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ Qp, int
         if (kt + 1 < nt) cp_wait<0>();
         __syncthreads();
     }
-    if constexpr (MODE == 1) {
+    if constexpr (MODE == 1 || MODE == 3) {
 #pragma unroll
         for (int d = 0; d < 9; ++d)
 #pragma unroll
@@ -588,9 +589,10 @@ struct Part {
     double share = 1.0;           // of the rows
     int cap = 0;                  // rows the buffers hold
     int r0 = 0, n = 0;            // this picture's rows: r0 .. r0 + n
-    cudaStream_t s = nullptr, sc = nullptr, sx = nullptr;   // compute; the weights; the keys' and values' trade
-    cudaEvent_t ev_in[2], ev_free[2], ev_qkv, ev_sent[2], ev_recv[2], ev_used, ev_rgb, ev_a, ev_b, ev_c;
-    uint8_t* slot[2] = {nullptr, nullptr};
+    static constexpr int MAXP = 8, MAXC = 4;   // pieces a card's keys go out in; cards
+    cudaStream_t s = nullptr, so = nullptr, si = nullptr;   // compute; out to RAM; in from RAM (the others' keys, then the weights)
+    cudaEvent_t ev_in[3], ev_free[3], ev_qkv, ev_sent[2][MAXP], ev_recv[2][MAXP * MAXC], ev_rdone[2], ev_used, ev_rgb, ev_a, ev_b, ev_c;
+    uint8_t* slot[3] = {nullptr, nullptr, nullptr};
     uint8_t* arena = nullptr;
     size_t arena_bytes = 0;
     float* x = nullptr;           // the residual stream, n x E
@@ -611,13 +613,15 @@ struct Tower {
     int L = 0, E = 0, H = 0, F = 0, FP = 0, PS = 16, P = 2048, side = 48;
     float eps = 1e-6f, mean[3] = {0.5f, 0.5f, 0.5f}, sd[3] = {0.5f, 0.5f, 0.5f};
     int min_tokens = 1024, max_tokens = 4096;
-    // the products' sums: fp16 within each k-tile of the matrix products (h16), each key tile of the attention's P V
-    // (pv16) and each 16 dims of its scores (qk16), added to fp32 sums: twice the tensor rate (these cards then run at
-    // their power limit, so the tower gains about a fifth); against a float32 reference the tokens' relative error
-    // goes from 1.3e-3 to 1.9e-3 (AE_VIS_ACC=32: fp32 throughout; 16: all three; gemm, pv: one of them)
-    bool h16 = true, pv16 = true, qk16 = true;
+    // the products' sums: fp32 by default. AE_VIS_ACC=16: fp16 within each k-tile of the matrix products (h16), each
+    // key tile of the attention's P V (pv16) and each 16 dims of its scores (qk16), added to fp32 sums (gemm, pv: one
+    // of them): twice the tensor rate, but these cards then run at their power limit, so a 1920x1080 picture gains
+    // only 43 ms (259 -> 216 ms on three cards), and the tokens' mean relative error against a float32 reference goes
+    // from 1.2e-3 to 2.0e-3 (from 2.2e-3 to 3.5e-3 on a small picture scaled up)
+    bool h16 = false, pv16 = false, qk16 = false;
     int card = 0;                 // the first part's card (it decodes and resizes the picture)
     int min_split = 1536;         // fewer patches: the first card alone
+    int pieces = 2;               // each card's keys and values go to the others in this many pieces
     bool loaded = false;
     std::vector<Part> parts;
 
@@ -692,6 +696,8 @@ struct Tower {
             qk16 = a == "16";
         }
         if (const char* v = std::getenv("AE_VIS_MIN_SPLIT")) min_split = std::atoi(v);
+        if (const char* v = std::getenv("AE_VIS_PIECES")) pieces = std::max(1, std::min(Part::MAXP, std::atoi(v)));
+        if (cards.size() > (size_t) Part::MAXC) throw std::runtime_error("picture reader: at most " + std::to_string(Part::MAXC) + " cards");
         const auto t0 = std::chrono::steady_clock::now();
         Model m(path);
         if (m.s("clip.projector_type") != "qwen3vl_merger") throw std::runtime_error("picture reader: projector " + m.s("clip.projector_type") + " is not qwen3vl_merger");
@@ -824,8 +830,7 @@ struct Tower {
             up(&pt.patch_w, patch_f); up(&pt.patch_b, patch_bf); up(&pt.pos48, pos_f); up(&pt.post_w, post_wf); up(&pt.post_b, post_bf);
             up(&pt.mm0_b, mm0_bf); up(&pt.mm2_b, mm2_bf);
             uph(&pt.mm0_w, mm0_h); uph(&pt.mm2_w, mm2_h);
-            dev_alloc(pt, (void**) &pt.slot[0], rec);
-            dev_alloc(pt, (void**) &pt.slot[1], rec);
+            for (int k = 0; k < 3; ++k) dev_alloc(pt, (void**) &pt.slot[k], rec);
             // the others' rows: at most a picture's rows less this card's least share of them
             const int others = parts.size() == 1 ? 0 : max_patches - (int) std::floor(max_patches * pt.share) + 2 * AT;
             const Lay y = layout(pt.cap, std::min(others, max_patches));
@@ -842,13 +847,16 @@ struct Tower {
             k_rope_table<<<(rope_n * 18 + 255) / 256, 256>>>(pt.rope_cs, rope_n, powf(10000.f, -2.0f / (AD / 2)));
             CK(cudaGetLastError());
             CK(cudaStreamCreateWithFlags(&pt.s, cudaStreamNonBlocking));
-            CK(cudaStreamCreateWithFlags(&pt.sc, cudaStreamNonBlocking));
-            CK(cudaStreamCreateWithFlags(&pt.sx, cudaStreamNonBlocking));
-            for (int k = 0; k < 2; ++k) {
+            CK(cudaStreamCreateWithFlags(&pt.so, cudaStreamNonBlocking));
+            CK(cudaStreamCreateWithFlags(&pt.si, cudaStreamNonBlocking));
+            for (int k = 0; k < 3; ++k) {
                 CK(cudaEventCreateWithFlags(&pt.ev_in[k], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&pt.ev_free[k], cudaEventDisableTiming));
-                CK(cudaEventCreateWithFlags(&pt.ev_sent[k], cudaEventDisableTiming));
-                CK(cudaEventCreateWithFlags(&pt.ev_recv[k], cudaEventDisableTiming));
+            }
+            for (int k = 0; k < 2; ++k) {
+                for (auto& ev : pt.ev_sent[k]) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+                for (auto& ev : pt.ev_recv[k]) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&pt.ev_rdone[k], cudaEventDisableTiming));
             }
             CK(cudaEventCreateWithFlags(&pt.ev_qkv, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&pt.ev_used, cudaEventDisableTiming));
@@ -1098,77 +1106,110 @@ struct Tower {
             CK(cudaEventRecord(pt.ev_b, pt.s));
         }
 
-        // the blocks, weights streamed one ahead on every card
+        // the blocks, weights streamed two ahead on every card (three slots), each block's weights after the block
+        // before's keys and values on the same stream (they share the copy engine; the keys come first)
         auto fetch = [&](Part& pt, int l) {
-            const int sl = l & 1;
-            if (l >= 2) CK(cudaStreamWaitEvent(pt.sc, pt.ev_free[sl], 0));
-            CK(cudaMemcpyAsync(pt.slot[sl], host + rec * l, rec, cudaMemcpyHostToDevice, pt.sc));
-            CK(cudaEventRecord(pt.ev_in[sl], pt.sc));
+            const int sl = l % 3;
+            if (l >= 3) CK(cudaStreamWaitEvent(pt.si, pt.ev_free[sl], 0));
+            CK(cudaMemcpyAsync(pt.slot[sl], host + rec * l, rec, cudaMemcpyHostToDevice, pt.si));
+            CK(cudaEventRecord(pt.ev_in[sl], pt.si));
         };
         for (int i = 0; i < np; ++i) {
             CK(cudaSetDevice(parts[i].dev));
-            fetch(parts[i], 0);
-            if (L > 1) fetch(parts[i], 1);
+            for (int l = 0; l < std::min(L, 2); ++l) fetch(parts[i], l);
         }
+        // the pieces: piece p of a card's rows, a .. a + n of them
+        const int NPC = np > 1 ? std::max(1, std::min(pieces, Part::MAXP)) : 1;
+        auto piece = [&](const Part& pt, int p, int& a, int& n) {
+            a = (int) ((long long) pt.n * p / NPC);
+            n = (int) ((long long) pt.n * (p + 1) / NPC) - a;
+        };
         const float sl2 = 1.4426950408889634f / std::sqrt((float) AD);
         for (int l = 0; l < L; ++l) {
-            const int sl = l & 1;
+            const int ws = l % 3, par = l & 1;
             for (int i = 0; i < np; ++i) {   // LN, QKV with the rope
                 Part& pt = parts[i];
                 CK(cudaSetDevice(pt.dev));
-                CK(cudaStreamWaitEvent(pt.s, pt.ev_in[sl], 0));
-                const uint8_t* R = pt.slot[sl];
+                CK(cudaStreamWaitEvent(pt.s, pt.ev_in[ws], 0));
+                const uint8_t* R = pt.slot[ws];
                 const float* vec = (const float*) (R + o_vec);
                 k_ln<<<(pt.n + 7) / 8, 256, 0, pt.s>>>(pt.x, E, vec + v_ln1_w, vec + v_ln1_b, pt.hbuf, E, pt.n, eps);
                 gemm<EP_QKV>(pt, pt.hbuf, E, (const __half*) (R + o_qkv), E, pt.n, 3 * E, E, vec + v_qkv_b, pt.qkv, 3 * E, npx);
                 if (np > 1) CK(cudaEventRecord(pt.ev_qkv, pt.s));
             }
             if (np > 1) {
-                for (int i = 0; i < np; ++i) {   // its keys and values out to RAM (once every card has taken block l - 2's)
+                for (int i = 0; i < np; ++i) {   // its keys and values out to RAM by pieces (once every card has taken block l - 2's)
                     Part& pt = parts[i];
                     CK(cudaSetDevice(pt.dev));
-                    CK(cudaStreamWaitEvent(pt.sx, pt.ev_qkv, 0));
-                    if (l >= 2) for (int q = 0; q < np; ++q) CK(cudaStreamWaitEvent(pt.sx, parts[q].ev_recv[sl], 0));
-                    CK(cudaMemcpy2DAsync(kvh[sl] + (size_t) pt.r0 * 2 * E, (size_t) 2 * E * 2, pt.qkv + E, (size_t) 3 * E * 2, (size_t) 2 * E * 2, pt.n,
-                                         cudaMemcpyDeviceToHost, pt.sx));
-                    CK(cudaEventRecord(pt.ev_sent[sl], pt.sx));
+                    CK(cudaStreamWaitEvent(pt.so, pt.ev_qkv, 0));
+                    if (l >= 2) for (int q = 0; q < np; ++q) CK(cudaStreamWaitEvent(pt.so, parts[q].ev_rdone[par], 0));
+                    for (int p = 0; p < NPC; ++p) {
+                        int a, n;
+                        piece(pt, p, a, n);
+                        CK(cudaMemcpy2DAsync(kvh[par] + (size_t) (pt.r0 + a) * 2 * E, (size_t) 2 * E * 2, pt.qkv + (size_t) a * 3 * E + E, (size_t) 3 * E * 2,
+                                             (size_t) 2 * E * 2, n, cudaMemcpyDeviceToHost, pt.so));
+                        CK(cudaEventRecord(pt.ev_sent[par][p], pt.so));
+                    }
                 }
                 for (int i = 0; i < np; ++i) {   // the attention over its own keys
                     Part& pt = parts[i];
                     CK(cudaSetDevice(pt.dev));
                     attn<1>(pt, pt.qkv + E, pt.qkv + 2 * E, 3 * E, pt.n, sl2);
                 }
-                for (int i = 0; i < np; ++i) {   // the others' keys and values in (the rows before its own, then after)
+                for (int i = 0; i < np; ++i) {   // the others' pieces in as they come (piece by piece, every card's first first), then the weights
                     Part& pt = parts[i];
                     CK(cudaSetDevice(pt.dev));
-                    if (l >= 1) CK(cudaStreamWaitEvent(pt.sx, pt.ev_used, 0));
-                    size_t row = 0;
-                    for (int q = 0; q < np; ++q) {
-                        if (q == i) continue;
-                        CK(cudaStreamWaitEvent(pt.sx, parts[q].ev_sent[sl], 0));
-                        CK(cudaMemcpyAsync(pt.kvo + row * 2 * E, kvh[sl] + (size_t) parts[q].r0 * 2 * E, (size_t) parts[q].n * 2 * E * 2,
-                                           cudaMemcpyHostToDevice, pt.sx));
-                        row += parts[q].n;
+                    if (l >= 1) CK(cudaStreamWaitEvent(pt.si, pt.ev_used, 0));
+                    int j = 0;
+                    for (int p = 0; p < NPC; ++p) {
+                        size_t base = 0;
+                        for (int q = 0; q < np; ++q) {
+                            if (q == i) continue;
+                            int a, n;
+                            piece(parts[q], p, a, n);
+                            CK(cudaStreamWaitEvent(pt.si, parts[q].ev_sent[par][p], 0));
+                            CK(cudaMemcpyAsync(pt.kvo + (base + a) * 2 * E, kvh[par] + (size_t) (parts[q].r0 + a) * 2 * E, (size_t) n * 2 * E * 2,
+                                               cudaMemcpyHostToDevice, pt.si));
+                            CK(cudaEventRecord(pt.ev_recv[par][j++], pt.si));
+                            base += parts[q].n;
+                        }
                     }
-                    CK(cudaEventRecord(pt.ev_recv[sl], pt.sx));
+                    CK(cudaEventRecord(pt.ev_rdone[par], pt.si));
+                    if (l + 2 < L) fetch(pt, l + 2);
                 }
+            } else if (l + 2 < L) {
+                CK(cudaSetDevice(parts[0].dev));
+                fetch(parts[0], l + 2);
             }
-            for (int i = 0; i < np; ++i) {   // the attention's rest, then the block's other half
+            for (int i = 0; i < np; ++i) {   // the attention's rest, piece by piece, then the block's other half
                 Part& pt = parts[i];
                 CK(cudaSetDevice(pt.dev));
-                const uint8_t* R = pt.slot[sl];
+                const uint8_t* R = pt.slot[ws];
                 const float* vec = (const float*) (R + o_vec);
                 if (np > 1) {
-                    CK(cudaStreamWaitEvent(pt.s, pt.ev_recv[sl], 0));
-                    attn<2>(pt, pt.kvo, pt.kvo + E, 2 * E, M - pt.n, sl2);
+                    int j = 0;
+                    const int last = NPC * (np - 1) - 1;
+                    for (int p = 0; p < NPC; ++p) {
+                        size_t base = 0;
+                        for (int q = 0; q < np; ++q) {
+                            if (q == i) continue;
+                            int a, n;
+                            piece(parts[q], p, a, n);
+                            CK(cudaStreamWaitEvent(pt.s, pt.ev_recv[par][j], 0));
+                            const __half* K = pt.kvo + (base + a) * 2 * E;
+                            if (j == last) attn<2>(pt, K, K + E, 2 * E, n, sl2);
+                            else attn<3>(pt, K, K + E, 2 * E, n, sl2);
+                            ++j;
+                            base += parts[q].n;
+                        }
+                    }
                     CK(cudaEventRecord(pt.ev_used, pt.s));
                 } else attn<0>(pt, pt.qkv + E, pt.qkv + 2 * E, 3 * E, pt.n, sl2);
                 gemm<EP_RES>(pt, pt.hbuf, E, (const __half*) (R + o_out), E, pt.n, E, E, vec + v_out_b, pt.x, E);
                 k_ln<<<(pt.n + 7) / 8, 256, 0, pt.s>>>(pt.x, E, vec + v_ln2_w, vec + v_ln2_b, pt.hbuf, E, pt.n, eps);
                 gemm<EP_GELU>(pt, pt.hbuf, E, (const __half*) (R + o_up), E, pt.n, F, E, vec + v_up_b, pt.mid, FP);
                 gemm<EP_RES>(pt, pt.mid, FP, (const __half*) (R + o_down), FP, pt.n, E, FP, vec + v_down_b, pt.x, E);
-                CK(cudaEventRecord(pt.ev_free[sl], pt.s));
-                if (l + 2 < L) fetch(pt, l + 2);
+                CK(cudaEventRecord(pt.ev_free[ws], pt.s));
             }
         }
         // the merger on each card's rows: post-norm, 4 neighbouring patches as one row of 4E, then mm.0, GELU, mm.2;
@@ -1199,6 +1240,7 @@ struct Tower {
 
     // a picture file's bytes (PNG or JPEG) to its tokens in out_h (see encode); false with `err` when it cannot be read
     img::Jpeg jpeg;
+    bool jpeg_gpu = std::getenv("AE_JPEG") && std::string(std::getenv("AE_JPEG")) == "gpu";
     double t_decode = 0;
     int last_w = 0, last_h = 0;
     std::vector<uint8_t> rgb_h;
@@ -1221,6 +1263,9 @@ struct Tower {
         };
         if (f == img::F_PNG) {
             ok = img::png_decode(data, n, rgb_h, w, h, err) && room(w, h);
+            if (ok) CK(cudaMemcpyAsync(src, rgb_h.data(), (size_t) w * h * 3, cudaMemcpyHostToDevice, parts[0].s));
+        } else if (f == img::F_JPEG && !jpeg_gpu) {
+            ok = img::jpeg_decode_cpu(data, n, rgb_h, w, h, err) && room(w, h);
             if (ok) CK(cudaMemcpyAsync(src, rgb_h.data(), (size_t) w * h * 3, cudaMemcpyHostToDevice, parts[0].s));
         } else if (f == img::F_JPEG) {
             if (!jpeg.init()) err = "nvJPEG could not start";

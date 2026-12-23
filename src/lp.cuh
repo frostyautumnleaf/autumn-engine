@@ -757,6 +757,10 @@ struct Lp {
     size_t stage_bytes = 0;
     uint8_t* kvh = nullptr;      // the hand-over's whole KV in RAM, when the prompt borrowed the decode's KV
     size_t kvh_bytes = 0;
+    uint8_t* gdn_h = nullptr;    // a prompt that continues the sequence: the DeltaNet layers' state and rings in RAM
+    size_t gdn_h_bytes = 0;
+    std::vector<size_t> pre_at;  // where each layer's part of that state is (in kvh for attention layers, else gdn_h)
+    bool offset_on = !(std::getenv("AE_LP_OFFSET") && std::atoi(std::getenv("AE_LP_OFFSET")) == 0);
     bool kv_borrowed = false;
     double ms_chunks = 0, ms_handover = 0, ms_putback = 0, ms_carve = 0, ms_first = 0;
     bool union_stats = std::getenv("AE_LP_UNION") != nullptr;
@@ -1873,29 +1877,56 @@ struct Lp {
         back_pending = false;
     }
 
+    // the prompt toks at positions B .. B + P (B = e.pos: a prompt that continues the sequence starts from the decode's
+    // state of its first B positions, see takeover)
     bool run(const std::vector<int>& toks, bool want_logits) {
-        if (!ready || e.pos != 0 || toks.empty() || (int) toks.size() < min_tokens) return false;
+        const int B = e.pos;
+        if (!ready || (B > 0 && !offset_on) || toks.empty() || (int) toks.size() < min_tokens) return false;
         e.flush();
         settle();
         const double t0 = now_ms();
-        const int P = (int) toks.size(), E = h.E, HD = h.HD;
+        const int P = (int) toks.size(), E = h.E, HD = h.HD, T = B + P;
         // one chunk: the buffers (and what the prompt borrows from the decode's experts) for its own length
         N = P <= N_cfg ? std::min(N_cfg, (P + 255) / 256 * 256) : N_cfg;
         S = std::min(S_cfg, N);
-        if (P > e.ctx_max) { std::fprintf(stderr, "context full (%d)\n", e.ctx_max); std::exit(1); }
+        if (T > e.ctx_max) { std::fprintf(stderr, "context full (%d)\n", e.ctx_max); std::exit(1); }
         const int nchunks = (P + N - 1) / N, NG = (int) G.size();
         const bool check = std::getenv("AE_LP_CHECK") != nullptr;
         std::vector<unsigned long long> sum0(D.size());
         if (check) for (size_t i = 0; i < D.size(); ++i) sum0[i] = checksum(D[i].dev);
+        ms_takeover = 0;
+        if (B > 0) takeover(B);   // before anything is written into what the prompt borrows
         const double tc0 = now_ms();
-        if (!carve(P, nchunks)) return false;
+        if (!carve(T, nchunks)) return false;
         ms_carve = now_ms() - tc0;
-        e.history.assign(toks.begin(), toks.end());
-        for (int p = 0; p < P; ++p) steps_h[p] = step_of(p);
+        e.history.resize(B);
+        e.history.insert(e.history.end(), toks.begin(), toks.end());
+        for (int p = 0; p < P; ++p) steps_h[p] = step_of(B + p);
         for (auto& d : D) {
             CK(cudaSetDevice(d.dev));
             for (int l : d.layers) {
-                if (L[l].state) { CK(cudaMemsetAsync(L[l].state, 0, (size_t) h.nv * h.sd * h.sd * 4, d.s)); CK(cudaMemsetAsync(L[l].ring, 0, (size_t) (h.conv_k - 1) * L[l].ch * 4, d.s)); }
+                LpLayer& Y = L[l];
+                if (B > 0) {   // the first B positions' state, gathered from the cards
+                    const uint8_t* src = (h.attn[l] ? kvh : gdn_h) + pre_at[l];
+                    if (h.attn[l]) {
+                        const int C = e.C, kp = h.kpool, nblk = (B + kp - 1) / kp;
+                        const size_t rowB = (size_t) h.n_kv * h.hd * 2;
+                        for (int c = 0; c < C; ++c) {
+                            const int cnt = nblk > c ? (nblk - c + C - 1) / C : 0;
+                            for (int kv = 0; kv < 2 && cnt; ++kv) {
+                                __half* dst = (kv ? Y.V : Y.K) + (size_t) c * kp * (rowB / 2);
+                                CK(cudaMemcpy2DAsync(dst, (size_t) C * kp * rowB, src, (size_t) kp * rowB, (size_t) kp * rowB, (size_t) cnt, cudaMemcpyHostToDevice, d.s));
+                                src += (size_t) cnt * kp * rowB;
+                            }
+                        }
+                    } else {
+                        CK(cudaMemcpyAsync(Y.state, src, (size_t) h.nv * h.sd * h.sd * 4, cudaMemcpyHostToDevice, d.s));
+                        CK(cudaMemcpyAsync(Y.ring, src + (size_t) h.nv * h.sd * h.sd * 4, (size_t) (h.conv_k - 1) * Y.ch * 4, cudaMemcpyHostToDevice, d.s));
+                    }
+                } else if (Y.state) {
+                    CK(cudaMemsetAsync(Y.state, 0, (size_t) h.nv * h.sd * h.sd * 4, d.s));
+                    CK(cudaMemsetAsync(Y.ring, 0, (size_t) (h.conv_k - 1) * Y.ch * 4, d.s));
+                }
             }
             CK(cudaMemsetAsync(d.prof, 0, (size_t) h.n_layer * h.n_expert * 4, d.s));
             for (int i = 0; i < 2; ++i) CK(cudaEventRecord(d.freed[i], d.s));
@@ -1962,8 +1993,8 @@ struct Lp {
                 for (int i = 0; i < T; ++i)
                     w.emplace_back([&, i]() {
                         for (int t = i; t < nc; t += T) {
-                            e.input_row(toks[c0 + t], c0 + t, eb + (size_t) t * E);
-                            if (has_ple) e.ple_rows(toks[c0 + t], c0 + t, pb + (size_t) t * E);
+                            e.input_row(toks[c0 + t], B + c0 + t, eb + (size_t) t * E);
+                            if (has_ple) e.ple_rows(toks[c0 + t], B + c0 + t, pb + (size_t) t * E);
                         }
                     });
                 for (auto& t : w) t.join();
@@ -2109,11 +2140,11 @@ struct Lp {
             const int cs = (P - 1) / N * N, p0 = std::max(cs, P - e.HR);
             CK(cudaSetDevice(d.dev));
             Card& kd = e.cards[d.dev];
-            k_h_ring<<<dim3(h.HC, P - p0), 256, 0, d.s>>>(d.res, d.pblk, d.pinj, h.HC, h.E, h.HC, nullptr, nullptr, cs, p0 - cs, kd.hring, e.HR);
+            k_h_ring<<<dim3(h.HC, P - p0), 256, 0, d.s>>>(d.res, d.pblk, d.pinj, h.HC, h.E, h.HC, nullptr, nullptr, B + cs, p0 - cs, kd.hring, e.HR);
             CK(cudaStreamSynchronize(d.s));
             for (int c = 0; c < e.C; ++c)
                 if (c != d.dev) CK(cudaMemcpyPeer(e.cards[c].hring, c, kd.hring, d.dev, (size_t) e.HR * HD * 4));
-            e.h_lo = p0;
+            e.h_lo = B + p0;
         }
         // the last token's streams and pending block (before the hand-over: they may be in the decode's KV)
         if (want_logits) {
@@ -2124,7 +2155,7 @@ struct Lp {
             CK(cudaMemcpy(row_h + HD, d.pblk + (size_t) t * E, (size_t) E * 4, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(row_h + HD + E, d.pinj + (size_t) t * h.HC, (size_t) h.HC * 4, cudaMemcpyDeviceToHost));
         }
-        handover(P);
+        handover(T);
         // the last token through the head on every card, each card's rows
         if (want_logits) {
             for (int c = 0; c < e.C; ++c) {
@@ -2188,13 +2219,86 @@ struct Lp {
                     e.cpu_picks += e.owner[l][x] == 3 ? v : 0;
                 }
         }
-        e.pos = P;
+        e.pos = T;
         e.recent_tokens += P;
         ms_handover = now_ms() - t1;
         if (std::getenv("AE_LP_VERBOSE"))
-            std::fprintf(stderr, "layer-split prefill: %d tokens, chunks of %d, batches of %d: layers %.0f ms (carve %.0f ms, first input %.0f ms), hand-over, head and the experts back %.0f ms (back: %.0f ms at the end)\n",
-                         P, N, S, ms_chunks, ms_carve, ms_first, ms_handover, ms_putback);
+            std::fprintf(stderr, "layer-split prefill: %d tokens after %d, chunks of %d, batches of %d: layers %.0f ms (take-over %.0f ms, carve %.0f ms, first input %.0f ms), hand-over, head and the experts back %.0f ms (back: %.0f ms at the end)\n",
+                         P, B, N, S, ms_chunks, ms_takeover, ms_carve, ms_first, ms_handover, ms_putback);
         return true;
+    }
+
+    // the reverse of handover, for a prompt that continues the sequence: the decode's state of positions 0 .. B into
+    // RAM (KV blocks from every card into kvh, each layer's blocks by card; the DeltaNet heads and conv channels
+    // gathered into each layer's full state in gdn_h), to go into the layers' buffers once they are carved. The
+    // indexer's keys and the PLE history are the decode's own buffers on the layer's card already.
+    double ms_takeover = 0;
+    void takeover(int B) {
+        const double t0 = now_ms();
+        const int C = e.C, kp = h.kpool, D_ = h.sd, nblk = (B + kp - 1) / kp, ratio = h.nv / h.nk;
+        const size_t rowB = (size_t) h.n_kv * h.hd * 2, sbytes = (size_t) h.nv * D_ * D_ * 4;
+        size_t need_kv = 0, need_g = 0;
+        pre_at.assign(h.n_layer, 0);
+        for (int l = 0; l < h.n_layer; ++l) {
+            if (h.attn[l]) { pre_at[l] = need_kv; need_kv += 2 * (size_t) nblk * kp * rowB; }
+            else { pre_at[l] = need_g; need_g += sbytes + (size_t) (h.conv_k - 1) * L[l].ch * 4; }
+        }
+        if (need_kv > kvh_bytes) {
+            if (kvh) CK(cudaFreeHost(kvh));
+            kvh_bytes = need_kv + ((size_t) 64 << 20);
+            CK(cudaHostAlloc(&kvh, kvh_bytes, cudaHostAllocPortable));
+        }
+        if (need_g > gdn_h_bytes) {
+            if (gdn_h) CK(cudaFreeHost(gdn_h));
+            gdn_h_bytes = need_g;
+            CK(cudaHostAlloc(&gdn_h, gdn_h_bytes, cudaHostAllocPortable));
+        }
+        std::vector<std::vector<float>> rings;
+        for (int l = 0; l < h.n_layer; ++l) {
+            if (h.attn[l]) {
+                size_t o = pre_at[l];
+                for (int c = 0; c < C; ++c) {
+                    const int cnt = nblk > c ? (nblk - c + C - 1) / C : 0;
+                    CK(cudaSetDevice(c));
+                    for (int kv = 0; kv < 2 && cnt; ++kv) {
+                        CK(cudaMemcpyAsync(kvh + o, kv ? e.cards[c].L[l].V : e.cards[c].L[l].K, (size_t) cnt * kp * rowB, cudaMemcpyDeviceToHost, e.cards[c].s));
+                        o += (size_t) cnt * kp * rowB;
+                    }
+                }
+            } else {
+                float* sf = reinterpret_cast<float*>(gdn_h + pre_at[l]);
+                for (int c = 0; c < C; ++c) {
+                    auto [j0, nkl] = split(h.nk, c, C);
+                    LayerC& LCc = e.cards[c].L[l];
+                    CK(cudaSetDevice(c));
+                    for (int r = 0; r < ratio; ++r)
+                        CK(cudaMemcpyAsync(sf + (size_t) (r * h.nk + j0) * D_ * D_, LCc.state + (size_t) r * nkl * D_ * D_, (size_t) nkl * D_ * D_ * 4,
+                                           cudaMemcpyDeviceToHost, e.cards[c].s));
+                    rings.emplace_back((size_t) (h.conv_k - 1) * LCc.ch);
+                    CK(cudaMemcpyAsync(rings.back().data(), LCc.ring, rings.back().size() * 4, cudaMemcpyDeviceToHost, e.cards[c].s));
+                }
+            }
+        }
+        for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(e.cards[c].s)); }
+        // the conv rings: each card's channels (as load_gdn lists them) into the layer's full ring
+        size_t ri = 0;
+        for (int l = 0; l < h.n_layer; ++l) {
+            if (h.attn[l]) continue;
+            const int ch = L[l].ch;
+            float* full = reinterpret_cast<float*>(gdn_h + pre_at[l] + sbytes);
+            for (int c = 0; c < C; ++c) {
+                auto [j0, nkl] = split(h.nk, c, C);
+                const int lch = e.cards[c].L[l].ch;
+                std::vector<int64_t> chans;
+                for (int64_t i = 0; i < nkl * D_; ++i) chans.push_back(j0 * D_ + i);
+                for (int64_t i = 0; i < nkl * D_; ++i) chans.push_back((h.nk + j0) * D_ + i);
+                for (int r = 0; r < ratio; ++r) for (int64_t i = 0; i < nkl * D_; ++i) chans.push_back((int64_t) (2 * h.nk) * D_ + (j0 + (int64_t) r * h.nk) * D_ + i);
+                const std::vector<float>& rl = rings[ri++];
+                for (int sl = 0; sl < h.conv_k - 1; ++sl)
+                    for (size_t i = 0; i < chans.size(); ++i) full[(size_t) sl * ch + chans[i]] = rl[(size_t) sl * lch + i];
+            }
+        }
+        ms_takeover = now_ms() - t0;
     }
 
     // the decode's state from the layers' full state: KV by blocks, DeltaNet heads and conv channels by card, the

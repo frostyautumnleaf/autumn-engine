@@ -1,10 +1,16 @@
 // autumn-engine: reading a picture file. PNG with libpng on the CPU (palette, grey, 16-bit and alpha made 8-bit RGB the
-// way stb_image does it, so the pixels are llama.cpp's: no gamma, alpha dropped), JPEG with nvJPEG on the card, straight
-// into the picture reader's buffer. Base64 for data URIs.
+// way stb_image does it, so the pixels are llama.cpp's: no gamma, alpha dropped). JPEG with libjpeg(-turbo) on the CPU,
+// its default decoding (the accurate integer IDCT, the colour planes enlarged with its smoothing filter), so the pixels
+// are Pillow's, which the model's own processor reads pictures with; nvJPEG on the card (AE_JPEG=gpu) is 5-15 ms faster
+// on 1920x1080 but enlarges the colour planes by repeating their samples, which moves pixels at colour edges by up to
+// 91 levels. Base64 for data URIs.
 #pragma once
 #include <cuda_runtime.h>
 #include <nvjpeg.h>
 #include <png.h>
+
+#include <cstdio>
+#include <jpeglib.h>
 
 #include <csetjmp>
 #include <cstdint>
@@ -91,6 +97,48 @@ inline bool png_decode(const uint8_t* data, size_t n, std::vector<uint8_t>& rgb,
     png_read_image(ps, rows.data());
     png_read_end(ps, nullptr);
     png_destroy_read_struct(&ps, &pi, nullptr);
+    return true;
+}
+
+// JPEG to 8-bit RGB rows (w * 3 bytes each) with libjpeg's defaults
+inline bool jpeg_decode_cpu(const uint8_t* data, size_t n, std::vector<uint8_t>& rgb, int& w, int& h, std::string& err) {
+    struct Err {
+        jpeg_error_mgr pub;
+        std::jmp_buf jb;
+        char msg[JMSG_LENGTH_MAX];
+    } je;
+    jpeg_decompress_struct ci;
+    ci.err = jpeg_std_error(&je.pub);
+    je.pub.error_exit = [](j_common_ptr c) {
+        Err* e = reinterpret_cast<Err*>(c->err);
+        (*c->err->format_message)(c, e->msg);
+        std::longjmp(e->jb, 1);
+    };
+    je.pub.output_message = [](j_common_ptr) {};   // warnings (a truncated file, say) stay quiet; the picture is still read
+    if (setjmp(je.jb)) {
+        jpeg_destroy_decompress(&ci);
+        err = std::string("the JPEG could not be read (") + je.msg + ")";
+        return false;
+    }
+    jpeg_create_decompress(&ci);
+    jpeg_mem_src(&ci, data, (unsigned long) n);
+    jpeg_read_header(&ci, TRUE);
+    ci.out_color_space = JCS_RGB;
+    jpeg_start_decompress(&ci);
+    w = (int) ci.output_width;
+    h = (int) ci.output_height;
+    if (ci.output_components != 3) {
+        jpeg_destroy_decompress(&ci);
+        err = "the JPEG could not be made RGB";
+        return false;
+    }
+    rgb.resize((size_t) w * h * 3);
+    while (ci.output_scanline < ci.output_height) {
+        JSAMPROW row = rgb.data() + (size_t) ci.output_scanline * w * 3;
+        jpeg_read_scanlines(&ci, &row, 1);
+    }
+    jpeg_finish_decompress(&ci);
+    jpeg_destroy_decompress(&ci);
     return true;
 }
 
