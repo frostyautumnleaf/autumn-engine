@@ -19,6 +19,7 @@ struct Step {
     int n_local[4];   // positions each card holds in its part of every attention layer's KV cache, this token included
     int rp[3];        // the rope position (t, h, w): the cell minus what pictures before it saved, or a picture token's
     int bp[3];        // the rope position of the first cell of the token's block of kpool (its pooled key's)
+    int closed;       // 1: the sequence's first </think> is at or before this cell (the Loop's coda gate)
 };
 // rope pair i turns by component i % 3 of the position (M-RoPE interleaved, sections 11/11/10: text has t = h = w)
 

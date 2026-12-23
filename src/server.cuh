@@ -216,6 +216,7 @@ struct Stats {
     double cpu_prefill_ms = 0, cpu_share = 0;   // the CPU's experts: its time in the prefill, its share of the decode's picks
     long long cpu_items = 0;
     int swaps = 0;                              // experts moved from the CPU to the cards during the answer
+    int passes = 1;                             // the Loop adapter's passes this answer ran
     int pictures = 0, picture_tokens = 0;       // pictures read for this prompt (not from the cache), their tokens
     double picture_ms = 0;                      // reading them: decoding, resizing, the tower
 };
@@ -271,6 +272,8 @@ struct Job {
     chat::OutParser parser;   // the engine thread's, until done
     Value tools;
     int logprobs = -1;        // -1: none; else how many alternatives
+    int lmode = 0;            // with a Loop adapter: 1 runs its passes, 0 the model alone
+    int budget = 0;           // the thinking budget (0: none)
     bool stream = false, include_usage = false, timings_per_token = true, return_tokens = false;
 
     std::mutex mu;
@@ -314,13 +317,13 @@ struct Snapshots {
         regions.assign(e.C, {});
         bytes.assign(e.C, 0);
         for (int c = 0; c < e.C; ++c)
-            for (auto& L : e.cards[c].L) {
+            e.each_layer(e.cards[c], [&](eng::LayerC& L, int l) {
                 auto add = [&](void* p, size_t b) { if (p && b) { regions[c].push_back({p, b, bytes[c]}); bytes[c] += (b + 255) / 256 * 256; } };
                 add(L.state, (size_t) L.nv_l * h.sd * h.sd * 4);
                 add(L.ring, (size_t) (h.conv_k - 1) * L.ch * 4);
                 add(L.raw, (size_t) h.kpool * h.idx_dim * 2);
-                add(L.pring, (size_t) (h.ple_k - 1) * h.ngram * h.HD * 4);
-            }
+                if (&L == &e.cards[c].L[l]) add(L.pring, (size_t) (h.ple_k - 1) * h.ngram * h.HD * 4);   // (an extra pass's copy shares the PLE ring)
+            });
         slots.resize(n);
         for (auto& s : slots) {
             s.host.assign(e.C, nullptr);
@@ -395,6 +398,11 @@ struct Server {
     chat::Fmt fmt;
     std::string model_name, mtp_desc = "off", api_key, effort = "high", host = "127.0.0.1";
     int port = 8080, draft = 3, ngram = 3, max_queue = 64, n_snap = 4;
+    // the Loop adapter's passes (loop_T, 0 without one): thinking turns run them, others the model alone (as Strata's
+    // loop_direct_t1), a request's "loop_passes" decides otherwise; d_budget: the default thinking budget (0: none)
+    int loop_T = 0, d_budget = 0;
+    std::string loop_desc = "off";
+    std::vector<int> wrap_toks;   // what closes the thinking when the budget is spent
     // moving experts the requests pick from the CPU to the cards: every rb_every tokens of an answer (0: never) at most
     // rb_swaps, and between requests while none waits
     int rb_every = 64, rb_swaps = 24;
@@ -494,6 +502,13 @@ struct Server {
         }
         const int room = ctx - n - rows - 1;
         const int n_max = j.max_tokens < 0 ? room : std::min(j.max_tokens, room);
+        // a sequence is computed in one mode (the Loop's passes or not): another mode starts afresh
+        if (e->loop && j.lmode != e->lmode) {
+            e->lmode = j.lmode;
+            e->reset();
+            snaps->clear();
+        }
+        s.passes = e->loop && e->lmode ? loop_T : 1;
         // the cache: the longest prefix of the prompt the sequence has, then where to start from
         int k = 0;
         if (j.cache_prompt) {
@@ -649,6 +664,8 @@ struct Server {
         if (s.pictures) std::fprintf(stderr, ", %d picture%s read (%d tokens) in %.0f ms", s.pictures, s.pictures > 1 ? "s" : "", s.picture_tokens, s.picture_ms);
         if (s.drafted) std::fprintf(stderr, ", drafts %lld/%lld kept (%.0f%%)", s.accepted, s.drafted, 100.0 * s.accepted / s.drafted);
         if (s.swaps) std::fprintf(stderr, ", %d experts moved to the cards", s.swaps);
+        if (e->loop) std::fprintf(stderr, ", %d pass%s", s.passes, s.passes > 1 ? "es" : "");
+        if (j.smp.wrapped) std::fprintf(stderr, ", thinking budget of %d reached", j.budget);
         std::fprintf(stderr, ", %s\n", j.finish.c_str());
     }
 
@@ -719,6 +736,22 @@ struct Server {
         if (b["timings_per_token"].is_bool()) j.timings_per_token = b["timings_per_token"].b;
         j.return_tokens = b["return_tokens"].truthy();
         if (b["cache_prompt"].is_bool()) j.cache_prompt = b["cache_prompt"].b;
+        // the Loop: by the turn (thinking runs the passes), or the request's loop_passes (1: the model alone)
+        j.lmode = loop_T > 1 && (thinking || !j.chat) ? 1 : 0;
+        if (b["loop_passes"].is_num()) j.lmode = loop_T > 1 && b["loop_passes"].integer() >= 2 ? 1 : 0;
+        // the thinking budget: reasoning_budget_tokens, or the names other servers read; 0 or less: none
+        const Value* bv = &b["reasoning_budget_tokens"];
+        for (const char* k : {"thinking_token_budget", "thinking_budget", "thinking_budget_tokens"})
+            if (bv->is_null()) bv = &b[k];
+        if (!bv->is_null()) {
+            if (!bv->is_num() || bv->num() != (double) (long long) bv->num())
+                throw chat::Error("reasoning_budget_tokens: expected a whole number of tokens (0: no budget)");
+            j.budget = (int) std::max(0LL, std::min(1LL << 30, bv->integer()));
+        } else j.budget = d_budget;
+        if (j.budget > 0 && thinking && j.parser.reasoning) {
+            j.smp.pieces = &pieces;
+            j.smp.set_budget(j.budget, tok.id_of("</think>"), wrap_toks);
+        } else j.budget = 0;
     }
 
     // the request's pictures: read their files (data: URIs, or a local path when --allow-files), put n image tokens in
@@ -848,6 +881,7 @@ struct Server {
             t.set("prompt_per_token_ms", Value::fixed(s.prompt_n ? s.prefill_ms / s.prompt_n : 0, 3));
             t.set("prompt_per_second", Value::fixed(s.prompt_n && s.prefill_ms > 0 ? s.prompt_n * 1000.0 / s.prefill_ms : 0, 2));
             t.set("prompt_path", s.path);
+            if (loop_T > 1) t.set("loop_passes", s.passes);
             if (s.pictures || vision) {
                 t.set("images_n", s.pictures);
                 t.set("image_tokens", s.picture_tokens);
@@ -1100,6 +1134,12 @@ struct Server {
         sp.set("draft_min_p", Value::fixed(draft_min_p, 3));
         sp.set("ngram_draft_max", mtp ? ngram : 0);
         o.set("speculative", sp);
+        Value lo = Value::object();
+        lo.set("adapter", loop_desc);
+        lo.set("passes", loop_T);
+        lo.set("when", loop_T > 1 ? "thinking turns (a request's loop_passes decides otherwise)" : "never");
+        o.set("loop", lo);
+        o.set("reasoning_budget_tokens", d_budget);
         Value d = Value::object();
         d.set("temperature", d_temp >= 0 ? Value::fixed(d_temp, 3) : Value("0.6 thinking, 0.7 otherwise"));
         d.set("top_p", d_top_p >= 0 ? Value::fixed(d_top_p, 3) : Value("0.95 thinking, 0.8 otherwise"));

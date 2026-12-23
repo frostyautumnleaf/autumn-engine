@@ -2288,7 +2288,8 @@ static int run(const Model& m, int argc, char** argv) {
     int n_gen = 128, ctx = 8192, show_top = 0, spec = 0, draft = 3;
     float draft_min_p = 0.3f;
     int ngram = 3;
-    std::string mtp_path;
+    std::string mtp_path, loop_path, loop_coda = "universal";
+    int loop_passes = 2;
     double oracle_err = 0.0;
     std::vector<int> given_ids, forced, oracle;
     eng::Sampler smp;
@@ -2322,6 +2323,9 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "--ngram") ngram = std::max(0, std::min(MT_MAX - 1, std::atoi(next().c_str())));
         else if (a == "--oracle") oracle = parse_ids(read_file(next()));
         else if (a == "--oracle-err") oracle_err = std::atof(next().c_str());
+        else if (a == "--loop-adapter") loop_path = next();
+        else if (a == "--loop-passes") loop_passes = std::atoi(next().c_str());
+        else if (a == "--loop-coda") loop_coda = next();
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     Tokenizer tok(m);
@@ -2341,6 +2345,20 @@ static int run(const Model& m, int argc, char** argv) {
     eng::Engine e(m, ctx);
     if (!strata_profile.empty()) e.strata_profile = strata_profile;
     if (spec > 0) e.MV = spec + 1;
+    // the Loop adapter (--loop-adapter FILE --loop-passes 2): this run in its passes (--loop-passes 1: loaded, not run)
+    std::unique_ptr<eng::Loop> loop;
+    if (!loop_path.empty()) {
+        loop = std::make_unique<eng::Loop>();
+        std::string err;
+        if (!loop->load(loop_path, loop_coda, std::max(2, loop_passes), e.h.n_layer, e.h.E, e.h.HC, std::min(n_cards(), 3), err)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "%s\n", loop->summary.c_str());
+        e.loop = loop.get();
+        e.lmode = loop_passes >= 2 ? 1 : 0;
+        e.think_end = tok.id_of("</think>");
+    }
     // the draft model: the model's own MTP block (--mtp model) or an MTP file's
     std::unique_ptr<Model> mtp_file;
     std::unique_ptr<eng::Mtp> mtp;
@@ -2549,7 +2567,8 @@ static int serve(const Model& m, int argc, char** argv) {
     Tokenizer tok(m);
     srv::Server S(m, tok);
     int ctx = 65536;
-    std::string mtp_opt = "auto", alias, strata_profile, mmproj;
+    std::string mtp_opt = "auto", alias, strata_profile, mmproj, loop_path, loop_coda = "universal";
+    int loop_passes = 2;
     std::vector<int> vcards;   // the reader's cards: all by default
     int vmin = 1024, vmax = 4096;
     for (int i = 3; i < argc; ++i) {
@@ -2584,6 +2603,10 @@ static int serve(const Model& m, int argc, char** argv) {
         else if (a == "--image-min-tokens") vmin = std::max(1, std::atoi(next().c_str()));
         else if (a == "--image-max-tokens") vmax = std::max(1, std::atoi(next().c_str()));
         else if (a == "--allow-files") S.allow_files = true;
+        else if (a == "--loop-adapter") loop_path = next();
+        else if (a == "--loop-passes") loop_passes = std::atoi(next().c_str());
+        else if (a == "--loop-coda") loop_coda = next();
+        else if (a == "--reasoning-budget") S.d_budget = std::max(0, std::atoi(next().c_str()));
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     // the picture reader: --mmproj FILE, else an mmproj*.gguf next to the model (the first by name)
@@ -2635,6 +2658,27 @@ static int serve(const Model& m, int argc, char** argv) {
         return 1;
     }
     if (!strata_profile.empty()) e.strata_profile = strata_profile;
+    // the Loop adapter (--loop-adapter FILE): thinking turns run its passes, other turns the model alone
+    std::unique_ptr<eng::Loop> loop;
+    if (!loop_path.empty() && loop_passes >= 2) {
+        loop = std::make_unique<eng::Loop>();
+        std::string err;
+        if (!loop->load(loop_path, loop_coda, loop_passes, e.h.n_layer, e.h.E, e.h.HC, std::min(n_cards(), 3), err)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "%s\n", loop->summary.c_str());
+        e.loop = loop.get();
+        e.think_end = tok.id_of("</think>");
+        S.loop_T = loop_passes;
+        S.loop_desc = loop_path.substr(loop_path.find_last_of('/') + 1) + ", " + std::to_string(loop_passes) + " passes";
+    }
+    // what closes the thinking when its budget is spent (Strata's words)
+    {
+        S.wrap_toks = tok.encode("\n\nI have thought about this long enough; time to give my answer.\n");
+        S.wrap_toks.push_back(tok.id_of("</think>"));
+        for (int t : tok.encode("\n\n")) S.wrap_toks.push_back(t);
+    }
     std::unique_ptr<Model> mtp_file;
     std::unique_ptr<eng::Mtp> mtp;
     const std::string ar = m.arch + ".";
@@ -2656,8 +2700,8 @@ static int serve(const Model& m, int argc, char** argv) {
     S.snaps = std::make_unique<srv::Snapshots>(e);
     S.snaps->init(S.n_snap);
     srv::g_state = 1;
-    std::fprintf(stderr, "ready: %s, context %d, MTP %s, chat format %s, %d prompt-cache snapshots of %.1f MiB, pictures %s\n", alias.c_str(), ctx,
-                 S.mtp_desc.c_str(), S.fmt == chat::Fmt::Qwen4 ? "Qwen4" : "Qwen3.5/3.8", S.n_snap, S.snaps->total() / 1048576.0,
+    std::fprintf(stderr, "ready: %s, context %d, MTP %s, Loop %s, chat format %s, %d prompt-cache snapshots of %.1f MiB, pictures %s\n", alias.c_str(), ctx,
+                 S.mtp_desc.c_str(), S.loop_desc.c_str(), S.fmt == chat::Fmt::Qwen4 ? "Qwen4" : "Qwen3.5/3.8", S.n_snap, S.snaps->total() / 1048576.0,
                  tower ? (S.vision_desc + " on " + std::to_string(tower->parts.size()) + " card" + (tower->parts.size() > 1 ? "s" : "") + ", " + std::to_string(vmin) + "-" +
                           std::to_string(vmax) + " tokens").c_str() : "off");
     S.worker();

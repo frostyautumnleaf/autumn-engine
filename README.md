@@ -146,7 +146,7 @@ socket is open from the start; `/health` says `loading` (503) until the model is
 
 | endpoint | what |
 |---|---|
-| `POST /v1/chat/completions` (`/chat/completions`) | the model's chat format (Qwen4 for Swift, Qwen3.8's own), pictures as `image_url` parts (next section), `tools` and `tool_choice` (`auto`, `none`, `required`, a named function), reasoning in `reasoning_content` (`reasoning_effort` / `chat_template_kwargs.enable_thinking`, `reasoning_format: none` leaves the `<think>` text in the content), `stop`, `logprobs` / `top_logprobs` (up to 20), `seed`, `temperature` / `top_p` / `top_k` / `min_p`, presence / frequency / repetition penalties, `logit_bias`, `max_tokens` / `max_completion_tokens` |
+| `POST /v1/chat/completions` (`/chat/completions`) | the model's chat format (Qwen4 for Swift, Qwen3.8's own), pictures as `image_url` parts (next section), `tools` and `tool_choice` (`auto`, `none`, `required`, a named function), reasoning in `reasoning_content` (`reasoning_effort` / `chat_template_kwargs.enable_thinking`, `reasoning_format: none` leaves the `<think>` text in the content), `stop`, `logprobs` / `top_logprobs` (up to 20), `seed`, `temperature` / `top_p` / `top_k` / `min_p`, presence / frequency / repetition penalties, `logit_bias`, `max_tokens` / `max_completion_tokens`, `reasoning_budget_tokens` (also `thinking_token_budget`, `thinking_budget`, `thinking_budget_tokens`), `loop_passes` (with a Loop adapter) |
 | `POST /v1/completions` (`/completion`) | raw text or token ids, no chat format |
 | `GET /v1/models`, `/props`, `/health` | the model, its context, MTP, sampling defaults, snapshot size |
 | `GET /metrics` | Prometheus text: requests, prompt and generated tokens, cached prompt tokens, drafts kept, time in prefill and decode |
@@ -155,7 +155,26 @@ socket is open from the start; `/health` says `loading` (503) until the model is
 Options: `--host`, `--port`, `-c N`, `--alias NAME` (the model's name in responses), `--api-key KEY` (or
 `AE_API_KEY`: `Authorization: Bearer` required), `--mtp auto|model|off|FILE`, `--draft D`, `--draft-min-p P`, `--ngram
 N`, `--effort E` (the default reasoning effort, `high`), `--temp` / `--top-p` / `--top-k` / `--min-p` (defaults: Qwen's
-recommendation for the mode), `--snapshots N` (4), `--rebalance N` (64) / `--no-rebalance` (below), `--profile FILE`.
+recommendation for the mode), `--snapshots N` (4), `--rebalance N` (64) / `--no-rebalance` (below), `--profile FILE`,
+`--loop-adapter FILE` / `--loop-passes N` / `--loop-coda NAME` (next section), `--reasoning-budget N` (the default
+thinking budget, 0: none).
+
+**Thinking budget.** `reasoning_budget_tokens: N` (Natter sends 4096) ends the thinking after N tokens the way Strata
+does: at the first clean point after them (a whole character, no part of `</think>` held back) the sampler writes
+Strata's wrap-up, "I have thought about this long enough; time to give my answer.", then `</think>`, and the model
+answers. The wrap-up tokens are forced like a required tool call's opening, so MTP drafts are checked against them and
+a required call still follows. 0 or less: no budget; anything but a whole number: 400.
+
+**The Loop adapter** (`--loop-adapter Qwen4-35B-A3B-Loop.safetensors`, Strata's `strata_dual_coda_loop_v1` file, two
+passes by default): the core layers (12-27) run a second time, each with its own DeltaNet state and KV cache, with a
+mixer before each layer and the pass's LoRAs on the token mixer and the MoE output; the coda (28-39) runs once with its
+LoRAs, scaled by the file's `cd_omega` from the first `</think>` on. As in Strata, a turn with thinking runs the passes
+and a turn without runs the model alone; a request's `"loop_passes": 1` or `2` decides otherwise. A sequence is
+computed in one mode, so a request in the other mode starts its prompt afresh. `timings.loop_passes` says which ran.
+`tests/loop_unit.cu` checks the kernels against the file's formulas in double precision; `tests/loop_budget_test.py`
+checks the server (passes by turn, the budget streamed and not, its aliases and errors). With the Loop's second pass
+the decode costs about a third more (34-token prompt, no MTP: 59 tok/s one pass, 44.7 with the Loop; with MTP 82-88
+tok/s at `-c 65536`). Not yet in the layer-split prefill: prompts with the Loop take the batched path.
 
 **Tool calls** are parsed from the model's own format (`<tool_call>` blocks, Qwen's `<function=...>` /
 `<parameter=...>` form or JSON) into `tool_calls` with the arguments as JSON typed by the tool's schema; streamed, a

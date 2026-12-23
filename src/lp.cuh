@@ -2425,6 +2425,7 @@ static Lp* lp_make(Engine& e) {
     e.settle = [lp]() { lp->settle(); };
     return lp;
 }
-static bool lp_run(Lp* lp, const std::vector<int>& toks, bool want_logits) { return lp && lp->run(toks, want_logits); }
+// (the Loop's passes are not in the layer-split yet: a sequence in that mode is batched)
+static bool lp_run(Lp* lp, const std::vector<int>& toks, bool want_logits) { return lp && !lp->e.lmode && lp->run(toks, want_logits); }
 
 }  // namespace eng
