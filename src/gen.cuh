@@ -55,8 +55,16 @@ struct Generator {
     Sampler& smp;
     int draft = 3;            // MTP drafts a round at most
     float min_p = 0.3f;       // an MTP draft the head gives less than this ends the round's drafts
+    // the same when sampling (temperature above 0): fewer drafts are kept then, and a verify row costs more than a
+    // draft that is kept less than half the time gives back (Natter's requests with the Loop: 2 and 0.1 the best)
+    int draft_s = 2;
+    float min_p_s = 0.1f;
     int ngram = 3;            // prompt-lookup drafts a round at most (0: off); used when they agree with the MTP's first
     int ngram_min = 3;        // the shortest match
+    // sampling (temperature above 0, top k from 1 to Mtp::TOPK): the MTP's drafts are drawn from its head's distribution
+    // shaped as the sampler's, and verified by min(1, p / q) (AE_DRAFT_SAMPLE=0: its most likely token, kept with p).
+    // gate: what min_p is compared with, the head's most likely token's probability (0) or the drawn token's under q (1)
+    int sample_drafts = -1, gate = 0;
     std::function<void(const float*, int)> on_logits;   // each token's row of logits, before the token is handed out
     std::function<void()> after_first;                  // once the first token is out, before the engine moves on
     int rb_every = 0;         // every this many tokens (0: never) move experts the answer picks from the CPU to the cards
@@ -68,6 +76,8 @@ struct Generator {
 
     Generator(Engine& e_, Mtp* m, Sampler& s) : e(e_), mtp(m), smp(s) {
         if (const char* v = std::getenv("AE_NGRAM_MIN")) ngram_min = std::max(3, std::atoi(v));
+        if (const char* v = std::getenv("AE_DRAFT_SAMPLE")) sample_drafts = std::atoi(v);
+        if (const char* v = std::getenv("AE_DRAFT_GATE")) gate = std::atoi(v);
     }
 
     int max_rows() const { return std::max(draft, ngram) + 1; }
@@ -88,6 +98,7 @@ struct Generator {
             rb_next = produced + rb_every;
             st.swaps += e.rebalance(rb_swaps, rb_ms);
         };
+        smp.at = 0;
         int t = smp(e.logits_h, V);
         smp.note(t);
         if (!mtp) {
@@ -97,6 +108,7 @@ struct Generator {
             for (;;) {
                 maybe_rebalance();
                 e.step(t, true);
+                smp.at = produced;
                 t = smp(e.logits_h, V);
                 smp.note(t);
                 if (!emit(e.logits_h, t)) return;
@@ -112,13 +124,37 @@ struct Generator {
         const int from0 = e.HR > 0 && e.pos > 0 && e.h_lo <= e.pos - 1 ? 3 : 2;
         std::vector<int> dr, toks, cu, cont, seq;   // seq: every token so far, the drafts' context
         bool dr_ngram = false;
+        const bool sampled = sample_drafts != 0 && smp.temp > 0.f && smp.top_k > 0 && smp.top_k <= Mtp::TOPK;
+        const int dmax = smp.temp > 0.f ? std::min(draft, draft_s) : draft;
+        const float min_p = smp.temp > 0.f ? min_p_s : this->min_p;
+        mtp->topk = sampled ? smp.top_k : 0;
+        std::vector<std::vector<std::pair<int, double>>> dq(std::max(draft, ngram) + 1);   // each sampled draft's q
+        // the MTP's draft after a run: drawn from its head when sampling; pr: what the gate compares
+        auto pick = [&](int best, float& pr, int i) -> int {
+            if (!sampled) return best;
+            smp.at = produced + i;   // the draft is for the answer's token at that index
+            const int d = smp.draw_q(mtp->top, dq[i]);
+            if (gate == 1) {
+                // a draft goes out only when q gives it min_p or more, so the drafts sent are drawn from q cut to
+                // those tokens: that is the q they are verified with
+                for (const auto& [t, w] : dq[i]) if (t == d) { pr = (float) w; break; }
+                if (pr >= min_p) {
+                    double z = 0;
+                    std::vector<std::pair<int, double>> cut;
+                    for (const auto& [t, w] : dq[i]) if ((float) w >= min_p) { cut.push_back({t, w}); z += w; }   // as the gate compares
+                    for (auto& tw : cut) tw.second /= z;
+                    dq[i] = std::move(cut);
+                }
+            }
+            return d;
+        };
         // the drafts after the MTP rows: the first from the catch-up run; then the prompt lookup's continuation when it
         // starts with the same token, else the MTP's chain while its head is sure enough
         auto drafts = [&](const int* rows, int n, int p0, int from) {
             dr.clear();
             dr_ngram = false;
             const int left = n_max - produced - 1;
-            const int nd = std::min(draft, left);
+            const int nd = std::min(dmax, left);
             if (std::min(std::max(draft, ngram), left) <= 0) return;
             float pr = 1.f;
             const int d = mtp->run(rows, n, p0, from, &pr);
@@ -136,12 +172,15 @@ struct Generator {
                     return;
                 }
             }
-            if (nd <= 0 || pr < min_p) return;
-            dr.push_back(d);
+            if (nd <= 0) return;
+            const int d0 = pick(d, pr, 0);
+            if (pr < min_p) return;
+            dr.push_back(d0);
             for (int i = 1; i < nd; ++i) {
                 const int d2 = mtp->run(&dr.back(), 1, p0 + n - 1 + i, 1, &pr);
+                const int d2s = pick(d2, pr, i);
                 if (pr < min_p) break;
-                dr.push_back(d2);
+                dr.push_back(d2s);
             }
         };
         if (go) drafts(&t, 1, e.pos, from0);
@@ -155,6 +194,7 @@ struct Generator {
             if (D == 0) {   // nothing to verify: the token path's own step
                 e.step(t, true);
                 ++st.rounds;
+                smp.at = produced;
                 const int next = smp(e.logits_h, V);
                 smp.note(next);
                 go = emit(e.logits_h, next);
@@ -167,7 +207,9 @@ struct Generator {
             int n_acc = 0, next = 0;
             for (;;) {
                 bool ok = false;
-                next = smp.spec(e.logits_v_h + (size_t) n_acc * V, V, n_acc < D ? toks[n_acc + 1] : -1, ok);
+                smp.at = produced + n_acc;
+                next = smp.spec(e.logits_v_h + (size_t) n_acc * V, V, n_acc < D ? toks[n_acc + 1] : -1, ok,
+                                sampled && !from_ngram && n_acc < D ? &dq[n_acc] : nullptr);
                 if (!ok) break;
                 smp.note(toks[n_acc + 1]);
                 ++n_acc;

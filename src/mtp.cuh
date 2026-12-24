@@ -154,6 +154,69 @@ __global__ void k_argmax_part(const float* logits, int n, int r0, float* best) {
     if (threadIdx.x == 0) best[2] = se;
 }
 
+// the K largest logits of this card's rows (one block of 1024; K read on the card, 0: nothing), most likely first,
+// ties to the lower id: (value, global token id) pairs, id -1 past the rows. Round j takes the largest after round
+// j - 1's pick in the order (value down, id up), so nothing is marked. NPT > 0: the rows held in registers (n at most
+// NPT * 1024)
+template <int NPT>
+__global__ void __launch_bounds__(1024) k_topk_part(const float* logits, int n, int r0, const int* kp, float* out) {
+    const int K = *kp;
+    if (K <= 0) return;
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ float pv;
+    __shared__ int pi;
+    float v[NPT > 0 ? NPT : 1];
+    if (NPT > 0) {
+#pragma unroll
+        for (int q = 0; q < NPT; ++q) {
+            const int i = threadIdx.x + q * 1024;
+            v[q] = i < n ? logits[i] : -INFINITY;
+        }
+    }
+    float lv = INFINITY;
+    int li = -1;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int j = 0; j < K; ++j) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        auto take = [&](float x, int i) {
+            if ((x < lv || (x == lv && i > li)) && (x > bv || (x == bv && i < bi))) { bv = x; bi = i; }
+        };
+        if (NPT > 0) {
+#pragma unroll
+            for (int q = 0; q < NPT; ++q) { const int i = threadIdx.x + q * 1024; if (i < n) take(v[q], i); }
+        } else {
+            for (int i = threadIdx.x; i < n; i += 1024) take(logits[i], i);
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { sv[w] = bv; si[w] = bi; }
+        __syncthreads();
+        if (w == 0) {
+            bv = sv[lane];
+            bi = si[lane];
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) {
+                pv = bv;
+                pi = bi;
+                out[2 * j] = bv;
+                reinterpret_cast<int*>(out)[2 * j + 1] = bi < n ? bi + r0 : -1;
+            }
+        }
+        __syncthreads();
+        lv = pv;
+        li = pi;
+    }
+}
+
 // rows of a tensor as GGUF Q8_0 blocks (the tensor's own bytes when it is Q8_0, else dequantized and quantized)
 static void q8_rows(const Tensor& t, int64_t r0, int64_t n, uint8_t* out) {
     const int64_t cols = t.ne[0];
@@ -187,6 +250,8 @@ struct MtpC {
     Step* st = nullptr;
     float *emb, *hin, *ehin, *res, *xn, *gate, *lo, *inj, *lo2, *inj2, *mixed, *qg, *qn, *kraw, *kn, *vraw, *att, *gated, *part, *blk;
     float *rlog, *wts, *gy, *uy, *dy, *shg_y, *shu_y, *ysh, *hout, *mlast, *logits, *best;
+    float* top = nullptr;    // the card's top candidates (k_topk_part)
+    int* topk_d = nullptr;   // how many (from the host's topk_h at each launch)
     int *ids, *lids, *cpu_need;
     cudaGraphExec_t g[MT_MAX + 1] = {};   // g[n]: the graph of n rows
 };
@@ -205,6 +270,13 @@ struct Mtp {
     int* hdr_h = nullptr;   // pinned: the header and the Steps
     float* emb_h = nullptr;
     float* best_h = nullptr;   // per card: (value, token)
+    // a sampled draft's distribution: each run also returns the head's `topk` most likely tokens (at most TOPK; 0:
+    // none, the greedy drafts' case), merged over the cards into `top` (logit, token), most likely first
+    static constexpr int TOPK = 32;
+    int topk = 0;
+    int* topk_h = nullptr;
+    float* top_h = nullptr;
+    std::vector<std::pair<float, int>> top;
     double ms_run = 0;
     long long runs = 0, rows_run = 0;
 
@@ -352,12 +424,16 @@ struct Mtp {
                     m.dh0 = (int) e.cards[c].r0_out;
                 }
                 m.logits = dalloc<float>(m.dh.rows); m.best = dalloc<float>(4);
+                m.top = dalloc<float>(2 * TOPK); m.topk_d = dalloc<int>(1);
                 ensure_mt(c);
             });
         for (auto& t : th) t.join();
         CK(cudaHostAlloc(&hdr_h, 16 + (size_t) NB * sizeof(Step), cudaHostAllocPortable));
         CK(cudaHostAlloc(&emb_h, (size_t) NB * h.E * 4, cudaHostAllocPortable));
         CK(cudaHostAlloc(&best_h, (size_t) e.C * 4 * 4, cudaHostAllocPortable));
+        CK(cudaHostAlloc(&topk_h, 4, cudaHostAllocPortable));
+        CK(cudaHostAlloc(&top_h, (size_t) e.C * 2 * TOPK * 4, cudaHostAllocPortable));
+        *topk_h = 0;
         std::memset(hdr_h, 0, 16 + (size_t) NB * sizeof(Step));
         size_t bytes = 0;
         for (auto& m : mc)
@@ -396,6 +472,7 @@ struct Mtp {
         cudaGraph_t g;
         CK(cudaStreamBeginCapture(k.s, cudaStreamCaptureModeThreadLocal));
         CK(cudaMemcpyAsync(m.hdr, hdr_h, 16 + (size_t) RB * sizeof(Step), cudaMemcpyHostToDevice, k.s));
+        CK(cudaMemcpyAsync(m.topk_d, topk_h, 4, cudaMemcpyHostToDevice, k.s));
         CK(cudaMemcpyAsync(m.emb, emb_h, (size_t) RB * E * 4, cudaMemcpyHostToDevice, k.s));
         k_mtp_hsel<<<dim3(8, RB), 256, 0, k.s>>>(m.hdr, m.st, k.res_b, m.hout, k.res, k.hring, e.HR, m.hin, HD);
         k_mtp_in<<<RB, 512, 0, k.s>>>(m.hdr, m.emb, m.hin, m.enorm, m.hnorm, m.ehin, E, HC, h.eps);
@@ -438,6 +515,9 @@ struct Mtp {
         gemv(m.dh, m.mlast, m.logits, 1, nullptr, 0, 0, k.s);
         k_argmax_part<<<1, 1024, 0, k.s>>>(m.logits, (int) m.dh.rows, m.dh0, m.best);
         CK(cudaMemcpyAsync(best_h + 4 * c, m.best, 12, cudaMemcpyDeviceToHost, k.s));
+        if (m.dh.rows <= 24 * 1024) k_topk_part<24><<<1, 1024, 0, k.s>>>(m.logits, (int) m.dh.rows, m.dh0, m.topk_d, m.top);
+        else k_topk_part<0><<<1, 1024, 0, k.s>>>(m.logits, (int) m.dh.rows, m.dh0, m.topk_d, m.top);
+        CK(cudaMemcpyAsync(top_h + (size_t) 2 * TOPK * c, m.top, (size_t) 2 * TOPK * 4, cudaMemcpyDeviceToHost, k.s));
         CK(cudaStreamEndCapture(k.s, &g));
         CK(cudaGraphInstantiate(&m.g[RB], g, 0));
         CK(cudaGraphDestroy(g));
@@ -455,6 +535,7 @@ struct Mtp {
         const double t0 = now_ms();
         if (n < 1 || n > NB) { std::fprintf(stderr, "MTP: %d rows (at most %d)\n", n, NB); std::exit(1); }
         hdr_h[0] = n; hdr_h[1] = from; hdr_h[2] = n * e.h.HC; hdr_h[3] = lo;
+        *topk_h = std::min(std::max(topk, 0), TOPK);
         Step* st = reinterpret_cast<Step*>(hdr_h + 4);
         for (int t = 0; t < n; ++t) {
             st[t] = e.make_step(pos0 + t);
@@ -468,6 +549,16 @@ struct Mtp {
             const float v = best_h[4 * c];
             const int i = reinterpret_cast<const int*>(best_h)[4 * c + 1];
             if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+        }
+        top.clear();
+        if (*topk_h > 0) {
+            for (int c = 0; c < e.C; ++c)
+                for (int j = 0; j < *topk_h; ++j) {
+                    const int id = reinterpret_cast<const int*>(top_h)[2 * TOPK * c + 2 * j + 1];
+                    if (id >= 0) top.push_back({top_h[2 * TOPK * c + 2 * j], id});
+                }
+            std::sort(top.begin(), top.end(), [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+            if ((int) top.size() > *topk_h) top.resize(*topk_h);
         }
         if (prob) {
             double se = 0;
@@ -488,10 +579,13 @@ struct Mtp {
         lo = std::min(q0, P);
         if (catchup <= 0 || q0 >= P) { lo = P; return 0; }
         const double t0 = now_ms();
+        const int tk = topk;   // nothing is drawn from these runs
+        topk = 0;
         for (int q = q0; q < P; q += NB) {
             const int n = std::min(NB, P - q);
             run(e.history.data() + q, n, q, 3);
         }
+        topk = tk;
         ms_catchup += now_ms() - t0;
         return P - q0;
     }

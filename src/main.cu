@@ -9,6 +9,7 @@
 //                                                  with the in-graph all-reduce), and attention over an fp16 KV cache
 #include "gguf.h"
 #include "kernels.cuh"
+#include <cuda.h>
 #include "tc.cuh"
 
 #include <algorithm>
@@ -230,6 +231,67 @@ struct DevMat {
 // a card's routed experts in one allocation (load_experts): the layer-split prefill borrows the parts of it that hold
 // layers another card runs, and puts them back after
 struct Arena { uint8_t* p = nullptr; size_t left = 0; };
+
+#define CU(x)                                                                                                       \
+    do {                                                                                                            \
+        CUresult r_ = (x);                                                                                          \
+        if (r_ != CUDA_SUCCESS) {                                                                                   \
+            const char* s_ = nullptr;                                                                               \
+            cuGetErrorString(r_, &s_);                                                                              \
+            std::fprintf(stderr, "CUDA driver: %s at %s:%d\n", s_ ? s_ : "?", __FILE__, __LINE__);                  \
+            std::exit(1);                                                                                           \
+        }                                                                                                           \
+    } while (0)
+
+// device memory made of chunks mapped into one reserved address range (the driver's virtual memory management): the
+// range's end can be given back to the driver while the rest stays where it is (the experts' allocation, which gives
+// room to the KV when it grows)
+struct VArena {
+    CUdeviceptr va = 0;
+    size_t reserved = 0, chunk = 0;
+    int dev = -1;
+    std::vector<CUmemGenericAllocationHandle> h;
+    size_t mapped() const { return h.size() * chunk; }
+    static bool supported(int d) {
+        CUdevice cd;
+        if (cuDeviceGet(&cd, d) != CUDA_SUCCESS) return false;
+        int v = 0;
+        return cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cd) == CUDA_SUCCESS && v;
+    }
+    // false when the card cannot give that much (nothing is left mapped)
+    bool alloc(int d, size_t bytes) {
+        dev = d;
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = d;
+        size_t gran = 0;
+        CU(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+        chunk = std::max<size_t>(gran, (size_t) 32 << 20) / gran * gran;
+        reserved = (bytes + chunk - 1) / chunk * chunk;
+        CU(cuMemAddressReserve(&va, reserved, 0, 0, 0));
+        for (size_t o = 0; o < reserved; o += chunk) {
+            CUmemGenericAllocationHandle hd;
+            if (cuMemCreate(&hd, chunk, &prop, 0) != CUDA_SUCCESS) { shrink(0); CU(cuMemAddressFree(va, reserved)); va = 0; return false; }
+            CU(cuMemMap(va + o, chunk, 0, hd, 0));
+            h.push_back(hd);
+        }
+        CUmemAccessDesc acc = {};
+        acc.location = prop.location;
+        acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        CU(cuMemSetAccess(va, reserved, &acc, 1));
+        return true;
+    }
+    // keep the first `bytes` (in whole chunks), give the rest back
+    void shrink(size_t bytes) {
+        const size_t keep = (bytes + chunk - 1) / chunk;
+        while (h.size() > keep) {
+            CU(cuMemUnmap(va + (h.size() - 1) * chunk, chunk));
+            CU(cuMemRelease(h.back()));
+            h.pop_back();
+        }
+    }
+};
 static thread_local Arena g_arena;
 static size_t arena_al(size_t n) { return (n + 255) / 256 * 256; }
 template <class T> static void dev_alloc(T** out, size_t n, bool& in_arena) {
@@ -2287,9 +2349,12 @@ static int run(const Model& m, int argc, char** argv) {
     if (const char* v = std::getenv("AE_GG_NT")) g_gg_nt = std::atoi(v);
     int n_gen = 128, ctx = 8192, show_top = 0, spec = 0, draft = 3;
     float draft_min_p = 0.3f;
+    int draft_s = 2;
+    float draft_min_p_s = 0.1f;
     int ngram = 3;
     std::string mtp_path, loop_path, loop_coda = "universal";
-    int loop_passes = 2;
+    int loop_passes = 2, kv_initial = 0;
+    std::vector<eng::Lora::Spec> lora_specs;
     double oracle_err = 0.0;
     std::vector<int> given_ids, forced, oracle;
     eng::Sampler smp;
@@ -2306,7 +2371,7 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "--temp") smp.temp = (float) std::atof(next().c_str());
         else if (a == "--top-k") smp.top_k = std::atoi(next().c_str());
         else if (a == "--top-p") smp.top_p = (float) std::atof(next().c_str());
-        else if (a == "--seed") smp.rng.seed(std::strtoull(next().c_str(), nullptr, 10));
+        else if (a == "--seed") smp.set_seed(std::strtoull(next().c_str(), nullptr, 10));
         else if (a == "--top") show_top = std::atoi(next().c_str());
         else if (a == "--profile") strata_profile = next();
         else if (a == "--ids") given_ids = parse_ids(next());
@@ -2319,6 +2384,8 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "--spec") spec = std::max(0, std::min(MT_MAX - 1, std::atoi(next().c_str())));
         else if (a == "--mtp") mtp_path = next();
         else if (a == "--draft") draft = std::max(1, std::min(MT_MAX - 1, std::atoi(next().c_str())));
+        else if (a == "--draft-sampling") draft_s = std::max(1, std::min(MT_MAX - 1, std::atoi(next().c_str())));
+        else if (a == "--draft-min-p-sampling") draft_min_p_s = (float) std::atof(next().c_str());
         else if (a == "--draft-min-p") draft_min_p = (float) std::atof(next().c_str());
         else if (a == "--ngram") ngram = std::max(0, std::min(MT_MAX - 1, std::atoi(next().c_str())));
         else if (a == "--oracle") oracle = parse_ids(read_file(next()));
@@ -2326,6 +2393,9 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "--loop-adapter") loop_path = next();
         else if (a == "--loop-passes") loop_passes = std::atoi(next().c_str());
         else if (a == "--loop-coda") loop_coda = next();
+        else if (a == "--lora") lora_specs.push_back({next(), 1.f});
+        else if (a == "--lora-scaled") { const std::string f = next(); lora_specs.push_back({f, (float) std::atof(next().c_str())}); }
+        else if (a == "--kv-initial") kv_initial = std::max(0, std::atoi(next().c_str()));
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     Tokenizer tok(m);
@@ -2343,6 +2413,7 @@ static int run(const Model& m, int argc, char** argv) {
     if (ids.empty()) { std::fprintf(stderr, "empty prompt\n"); return 2; }
     std::fprintf(stderr, "prompt: %zu tokens\n", ids.size());
     eng::Engine e(m, ctx);
+    e.kv_init = kv_initial;
     if (!strata_profile.empty()) e.strata_profile = strata_profile;
     if (spec > 0) e.MV = spec + 1;
     // the Loop adapter (--loop-adapter FILE --loop-passes 2): this run in its passes (--loop-passes 1: loaded, not run)
@@ -2358,6 +2429,15 @@ static int run(const Model& m, int argc, char** argv) {
         e.loop = loop.get();
         e.lmode = loop_passes >= 2 ? 1 : 0;
         e.think_end = tok.id_of("</think>");
+    }
+    // LoRA adapters (--lora FILE, --lora-scaled FILE SCALE; GGUF as llama.cpp reads them)
+    eng::Lora lora;
+    if (!lora_specs.empty()) {
+        lora.specs = lora_specs;
+        std::string err;
+        if (!lora.load(e.h, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        std::fprintf(stderr, "%s\n", lora.summary.c_str());
+        e.lora = &lora;
     }
     // the draft model: the model's own MTP block (--mtp model) or an MTP file's
     std::unique_ptr<Model> mtp_file;
@@ -2425,6 +2505,7 @@ static int run(const Model& m, int argc, char** argv) {
         // speculative decoding with the MTP block's drafts (and the prompt lookup's, --ngram)
         eng::Generator G(e, mtp.get(), smp);
         G.draft = draft; G.min_p = draft_min_p; G.ngram = ngram;
+        G.draft_s = draft_s; G.min_p_s = draft_min_p_s;
         G.rb_every = rb_every;
         G.rb_swaps = rb_swaps;
         G.rb_ms = 1e9;
@@ -2505,6 +2586,7 @@ static int run(const Model& m, int argc, char** argv) {
             }
             std::fprintf(stderr, "\n");
         }
+        smp.at = produced;
         const int t = forced.empty() ? smp(e.logits_h, e.h.vocab) : forced[produced];
         gen.push_back(t);
         if (forced.empty() && (t == eos || t == im_end || t == eot)) break;
@@ -2569,6 +2651,8 @@ static int serve(const Model& m, int argc, char** argv) {
     int ctx = 65536;
     std::string mtp_opt = "auto", alias, strata_profile, mmproj, loop_path, loop_coda = "universal";
     int loop_passes = 2;
+    std::vector<eng::Lora::Spec> lora_specs;
+    int kv_initial = 65536;   // the KV's positions to start with; it grows with the sequence up to -c (0: all of -c at once)
     std::vector<int> vcards;   // the reader's cards: all by default
     int vmin = 1024, vmax = 4096;
     for (int i = 3; i < argc; ++i) {
@@ -2583,6 +2667,8 @@ static int serve(const Model& m, int argc, char** argv) {
         else if (a == "--mtp") mtp_opt = next();
         else if (a == "--no-mtp") mtp_opt = "off";
         else if (a == "--draft") S.draft = std::max(1, std::min(MT_MAX - 1, std::atoi(next().c_str())));
+        else if (a == "--draft-sampling") S.draft_s = std::max(1, std::min(MT_MAX - 1, std::atoi(next().c_str())));
+        else if (a == "--draft-min-p-sampling") S.draft_min_p_s = (float) std::atof(next().c_str());
         else if (a == "--draft-min-p") S.draft_min_p = (float) std::atof(next().c_str());
         else if (a == "--ngram") S.ngram = std::max(0, std::min(MT_MAX - 1, std::atoi(next().c_str())));
         else if (a == "--alias") alias = next();
@@ -2606,7 +2692,10 @@ static int serve(const Model& m, int argc, char** argv) {
         else if (a == "--loop-adapter") loop_path = next();
         else if (a == "--loop-passes") loop_passes = std::atoi(next().c_str());
         else if (a == "--loop-coda") loop_coda = next();
+        else if (a == "--lora") lora_specs.push_back({next(), 1.f});
+        else if (a == "--lora-scaled") { const std::string f = next(); lora_specs.push_back({f, (float) std::atof(next().c_str())}); }
         else if (a == "--reasoning-budget") S.d_budget = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--kv-initial") kv_initial = std::max(0, std::atoi(next().c_str()));
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     // the picture reader: --mmproj FILE, else an mmproj*.gguf next to the model (the first by name)
@@ -2653,6 +2742,7 @@ static int serve(const Model& m, int argc, char** argv) {
         S.vision_desc = mmproj.substr(mmproj.find_last_of('/') + 1);
     }
     eng::Engine e(m, ctx);
+    e.kv_init = kv_initial;
     if (tower && tower->P != e.h.E) {
         std::fprintf(stderr, "%s: the reader makes %d-wide tokens, the model takes %d\n", mmproj.c_str(), tower->P, e.h.E);
         return 1;
@@ -2672,6 +2762,16 @@ static int serve(const Model& m, int argc, char** argv) {
         e.think_end = tok.id_of("</think>");
         S.loop_T = loop_passes;
         S.loop_desc = loop_path.substr(loop_path.find_last_of('/') + 1) + ", " + std::to_string(loop_passes) + " passes";
+    }
+    // LoRA adapters (--lora FILE, --lora-scaled FILE SCALE; GGUF as llama.cpp reads them), on every request
+    eng::Lora lora;
+    if (!lora_specs.empty()) {
+        lora.specs = lora_specs;
+        std::string err;
+        if (!lora.load(e.h, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        std::fprintf(stderr, "%s\n", lora.summary.c_str());
+        e.lora = &lora;
+        for (const auto& sp : lora_specs) S.loras.push_back({sp.path.substr(sp.path.find_last_of('/') + 1), sp.scale});
     }
     // what closes the thinking when its budget is spent (Strata's words)
     {
@@ -2700,6 +2800,7 @@ static int serve(const Model& m, int argc, char** argv) {
     S.snaps = std::make_unique<srv::Snapshots>(e);
     S.snaps->init(S.n_snap);
     srv::g_state = 1;
+    if (e.kv_ctx < ctx) std::fprintf(stderr, "the KV holds %d positions to start with and grows with the sequence up to %d\n", e.kv_ctx, ctx);
     std::fprintf(stderr, "ready: %s, context %d, MTP %s, Loop %s, chat format %s, %d prompt-cache snapshots of %.1f MiB, pictures %s\n", alias.c_str(), ctx,
                  S.mtp_desc.c_str(), S.loop_desc.c_str(), S.fmt == chat::Fmt::Qwen4 ? "Qwen4" : "Qwen3.5/3.8", S.n_snap, S.snaps->total() / 1048576.0,
                  tower ? (S.vision_desc + " on " + std::to_string(tower->parts.size()) + " card" + (tower->parts.size() > 1 ? "s" : "") + ", " + std::to_string(vmin) + "-" +
@@ -2769,6 +2870,110 @@ static int vision_cmd(int argc, char** argv) {
     return 0;
 }
 
+// The sampler's speculative rules on the host, against the distribution they must reproduce: random logits for the
+// model (a vocabulary of 64) and for a draft head, the request's shaping (temperature 1, top k 20, top p 0.95), and
+// for each rule a million rounds of one draft: the drawn tokens' frequencies against the model's own distribution.
+// Rules: a point draft (the head's most likely token, kept with p); a draft drawn from q, kept with min(1, p / q);
+// the same with the gate on the drawn token (q cut to the tokens at 0.1 or more); a seeded sampler (Gumbel noise
+// shared by the draft and the model's draw), whose token must also be the one drawn without a draft.
+// autumn-engine spectest x [trials]
+static int spec_test(int argc, char** argv) {
+    const int V = 64, N = argc > 3 ? std::atoi(argv[3]) : 1000000;
+    std::mt19937_64 g(123);
+    std::normal_distribution<double> nd(0, 1.5);
+    double worst_all = 0;
+    for (int trial = 0; trial < 6; ++trial) {
+        std::vector<float> lg(V), dl(V);
+        for (int i = 0; i < V; ++i) { lg[i] = (float) nd(g); dl[i] = lg[i] + (float) (trial < 3 ? 0.5 * nd(g) : 2.0 * nd(g)); }
+        eng::Sampler s;
+        s.temp = 1.f; s.top_k = 20; s.top_p = 0.95f;
+        // the model's distribution as the sampler shapes it
+        std::vector<std::pair<float, int>> c;
+        std::vector<double> p;
+        std::vector<float> l2 = lg;
+        s.cands(l2.data(), V, c, p);
+        std::vector<double> ref(V, 0.0);
+        double sum = 0;
+        for (double v : p) sum += v;
+        for (size_t i = 0; i < c.size(); ++i) ref[c[i].second] = p[i] / sum;
+        // the draft head's top 20, most likely first
+        std::vector<std::pair<float, int>> top;
+        for (int i = 0; i < V; ++i) top.push_back({dl[i], i});
+        std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        top.resize(20);
+        // a seeded sampler (the answer's k-th token drawn by noise hashed from the seed and k): the draft drawn from q
+        // with the same noise, kept when it is the model's token
+        {
+            eng::Sampler z;
+            z.temp = 1.f; z.top_k = 20; z.top_p = 0.95f;
+            z.set_seed(99 + trial);
+            std::vector<double> cnt(V, 0.0);
+            long same = 0;
+            for (int t = 0; t < N; ++t) {
+                z.at = t;
+                std::vector<std::pair<int, double>> q;
+                const int d = z.draw_q(top, q);
+                bool ok = false;
+                std::vector<float> row = lg;
+                const int tok = z.spec(row.data(), V, d, ok, &q);
+                std::vector<float> row2 = lg;
+                if (tok != z(row2.data(), V)) { std::printf("FAIL: the seeded draw with a draft differs from the one without\n"); return 1; }
+                cnt[tok] += 1;
+                same += ok;
+            }
+            double worst = 0, tvd = 0;
+            for (int i = 0; i < V; ++i) {
+                const double f = cnt[i] / N, sd = std::sqrt(std::max(ref[i] * (1 - ref[i]), 1e-12) / N);
+                worst = std::max(worst, std::fabs(f - ref[i]) / sd);
+                tvd += 0.5 * std::fabs(f - ref[i]);
+            }
+            worst_all = std::max(worst_all, worst);
+            std::printf("case %d (%s head), %s: drafts kept %.1f%%, total variation %.5f, largest deviation %.2f standard errors\n", trial,
+                        trial < 3 ? "close" : "far", "seeded (same noise)", 100.0 * same / N, tvd, worst);
+        }
+        for (int rule = 0; rule < 3; ++rule) {
+            std::vector<double> cnt(V, 0.0);
+            long kept = 0;
+            for (int t = 0; t < N; ++t) {
+                bool ok = false;
+                int tok;
+                std::vector<float> row = lg;
+                if (rule == 0) tok = s.spec(row.data(), V, top[0].second, ok);
+                else {
+                    std::vector<std::pair<int, double>> q;
+                    const int d = s.draw_q(top, q);
+                    double qd = 0;
+                    for (auto& [id, w] : q) if (id == d) qd = w;
+                    if (rule == 2 && (float) qd < 0.1f) tok = s(row.data(), V);   // no draft sent
+                    else {
+                        if (rule == 2) {
+                            double z = 0;
+                            std::vector<std::pair<int, double>> cut;
+                            for (auto& [id, w] : q) if ((float) w >= 0.1f) { cut.push_back({id, w}); z += w; }
+                            for (auto& tw : cut) tw.second /= z;
+                            q = cut;
+                        }
+                        tok = s.spec(row.data(), V, d, ok, &q);
+                    }
+                }
+                cnt[tok] += 1;
+                kept += ok;
+            }
+            double worst = 0, tv = 0;
+            for (int i = 0; i < V; ++i) {
+                const double f = cnt[i] / N, sd = std::sqrt(std::max(ref[i] * (1 - ref[i]), 1e-12) / N);
+                worst = std::max(worst, std::fabs(f - ref[i]) / sd);
+                tv += 0.5 * std::fabs(f - ref[i]);
+            }
+            worst_all = std::max(worst_all, worst);
+            std::printf("case %d (%s head), %s: drafts kept %.1f%%, total variation %.5f, largest deviation %.2f standard errors\n", trial,
+                        trial < 3 ? "close" : "far", rule == 0 ? "point draft" : rule == 1 ? "drawn from q" : "drawn, gate 0.1", 100.0 * kept / N, tv, worst);
+        }
+    }
+    std::printf("%s: largest deviation %.2f standard errors over %d tokens x 24 runs (about 4.5 by chance at most)\n", worst_all < 5.0 ? "PASS" : "FAIL", worst_all, V);
+    return worst_all < 5.0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: autumn-engine run <model.gguf> -p TEXT [options]   (see run() in main.cu)\n"
@@ -2779,6 +2984,7 @@ int main(int argc, char** argv) {
     }
     std::string cmd = argv[1];
     if (cmd == "dotcheck") return dot_check();
+    if (cmd == "spectest") return spec_test(argc, argv);
     if (cmd == "cpubench") return cpu_bench(argc, argv);
     if (cmd == "vision") return vision_cmd(argc, argv);
     Model m(argv[2]);

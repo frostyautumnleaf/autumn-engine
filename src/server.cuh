@@ -402,12 +402,15 @@ struct Server {
     // loop_direct_t1), a request's "loop_passes" decides otherwise; d_budget: the default thinking budget (0: none)
     int loop_T = 0, d_budget = 0;
     std::string loop_desc = "off";
+    std::vector<std::pair<std::string, float>> loras;   // the LoRA adapters loaded (file, scale)
     std::vector<int> wrap_toks;   // what closes the thinking when the budget is spent
     // moving experts the requests pick from the CPU to the cards: every rb_every tokens of an answer (0: never) at most
     // rb_swaps, and between requests while none waits
     int rb_every = 64, rb_swaps = 24;
     bool rb_idle = true;
     float draft_min_p = 0.3f;
+    int draft_s = 2;               // the same when sampling (eng::Generator)
+    float draft_min_p_s = 0.1f;
     // sampling defaults (negative: the Qwen recommendation for the mode)
     float d_temp = -1, d_top_p = -1, d_min_p = 0;
     int d_top_k = -1;
@@ -590,6 +593,8 @@ struct Server {
         eng::Generator G(*e, mtp, j.smp);
         G.draft = draft;
         G.min_p = draft_min_p;
+        G.draft_s = draft_s;
+        G.min_p_s = draft_min_p_s;
         G.ngram = ngram;
         G.rb_every = rb_every;
         G.rb_swaps = rb_swaps;
@@ -720,7 +725,7 @@ struct Server {
         if (b["logit_bias"].is_obj())
             for (auto& kv : b["logit_bias"].o)
                 if (kv.second.is_num()) p.bias.push_back({std::atoi(kv.first.c_str()), (float) std::max(-100.0, std::min(100.0, kv.second.num()))});
-        if (b["seed"].is_num()) p.rng.seed((uint64_t) b["seed"].integer());
+        if (b["seed"].is_num()) p.set_seed((uint64_t) b["seed"].integer());
         else p.rng.seed(std::random_device{}() ^ ((uint64_t) std::random_device{}() << 32));
         int mt = -1;
         for (const char* k : {"max_completion_tokens", "max_tokens", "n_predict"})
@@ -1132,6 +1137,9 @@ struct Server {
         sp.set("mtp", mtp_desc);
         sp.set("draft_max", mtp ? draft : 0);
         sp.set("draft_min_p", Value::fixed(draft_min_p, 3));
+        sp.set("draft_max_sampling", mtp ? std::min(draft, draft_s) : 0);
+        sp.set("draft_min_p_sampling", Value::fixed(draft_min_p_s, 3));
+        sp.set("sampled_drafts", "drawn from the draft head when top_k is 1 to 32, kept by min(1, p/q)");
         sp.set("ngram_draft_max", mtp ? ngram : 0);
         o.set("speculative", sp);
         Value lo = Value::object();
@@ -1139,7 +1147,23 @@ struct Server {
         lo.set("passes", loop_T);
         lo.set("when", loop_T > 1 ? "thinking turns (a request's loop_passes decides otherwise)" : "never");
         o.set("loop", lo);
+        Value la = Value::array();
+        for (const auto& [f, sc] : loras) {
+            Value x = Value::object();
+            x.set("path", f);
+            x.set("scale", Value::fixed(sc, 4));
+            la.push(x);
+        }
+        o.set("lora", la);
         o.set("reasoning_budget_tokens", d_budget);
+        if (e) {
+            Value kv = Value::object();
+            kv.set("positions", e->kv_ctx);
+            kv.set("grows_to", e->ctx_max);
+            kv.set("grows", e->n_grows);
+            kv.set("grow_ms", Value::fixed(e->grow_ms, 1));
+            o.set("kv", kv);
+        }
         Value d = Value::object();
         d.set("temperature", d_temp >= 0 ? Value::fixed(d_temp, 3) : Value("0.6 thinking, 0.7 otherwise"));
         d.set("top_p", d_top_p >= 0 ? Value::fixed(d_top_p, 3) : Value("0.95 thinking, 0.8 otherwise"));

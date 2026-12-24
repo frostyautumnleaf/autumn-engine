@@ -18,7 +18,47 @@ It runs Swift-Qwen4-35B-A3B Q8 and Qwen3.8-Flash-Next Q6 end to end: tokenizer, 
 | Prefill | **layer-split** (prompts of 1,536 tokens or more): whole layers per card on the tensor cores, chunks of 4,096 tokens passed from card to card, also for the new tokens of a conversation's next turn; **3,984 tok/s on a 44,775-token prompt, 3,471 tok/s on 245,819 tokens**, 2.2x to 7.7x the speed Strata measured on the same prompts (below). Shorter prompts: batches of 128 tokens through the decode's layout (`--no-batch`: token by token) |
 | MTP head / speculative decoding | **done**: the model's own MTP block (`--mtp model`) or an MTP file (`--mtp FILE`), drafts verified in one batch over the cards; greedy output the same as plain decoding's (every verified row gets the one-token path's exact bits; see "Same input, same output"); **118 to 121 tok/s** on Swift (plain 74), Strata's own MTP 74 to 90 (below) |
 | Pictures | **done**: the Qwen3-VL picture reader of the model's mmproj on all three cards, PNG and JPEG, `image_url` in the server; a 1920x1080 picture read in 0.28-0.29 s (one card: 0.69 s), its tokens within 1.2-2.2e-3 of a float32 reference; **time to the first token 2.65-2.70 s against Strata's 5.76-5.88 s (2.2x)** on a ~2,090-token prompt with one picture (below) |
+| Adapters | **done**: the **Loop adapter** (Strata's `strata_dual_coda_loop_v1` file: layers 12-27 run a second time with a mixer and LoRAs) in decoding, MTP verification, the batched and the layer-split prefill; **LoRA adapters** in llama.cpp's GGUF format (`--lora`, `--lora-scaled`) on every weight but the routed experts, the indexer and the hyper-connections. Each kind of weight checked against llama.cpp with the same adapter (below) |
+| Long context | `-c 524288` (Natter's `--max-context`): `serve` starts the KV at 65,536 positions and doubles it as a sequence needs (0.3 s a doubling), so the cards keep their experts until a conversation needs the room |
 | Server (HTTP / OpenAI API) | **done** (`serve`): chat and text completions, streaming with the speed in every chunk, tool calls, reasoning, logprobs, a prompt cache with snapshots of the recurrent state, metrics; experts moved between the CPU and the cards as the requests' routing changes. Against Strata with its MTP drafter through the same client: time to the first token 1.4x to 7x shorter, decoding 1.3x to 1.6x faster on code and tool use, the same on prose (below) |
+
+## The baseline: Strata as Autumn Natter starts it
+
+Strata (strata-autumn-edition, its `q4_lite` engine) started with the arguments Autumn Natter sends it:
+
+    --native Swift-Qwen4-35B-A3B-Q8_K_XL-00001-of-00002.gguf --expert-cache auto --prefill 4096 --max-context 524288
+    --kv fp16 --spec 2 --vram-reserve-mib 597 --ple-io direct --prompt-cache 32 --conversation-cache-mib 8192
+    --pool-workers 16   (pictures on, read on the card; --loop-adapter Qwen4-35B-A3B-Loop.safetensors, two passes)
+
+and every request with Natter's fields: `temperature` 1.0, `top_p` 0.95, `top_k` 20, `min_p` 0, `repeat_penalty` 1,
+`presence_penalty` 0, `reasoning_budget_tokens` 4096, thinking on (so the Loop runs). The engine:
+`serve Swift-Qwen4-35B-A3B-Q8_K_XL-00001-of-00002.gguf -c 524288 --loop-adapter Qwen4-35B-A3B-Loop.safetensors` (MTP
+from the model's block, the picture reader from the model's folder), the same requests from the same client
+(`tests/bench_natter.py`: Natter's request body, streamed, each request opened with a fresh nonce so nothing comes
+from a cache; tokens counted from the server's `timings`). Remote PC, 2026-12-23/24:
+
+| request | Strata | engine | engine vs Strata |
+|---|---|---|---|
+| decode, CSV function (1,000 tokens) | 37.2, 40.3 tok/s | 70.6, 76.7 tok/s | 1.9x |
+| decode, hash map in C | 38.4, 37.9 | 74.7, 58.8 | 1.75x |
+| decode, a story | 39.7, 39.8 | 59.2, 64.0 | 1.55x |
+| prompt of ~1,700 tokens: time to the first token | 9.06, 8.51 s | 3.77, 3.58 s | 2.4x |
+| ~3,200 tokens | 13.76, 13.77 s | 5.05, 4.86 s | 2.8x |
+| ~7,000 tokens | 26.53, 26.52 s | 6.39, 6.46 s | 4.1x |
+| ~16,600 tokens | 59.54, 59.54 s | 10.09, 10.12 s | 5.9x |
+| a 1920x1080 picture and a question (~2,090 tokens), 8 requests | 9.71-10.16 s, 8 answers right | 4.13-4.24 s, 8 right | 2.4x |
+
+Decoding varies with the answer drawn (Natter samples at temperature 1, and each request is new): the hash map's
+second answer kept 46% of its drafts against 67% for the first. An earlier run of the same drafting gave CSV 67.6,
+69.7, 68.7, hash map 68.2, 71.7, 72.7, story 57.0, 58.3, 56.5 tok/s.
+
+The story is where the engine is furthest from 2x. Natter samples at temperature 1, and prose at that temperature
+spreads its probability, so fewer MTP drafts are kept (about half, against 66-74% on code). Each verify row costs
+more with the Loop's second pass of layers 12-27, and the CPU still computes 2-11% of the expert picks there (the
+server moves experts to the cards as an answer goes; Strata keeps all of them on the cards at 4 bits, the engine
+keeps 6,956 of 10,240 at Q8). Drafts drawn from the MTP head's distribution, 2 a round when sampling (below), gave the
+story 57.3 against 54.9 tok/s with the earlier drafting (its most likely token, 3 a round, the same server and
+requests, 3 each) and left code unchanged.
 
 ## Speed
 
@@ -99,9 +139,21 @@ How a round runs:
    memory, R weight rows a warp), the attention's 32 chunks, the head on every row. One graph is captured for every row
    count, so a short round does not pay for the longest. Before each row the DeltaNet states, conv rings, indexer ring
    and PLE ring are snapshotted, so rejected rows are rolled back on the cards (`accept`).
-2. **Accept.** Greedy: a draft stays while it is the model's own top token. With `--temp`, a draft d stays with the
-   probability the model's distribution (after top-k / top-p) gives it, else the token is drawn from that
-   distribution without d: the tokens come out distributed as without drafting.
+2. **Accept.** Greedy: a draft stays while it is the model's own top token. Sampling (`--temp`, a request's
+   `temperature` above 0) with `top_k` from 1 to 32: each MTP run also returns its head's 32 likeliest tokens (a
+   top-k in one block a card), the host shapes them as the request shapes the model's (top k, temperature, top p, min
+   p) into q and draws the draft d from q; d stays with probability min(1, p(d) / q(d)), else the token is drawn from
+   max(0, p - q) (speculative sampling). Otherwise (no top k, or a prompt-lookup draft) d is a single token: it stays
+   with probability p(d), else the token is drawn from p without d. A request with a `seed` (`run --seed`) is drawn
+   another way: the answer's k-th token is the most likely of log p + Gumbel noise hashed from (seed, k, token), and a
+   draft (the most likely of log q + the same noise) stays when it is that token. That keeps 5-10% fewer drafts than
+   min(1, p/q), but the answer no longer depends on the drafts: the same seed gives the same text from a cached
+   prompt or not, and with MTP or without but for a near-tie the verify's rounding settles otherwise (a story at
+   temperature 1: the same first 106 tokens, then two tokens 0.002 apart). With min(1, p/q) the draft head's state,
+   which a cached prompt changes, changes which tokens are drawn. Natter sends no seed. Every way, the tokens come out distributed as without drafting: `autumn-engine
+   spectest x` checks each rule on the host, a million rounds against random distributions (every token's
+   frequency within 3.6 standard errors of p, and the seeded token always the one drawn without a draft). When sampling, rounds take at most 2
+   drafts (`--draft-sampling`) and stop below 0.1 (`--draft-min-p-sampling`); greedy, 3 and 0.3.
 3. **Draft.** The MTP block catches up on the kept tokens and drafts the first new token in one run of n_acc+1 rows
    (each row: the token's embedding and the trunk's final streams of the position before, `eh_proj`, a hyper-connected
    attention + MoE layer, its own head mixer), then chains D-1 one-row runs on its own output streams. The block is
@@ -153,11 +205,13 @@ socket is open from the start; `/health` says `loading` (503) until the model is
 | `POST /tokenize`, `/detokenize`, `/apply-template` | the tokenizer and the chat format alone |
 
 Options: `--host`, `--port`, `-c N`, `--alias NAME` (the model's name in responses), `--api-key KEY` (or
-`AE_API_KEY`: `Authorization: Bearer` required), `--mtp auto|model|off|FILE`, `--draft D`, `--draft-min-p P`, `--ngram
+`AE_API_KEY`: `Authorization: Bearer` required), `--mtp auto|model|off|FILE`, `--draft D`, `--draft-min-p P`,
+`--draft-sampling D` and `--draft-min-p-sampling P` (the same for sampled requests, 2 and 0.1), `--ngram
 N`, `--effort E` (the default reasoning effort, `high`), `--temp` / `--top-p` / `--top-k` / `--min-p` (defaults: Qwen's
 recommendation for the mode), `--snapshots N` (4), `--rebalance N` (64) / `--no-rebalance` (below), `--profile FILE`,
 `--loop-adapter FILE` / `--loop-passes N` / `--loop-coda NAME` (next section), `--reasoning-budget N` (the default
-thinking budget, 0: none).
+thinking budget, 0: none), `--lora FILE` / `--lora-scaled FILE SCALE` (LoRA adapters, below), `--kv-initial N` (the
+KV's first size, default 65,536: it grows with the sequence, below).
 
 **Thinking budget.** `reasoning_budget_tokens: N` (Natter sends 4096) ends the thinking after N tokens the way Strata
 does: at the first clean point after them (a whole character, no part of `</think>` held back) the sampler writes
@@ -174,7 +228,16 @@ computed in one mode, so a request in the other mode starts its prompt afresh. `
 `tests/loop_unit.cu` checks the kernels against the file's formulas in double precision; `tests/loop_budget_test.py`
 checks the server (passes by turn, the budget streamed and not, its aliases and errors). With the Loop's second pass
 the decode costs about a third more (34-token prompt, no MTP: 59 tok/s one pass, 44.7 with the Loop; with MTP 82-88
-tok/s at `-c 65536`). Not yet in the layer-split prefill: prompts with the Loop take the batched path.
+tok/s at `-c 65536`).
+
+In the layer-split prefill the second pass is more groups of the wavefront: the plan cuts the 56 layer-passes (0-27,
+12'-27', 28-39) into groups by the same costs (`0-3:card0 4-9:card1 10-13:card2 14-17:card0 18-22:card1 23-26:card2
+27:card0 12'-13':card2 14'-17':card0 18'-22':card1 23'-26':card2 27',28-31:card0 32-35:card1 36-39:card2`), each pass
+of a core layer with its own DeltaNet state and KV in the card's buffers, the anchor and the first pass's streams
+passed with the residual streams between the cards. On a 6,316-token prompt with the Loop: 6.5 s (973 tok/s) against
+16.3 s batched, and the 200 following steps (forced to the same tokens) agree with the batched path's 197 times (KL
+0.0074), as close as the two paths are without the Loop (193, KL 0.0067). A conversation's next turn continued in it
+gives the same first-token logprobs as the whole prompt computed afresh (KL 0.00000, `tests/conv_lp_test.py`).
 
 **Tool calls** are parsed from the model's own format (`<tool_call>` blocks, Qwen's `<function=...>` /
 `<parameter=...>` form or JSON) into `tool_calls` with the arguments as JSON typed by the tool's schema; streamed, a
@@ -309,6 +372,89 @@ items, 32 tokens each). The eight short answers are the same token for token (lo
 answers part at near-ties (" with" -1.28 against " featuring" -1.47), except one: the scene JPEG's description starts
 "This" in the engine and "A" in llama.cpp. That first word is a knife-edge for the model: in the engine, re-saving
 the picture as a quality-95 JPEG makes it "A" (-0.07), and changing one pixel moves "A" from -3.60 to -1.31.
+
+## LoRA adapters
+
+    ./autumn-engine serve <model.gguf> --lora my-adapter.gguf          # several: --lora again; --lora-scaled FILE SCALE
+    ./autumn-engine run <model.gguf> -p "..." --lora my-adapter.gguf
+
+The file is the GGUF llama.cpp reads (what its `convert_lora_to_gguf.py` writes: `general.type` `adapter`,
+`adapter.type` `lora`, `adapter.lora.alpha`, and for a weight `W` the pair `W.lora_a` [n_in, r], `W.lora_b` [r,
+n_out]). `W x` becomes `W x + s B (A x)`, `s = scale * alpha / r` (the scale alone when alpha is 0); several adapters
+add up. A LoRA may change:
+
+- in a DeltaNet layer `attn_qkv_gate` (or `attn_qkv` and `attn_gate`, as a model with them apart names them),
+  `ssm_beta_alpha` (or `ssm_beta` and `ssm_alpha`) and `ssm_out`;
+- in an attention layer `attn_q`, `attn_k`, `attn_v` and `attn_output`;
+- in every layer the router `ffn_gate_inp`, the shared expert's gate `ffn_gate_inp_shexp`, and the shared expert
+  `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp`.
+
+A file with a LoRA on anything else (the routed experts, the indexer, the hyper-connections, the embeddings, the head)
+is refused at load, naming the weight; LoRAs on the MTP block (`blk.40`) are left out, so the drafts come from the
+model's own block (drafts are verified, so this changes the speed only). With the Loop adapter a LoRA applies to both
+passes of the core layers. `/props` lists the adapters under `lora`.
+
+How it runs: the adapters stay in float on the cards, split the way their weight is. A weight split by its outputs
+(the DeltaNet and attention projections, the shared expert's gate and up; the router is whole on every card) keeps all
+of A and the card's rows of B, in the card's order; one split by its inputs (`ssm_out`, `attn_output`, the shared
+expert's down) keeps the card's columns of A and all of B and adds into the card's partial sum before the all-reduce.
+Two small kernels a weight: t = A x, then y += B t (a warp an output up to 8 tokens, tiles of 64 x 64 above). The
+layer-split prefill keeps each adapter whole on the card that runs its layer.
+
+Checked against llama.cpp with the same adapter (stock `llama-server --lora`, the scale switched with
+`/lora-adapters`), teacher-forced as in the quality section (`tests/lora_cmp.sh`, `tests/lora_targets.sh`), on
+synthetic adapters from `tests/make_lora.py` (there is no Qwen4 LoRA to test with). Each kind of weight alone, in
+every layer that has it, rank 8, strong enough that llama.cpp's own greedy text changes early; p3_code, 32 steps:
+
+| adapter | llama.cpp's text changes at token | engine vs llama.cpp: top-1 agrees | mean max\|dp\| | worst |
+|---|---|---|---|---|
+| none (the noise level, 48 steps) | | 47 of 48 | 0.014 | 0.15 |
+| all kinds, 6 layers, rank 16 (48 steps) | 12 | 48 of 48 | 0.015 | 0.081 |
+| `attn_qkv_gate` | 13 | 31 | 0.023 | 0.13 |
+| `ssm_beta_alpha` (B 7x stronger) | 0 | 31 | 0.020 | 0.21 |
+| `ssm_out` | 12 | 31 | 0.018 | 0.095 |
+| `attn_q` | 12 | 32 | 0.011 | 0.062 |
+| `attn_k` (B 7x stronger) | 14 | 31 | 0.028 | 0.11 |
+| `attn_v` | 4 | 31 | 0.016 | 0.081 |
+| `attn_output` | 4 | 32 | 0.008 | 0.044 |
+| `ffn_gate_inp` (router) | 18 | 32 | 0.025 | 0.088 |
+| `ffn_gate_inp_shexp` | 4 | 32 | 0.010 | 0.041 |
+| `ffn_gate_shexp` | 12 | 30 | 0.016 | 0.11 |
+| `ffn_up_shexp` | 4 | 32 | 0.015 | 0.063 |
+| `ffn_down_shexp` | 4 | 31 | 0.023 | 0.12 |
+
+The misses are near-ties (the engine 0.42 against 0.36 where llama.cpp has 0.47 against 0.32). Also checked with
+the 6-layer adapter: p1_sky 45 of 48 (the three misses near-ties; 47 without the adapter) and p5_256 9 of 9; the
+layer-split prefill against the batched one on 6,316 tokens, 119 of 120 following steps and KL 0.0034 (without the
+adapter 193 of 200, 0.0067); MTP drafting gives plain decoding's 200 tokens. The split names against the merged ones,
+the same numbers: the same 64 tokens, probabilities within 4e-5 (the split form's doubled rank took the room of 14
+experts, so the placement differs).
+
+Cost: decoding 70.8 and 71.6 tok/s without an adapter, 69.6 and 68.6 with the 6-layer one (45 weights), 63.3 and 62.1
+with rank 16 on all 290 weights of the model; the layer-split prefill 1,765 tok/s with the 6-layer adapter (1,757
+without).
+
+## A 512K context: the KV grows with the sequence
+
+Natter starts Strata with `--max-context 524288`. A KV for all of it (fp16, the 10 attention layers and the Loop's 4
+more) takes 4.5 GiB of each card, which left them 2,594 of Swift's 10,240 experts, and then prompts and decoding wait
+on the CPU's experts (a 1,700-token prompt took 14 s). So `serve` allocates the KV for 65,536 positions
+(`--kv-initial N`; `run` allocates the whole context unless given `--kv-initial`) and doubles it when a sequence needs
+more, up to `-c`:
+
+1. each card hands its least-picked experts to the CPU to make room (never a layer's experts on the card the
+   layer-split prefill runs that layer on: that prefill reads them in place);
+2. the experts a card keeps move down in its expert allocation, an address range reserved at load and mapped in
+   32 MiB chunks (CUDA's virtual memory API), and the chunks at the end are given back;
+3. the KV and the indexer's pooled keys move to larger allocations; the CPU's copy of the experts (an address range
+   for all of them, touched only where used) gets the new ones appended, read from the file by 4 threads a socket;
+4. every graph is captured again.
+
+A doubling takes 0.27 to 0.36 s. At `-c 524288` with the Loop the cards hold 6,956 experts, as many as at `-c 65536`.
+Checked: a 6,316-token prompt with the KV grown from 4,096 positions gives the 231 following steps as the whole KV
+does, within another placement's noise (229 of 231 top-1 agreements and KL 0.0028, against 228 and 0.0022); an
+answer whose KV grows at its 132nd token (a 3,964-token prompt, 500 tokens) gives the same 500 tokens, the
+probabilities after the growth within 9e-5 (another placement: 8e-5).
 
 ## Moving experts while serving
 
@@ -464,7 +610,9 @@ closes the think block; Qwen3.8: `off` an empty think block, anything else think
 `--force "4 5 6"` feed these tokens instead of sampling; `--dump FILE` each step's top 8 as JSON lines; `--profile
 FILE` start from a Strata routing profile (STRP) when the engine has none of its own yet; `--no-batch` (or
 `AE_NO_BATCH=1`) prefill token by token instead of in batches; `--mtp model|FILE`, `--draft D`, `--draft-min-p P`
-speculative decoding with the MTP block (above), `--ngram N` prompt-lookup drafts; `--spec D --oracle FILE` (testing) verify D drafts a round taken from a
+speculative decoding with the MTP block (above), `--ngram N` prompt-lookup drafts; `--loop-adapter FILE`
+(`--loop-passes 1`: loaded, not run), `--lora FILE`, `--lora-scaled FILE SCALE`, `--kv-initial N` (default: the
+whole context); `--spec D --oracle FILE` (testing) verify D drafts a round taken from a
 file of token ids (a plain run's output), `--oracle-err p` corrupting a share p of them.
 
 The routing profile (how often each expert was picked) is kept in `~/.cache/autumn-engine/<model>.experts` and
@@ -477,7 +625,9 @@ Switches for measuring: `AE_SKIP_CPU=1` (the CPU's experts left out: timing only
 `AE_CPU_THREADS`, `AE_BATCH` (prefill batch, default 128, 1 to 512), `AE_GG_NT` (tokens a pass in the batch's expert
 kernel: 4, 8 or 16; default 4). Speculative decoding: `AE_MTP_WINDOW` (the MTP attention's positions, default 2,048),
 `AE_MTP_VOCAB` (the draft head's ids, default 65,536; 0 all), `AE_MTP_CATCHUP` (prompt positions, default 256),
-`AE_SPEC_D` (drafts a round, forced: timing), `AE_V_EXPERTS=pt` (the verify's experts one block row a pick),
+`AE_SPEC_D` (drafts a round, forced: timing), `AE_DRAFT_SAMPLE=0` (sampled requests draft the head's most likely
+token, kept with p, as before drafts were drawn), `AE_DRAFT_GATE=1` (the gate compares the drawn token's probability
+under q, and the drafts are verified with q cut to the tokens above it), `AE_V_EXPERTS=pt` (the verify's experts one block row a pick),
 `AE_MT_R` (weight rows a warp in the multi-token GEMV: 1, 2, 4), `AE_STAMP=1` (every exchange timestamped on every card,
 a report at the end; `AE_STAMP_DUMP=FILE` the raw stamps). Commands `xbench <model>` (the verify's exchanges) and
 `mtbench <model> [layer]` (one-token vs multi-token GEMVs on a layer's real weights, checked bit for bit).

@@ -6,7 +6,7 @@ JPEG_INC = $(if $(wildcard /usr/include/jpeglib.h),,-Ithird_party/libjpeg)
 JPEG_LIB = $(if $(wildcard /usr/lib/x86_64-linux-gnu/libjpeg.so /usr/lib/libjpeg.so),-ljpeg,-l:libjpeg.so.8)
 
 autumn-engine: $(wildcard src/*.cu src/*.cuh src/*.h src/*.cpp)
-	$(NVCC) $(FLAGS) $(JPEG_INC) -o $@ src/main.cu src/gguf.cpp src/tokenizer.cpp -lpng -lnvjpeg $(JPEG_LIB)
+	$(NVCC) $(FLAGS) $(JPEG_INC) -o $@ src/main.cu src/gguf.cpp src/tokenizer.cpp -lpng -lnvjpeg -lcuda $(JPEG_LIB)
 
 clean:
 	rm -f autumn-engine
