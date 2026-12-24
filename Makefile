@@ -1,12 +1,15 @@
-# autumn-engine: built for the RTX 3060 (sm_86) only.
+# autumn-engine: tuned for the RTX 3060 (sm_86). ARCH builds for another card (its kernels are not tuned for it),
+# OUT puts the binary elsewhere: Autumn Natter builds `make NVCC=... ARCH=sm_XY OUT=<its engines folder>/...`.
 NVCC ?= /usr/local/cuda-13.5/bin/nvcc
-FLAGS = -O3 -std=c++17 -arch=sm_86 -lineinfo -Xcompiler -O3,-march=native,-mavx2,-mfma,-mf16c,-Wall
+ARCH ?= sm_86
+OUT ?= autumn-engine
+FLAGS = -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xcompiler -O3,-march=native,-mavx2,-mfma,-mf16c,-Wall
 # libjpeg: the system's libjpeg.so.8 (libjpeg-turbo); its headers from third_party/ when the system has none
 JPEG_INC = $(if $(wildcard /usr/include/jpeglib.h),,-Ithird_party/libjpeg)
 JPEG_LIB = $(if $(wildcard /usr/lib/x86_64-linux-gnu/libjpeg.so /usr/lib/libjpeg.so),-ljpeg,-l:libjpeg.so.8)
 
-autumn-engine: $(wildcard src/*.cu src/*.cuh src/*.h src/*.cpp)
+$(OUT): $(wildcard src/*.cu src/*.cuh src/*.h src/*.cpp)
 	$(NVCC) $(FLAGS) $(JPEG_INC) -o $@ src/main.cu src/gguf.cpp src/tokenizer.cpp -lpng -lnvjpeg -lcuda $(JPEG_LIB)
 
 clean:
-	rm -f autumn-engine
+	rm -f $(OUT)

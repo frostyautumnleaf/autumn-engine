@@ -599,11 +599,15 @@ an hour (a cold Swift load took 20 minutes), then recovered.
 
 ## Build and run (on the remote PC)
 
-    make                                   # nvcc from /usr/local/cuda-13.5, sm_86 only
+    make                                   # nvcc from /usr/local/cuda-13.5, for sm_86
+    make NVCC=/opt/cuda/bin/nvcc ARCH=sm_120 OUT=/elsewhere/autumn-engine   # another toolkit, card or place
     ./autumn-engine run <model.gguf> -p "Why is the sky blue?"           # chat format of the model, greedy
     ./autumn-engine run <model.gguf> -f prompt.txt -n 500 -c 262144 --effort high --temp 0.7 --top-k 40 --top-p 0.95
     ./autumn-engine run <model.gguf> -p "..." --mtp model --draft 3 --draft-min-p 0.3   # MTP drafting (or --mtp mtp-file.gguf)
     ./autumn-engine tokenize <model.gguf> "some text"                   # or -f FILE
+
+The kernels are tuned for the 3060 only; `ARCH` builds them for another card as they are. Autumn Natter builds the
+engine this way from a clone you name when it is started with `--autumnengine` (see its README).
 
 `run` options: `-p TEXT` / `-f FILE` the user turn; `--raw` the text as it is, no chat format; `-n N` tokens to
 generate; `-c N` context to allocate; `--effort off|low|medium|high` (Swift: the system turn's reasoning effort, `off`
