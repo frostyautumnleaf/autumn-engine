@@ -264,6 +264,12 @@ private:
         if (std::min(std::max(draft, ngram), left) <= 0) return;
         if (stale) { e.mtp_lo = p0; stale = false; }   // the window starts again here
         mtp->topk = sampled ? smp.top_k : 0;
+        // the n-gram table on the SSD: the rows of the new token, then of each draft, come in while the MTP works
+        const auto soon = [&]() {
+            const int end = p0 + n + (int) dr.size();
+            e.ple_soon([&](int q) { return q < p0 ? e.history[q] : q < p0 + n ? rows[q - p0] : dr[q - p0 - n]; }, end - 1);
+        };
+        soon();
         float pr = 1.f;
         const int d = mtp->run(rows, n, p0, from, &pr, r0);
         if (ngram > 0 && left > 0) {
@@ -285,12 +291,14 @@ private:
         const int d0 = pick(d, pr, 0);
         if (pr < gate_p) return;
         dr.push_back(d0);
+        soon();
         dr_p.push_back(sampled ? keep_rate : pr);
         for (int i = 1; i < nd; ++i) {
             const int d2 = mtp->run(&dr.back(), 1, p0 + n - 1 + i, 1, &pr);
             const int d2s = pick(d2, pr, i);
             if (pr < gate_p) break;
             dr.push_back(d2s);
+            soon();
             dr_p.push_back(sampled ? keep_rate : pr);
         }
     }

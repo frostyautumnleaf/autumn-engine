@@ -212,7 +212,7 @@ Options: `--host`, `--port`, `-c N`, `--parallel N` / `-np N` (below), `--alias 
 `--draft-sampling D` and `--draft-min-p-sampling P` (the same for sampled requests, 2 and 0.1), `--ngram
 N`, `--effort E` (the default reasoning effort, `high`), `--temp` / `--top-p` / `--top-k` / `--min-p` (defaults: Qwen's
 recommendation for the mode), `--seed N` (below), `--snapshots N` (4), `--rebalance N` (64) / `--no-rebalance` (below), `--profile FILE`,
-`--loop-adapter FILE` / `--loop-passes N` / `--loop-coda NAME` (next section), `--reasoning-budget N` (the default
+`--offload-ngram-table` (below), `--loop-adapter FILE` / `--loop-passes N` / `--loop-coda NAME` (next section), `--reasoning-budget N` (the default
 thinking budget, 0: none), `--lora FILE` / `--lora-scaled FILE SCALE` (LoRA adapters, below), `--kv-initial N` (the
 KV's first size, default 65,536: it grows with the sequence, below).
 
@@ -238,6 +238,32 @@ the settings Hugging Face renders chat templates with (`trim_blocks`, `lstrip_bl
 request without loading the weights. `tests/template_test.py` compares the model's own template, given as a file, with
 the written-out form token for token, and other templates with the real Jinja2; `tests/jinja_test.py` does so for the
 language itself.
+
+**The n-gram table on the SSD.** Qwen4 and Qwen3.8 look up 16 rows of a large table for every token (Swift: 20.3 GiB,
+160 million rows of 136 bytes; by a hash of the last three tokens, so nothing about their places can be foreseen).
+Without a flag the engine holds it in RAM when there is room. `--offload-ngram-table` (serve and run) leaves it on the
+SSD and reads the rows as they are needed, past the page cache (`src/rowfile.h`: O_DIRECT and the kernel's asynchronous
+I/O, so that a token's rows are read all at once; llama.cpp's `-lzm on`, Strata's `--ple-io direct`):
+
+- The rows of a token that was drawn, and of each draft, are read while the draft layer works on the next one; a
+  prompt's are read ahead by a thread of its own. 256 MiB of rows read lately stay in RAM (`AE_TABLE_CACHE_MIB`).
+- The answers are the same word for word (`tests/table_test.py`; both starts with `--no-rebalance` and the same routing
+  profile), for the rows are the same bytes (`tests/rowfile_test.cpp`).
+- Measured with Swift on a SATA SSD (about 60,000 such rows a second; a download was writing to the same disk):
+
+| | table in RAM | on the SSD |
+|---|---|---|
+| RAM of the process | 92.1 GiB | 72.1 GiB |
+| eight new questions, 350 tokens each | 68.0 tok/s | 66.5 tok/s |
+| prompt of 4,541 tokens | 1,302 tok/s | 1,204 tok/s |
+| prompt of 32,839 tokens | 3,698 tok/s | 3,476 tok/s |
+
+Qwen3.8-Flash-Next's table (50.7 GiB) does not fit in RAM next to its experts and is left to the page cache without the
+flag. Five answers of 400 tokens were written at 14.1 to 20.9 tok/s that way and at 10.2 to 22.3 tok/s with the flag; the
+slow ones of both fell together with the download's writes, for which an answer's rows then waited up to 3 s in all.
+
+The log line of an answer says how many rows were read and how long the writing waited for them. A file system that
+cannot read past the page cache is read through it, with a note at the start.
 
 **While an answer is on its way.** With `"stream": true`:
 

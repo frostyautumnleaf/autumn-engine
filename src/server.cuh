@@ -892,6 +892,8 @@ struct Server {
         --met.busy;
         show(sl);
     }
+    long long tab_reads = 0;
+    double tab_ms = 0;
     void drop(Slot& sl, int status, const std::string& msg) {
         const std::shared_ptr<Job> j = sl.job;
         e->trim_spans(e->pos);
@@ -938,6 +940,11 @@ struct Server {
         if (s.pictures) std::fprintf(stderr, ", %d picture%s read (%d tokens) in %.0f ms", s.pictures, s.pictures > 1 ? "s" : "", s.picture_tokens, s.picture_ms);
         if (s.drafted) std::fprintf(stderr, ", drafts %lld/%lld kept (%.0f%%)", s.accepted, s.drafted, 100.0 * s.accepted / s.drafted);
         if (s.swaps) std::fprintf(stderr, ", %d experts moved to the cards", s.swaps);
+        if (e->ple_file) {   // since the last answer that ended
+            std::fprintf(stderr, ", n-gram table: %lld rows read from the SSD, %.0f ms waited while writing", e->ple_file->reads - tab_reads, e->table_ms - tab_ms);
+            tab_reads = e->ple_file->reads;
+            tab_ms = e->table_ms;
+        }
         if (e->loop) std::fprintf(stderr, ", %d pass%s", s.passes, s.passes > 1 ? "es" : "");
         if (j.smp.wrapped) std::fprintf(stderr, ", thinking budget of %d reached", j.budget);
         std::fprintf(stderr, ", %s\n", j.finish.c_str());

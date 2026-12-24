@@ -176,8 +176,7 @@ static float f16_to_f32(uint16_t h) {
     else o = (s << 31) | ((e - 15 + 127) << 23) | (f << 13);
     float r; std::memcpy(&r, &o, 4); return r;
 }
-static void dequant_row(const Tensor& t, int64_t row, float* out) {
-    const uint8_t* p = t.data + (size_t) row * t.row_bytes();
+static void dequant_bytes(const Tensor& t, const uint8_t* p, float* out) {   // p: a row's bytes, wherever they are
     const int64_t n = t.ne[0];
     switch (t.type) {
         case T_F32: std::memcpy(out, p, n * 4); break;
@@ -203,6 +202,7 @@ static void dequant_row(const Tensor& t, int64_t row, float* out) {
         default: std::fprintf(stderr, "no CPU reference for %s\n", traits(t.type).name); std::exit(1);
     }
 }
+static void dequant_row(const Tensor& t, int64_t row, float* out) { dequant_bytes(t, t.data + (size_t) row * t.row_bytes(), out); }
 
 // per card: scratch for the split-over-columns GEMV (partial sums and the finish counter), made before any capture
 static float* g_part[8] = {};
@@ -2283,6 +2283,7 @@ struct TemplateArg {
 //   --ids "1 2 3"       the prompt as token ids     --force "4 5"   feed these tokens as the continuation (no sampling)
 //   --dump FILE         the top 8 tokens and probabilities of each step, as JSON lines
 //   --chat-template TEXT | --chat-template-file FILE   a Jinja chat template in place of the model's own
+//   --offload-ngram-table   the n-gram table stays on the SSD, its rows read as they are needed, and takes no RAM
 // "0,1,2" -> {0, 1, 2}
 static std::vector<int> parse_cards(const std::string& s) {
     std::vector<int> v;
@@ -2394,6 +2395,7 @@ static int run(const Model& m, int argc, char** argv) {
     int loop_passes = 2, kv_initial = 0;
     std::vector<eng::Lora::Spec> lora_specs;
     TemplateArg own_template;
+    bool offload_table = false;
     double oracle_err = 0.0;
     std::vector<int> given_ids, forced, oracle;
     eng::Sampler smp;
@@ -2408,6 +2410,7 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "-c") ctx = std::atoi(next().c_str());
         else if (a == "--effort") effort = next();
         else if (own_template.read(a, next)) {}
+        else if (a == "--offload-ngram-table") offload_table = true;
         else if (a == "--temp") smp.temp = (float) std::atof(next().c_str());
         else if (a == "--top-k") smp.top_k = std::atoi(next().c_str());
         else if (a == "--top-p") smp.top_p = (float) std::atof(next().c_str());
@@ -2469,6 +2472,7 @@ static int run(const Model& m, int argc, char** argv) {
     std::fprintf(stderr, "prompt: %zu tokens\n", ids.size());
     eng::Engine e(m, ctx);
     e.kv_init = kv_initial;
+    e.table_ssd = offload_table;
     if (!strata_profile.empty()) e.strata_profile = strata_profile;
     if (spec > 0) e.MV = spec + 1;
     // the Loop adapter (--loop-adapter FILE --loop-passes 2): this run in its passes (--loop-passes 1: loaded, not run)
@@ -2696,6 +2700,7 @@ static int run(const Model& m, int argc, char** argv) {
 //   --rebalance N: move experts an answer picks from the CPU to the cards every N tokens of it (64; 0: only between
 //   requests)  --no-rebalance: never (the placement stays as the routing profile made it at the start)
 //   --chat-template TEXT | --chat-template-file FILE: a Jinja chat template in place of the model's own
+//   --offload-ngram-table: the n-gram table stays on the SSD, its rows read as they are needed, and takes no RAM
 static void on_signal(int) {
     if (srv::g_stop) _exit(130);
     srv::g_stop = true;
@@ -2709,6 +2714,7 @@ static int serve(const Model& m, int argc, char** argv) {
     int loop_passes = 2;
     std::vector<eng::Lora::Spec> lora_specs;
     TemplateArg own_template;
+    bool offload_table = false;
     int kv_initial = 65536;   // the KV's positions to start with; it grows with the sequence up to -c (0: all of -c at once)
     std::vector<int> vcards;   // the reader's cards: all by default
     int vmin = 1024, vmax = 4096;
@@ -2732,6 +2738,7 @@ static int serve(const Model& m, int argc, char** argv) {
         else if (a == "--api-key") S.api_key = next();
         else if (a == "--effort") { S.effort = next(); S.effort_given = true; }
         else if (own_template.read(a, next)) {}
+        else if (a == "--offload-ngram-table") offload_table = true;
         else if (a == "--temp") S.d_temp = (float) std::atof(next().c_str());
         else if (a == "--top-p") S.d_top_p = (float) std::atof(next().c_str());
         else if (a == "--top-k") S.d_top_k = std::atoi(next().c_str());
@@ -2805,6 +2812,7 @@ static int serve(const Model& m, int argc, char** argv) {
     }
     eng::Engine e(m, ctx);
     e.kv_init = kv_initial;
+    e.table_ssd = offload_table;
     e.NS = S.parallel;
     if (S.parallel > 1) e.MV = MT_MAX;   // a verify batch carries a row of every chat that answers, and drafts
     if (tower && tower->P != e.h.E) {
@@ -2877,6 +2885,7 @@ static int serve(const Model& m, int argc, char** argv) {
     ::shutdown(S.listen_fd, SHUT_RDWR);
     ::close(S.listen_fd);
     acc.join();
+    tell.join();
     return 0;
 }
 

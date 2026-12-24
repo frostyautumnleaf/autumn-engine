@@ -52,6 +52,8 @@ public:
     double f(const std::string& key, double fallback = 0.0) const;
     std::string s(const std::string& key, const std::string& fallback = "") const;
     std::vector<int64_t> ivec(const std::string& key) const;
+    // where the tensor's bytes are on the disk
+    std::pair<std::string, size_t> place(const Tensor& t) const { return {paths[t.shard], (size_t) (t.data - (const uint8_t*) maps_[t.shard].base)}; }
     // done with this tensor's bytes (they are on a card or copied): unmap its pages from this process, and with `drop`
     // take them out of the page cache too (a model near the size of the RAM: its cache would push other programs into
     // swap); release_bytes does the same for a part of the tensor

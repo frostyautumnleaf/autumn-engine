@@ -17,11 +17,13 @@
 #pragma once
 #include "layer.cuh"
 #include "loop.cuh"
+#include "rowfile.h"
 #include "lora.cuh"
 #include "tokenizer.h"
 
 #include <fstream>
 #include <functional>
+#include <condition_variable>
 #include <unordered_map>
 #include <mutex>
 #include <sys/mman.h>
@@ -1868,17 +1870,19 @@ struct Engine {
         const size_t pin_budget = ram > reserve ? ram - reserve : 0;
         const size_t cpu_need = cpu_layout().second;
         const bool pin_cpu = cpu_need <= pin_budget;
-        const size_t tables = tok_embd->nbytes + (ple_embd ? ple_embd->nbytes : 0);
+        open_table();
+        const bool table_ram = ple_embd && !ple_file;
+        const size_t tables = tok_embd->nbytes + (table_ram ? ple_embd->nbytes : 0);
         const bool pin_tables = (pin_cpu ? cpu_need : 0) + tables <= pin_budget;
         // lean: the file's pages leave the page cache as soon as they are read, when the file and the CPU's copies
         // together would not fit in the pinning budget (Qwen3.8-Flash-Next); a smaller model keeps its cache, so the
         // next start reads it from RAM (Swift: 15 s against 105 s)
         size_t file_bytes = 0;
-        for (const auto& t : m.tensors) file_bytes += t.nbytes;
+        for (const auto& t : m.tensors) if (&t != ple_embd || table_ram) file_bytes += t.nbytes;
         lean = file_bytes + cpu_need > pin_budget || std::getenv("AE_LEAN");
-        std::thread prefetch([this, pin_tables]() {
+        std::thread prefetch([this, pin_tables, table_ram]() {
             m.keep_resident(*tok_embd, false);
-            if (ple_embd && pin_tables) m.keep_resident(*ple_embd, false);
+            if (table_ram && pin_tables) m.keep_resident(*ple_embd, false);
         });
         th.clear();
         for (int c = 0; c < C; ++c) th.emplace_back([this, c]() { load_experts(c); });
@@ -1897,7 +1901,7 @@ struct Engine {
         if (cpu.count && !locked)
             std::fprintf(stderr, "note: the CPU's experts (%.1f GiB) are not locked in RAM (budget %.1f GiB); they may be swapped\n", gib((double) cpu_need), gib((double) pin_budget));
         bool tables_locked = pin_tables && m.keep_resident(*tok_embd, true);
-        if (ple_embd && tables_locked) tables_locked = m.keep_resident(*ple_embd, true);
+        if (table_ram && tables_locked) tables_locked = m.keep_resident(*ple_embd, true);
         if (!tables_locked)
             std::fprintf(stderr, "note: the embedding tables (%.1f GiB) are left to the page cache (pinning budget %.1f GiB, the CPU's experts %.1f GiB)\n",
                          gib((double) tables), gib((double) pin_budget), gib((double) cpu_need));
@@ -2532,8 +2536,8 @@ struct Engine {
                 sts[q] = make_step(p);
                 sts[q].r0 = r.r0; sts[q].rn = r.n;
                 dequant_row(*tok_embd, r.toks[t], emb_b_h + (size_t) q * h.E);
-                if (h.ple_layer >= 0) ple_rows(r.toks[t], p, ple_b_h + (size_t) q * h.E);
             }
+            if (h.ple_layer >= 0) ple_fill(r.toks, pos, r.n, ple_b_h + (size_t) r.r0 * h.E);
         }
         v_mode = lmode;
         const double tv = now_ms();
@@ -2605,6 +2609,8 @@ struct Engine {
         const double t_start = now_ms();
         const int p_start = pos;
         size_t i = 0;
+        std::unique_ptr<PleAhead> rows;   // the table's rows from the SSD, ahead of the batches
+        if (h.ple_layer >= 0 && ple_file) rows = std::make_unique<PleAhead>(*this, toks.data(), pos, (int) toks.size(), MB, 8);
         while (i < toks.size()) {
             const int nb = (int) std::min<size_t>((size_t) MB, toks.size() - i);
             if (pos + nb > ctx_max) { std::fprintf(stderr, "context full (%d)\n", ctx_max); std::exit(1); }
@@ -2617,7 +2623,11 @@ struct Engine {
                 sts[t] = make_step(p);
                 sts[t].rn = nb;
                 input_row(tok, p, emb_b_h + (size_t) t * h.E);
-                if (h.ple_layer >= 0) ple_rows(tok, p, ple_b_h + (size_t) t * h.E);
+                if (h.ple_layer >= 0 && !rows) ple_rows(tok, p, ple_b_h + (size_t) t * h.E);
+            }
+            if (rows) {
+                const uint8_t* raw = rows->get((int) (i / MB));
+                for (int t = 0; t < nb; ++t) ple_dequant(raw + (size_t) t * ple_token_bytes(), ple_b_h + (size_t) t * h.E);
             }
             const bool last = i + nb == toks.size();
             for (int c = 0; c < C; ++c) {
@@ -2665,12 +2675,13 @@ struct Engine {
     }
     // the n-gram hash rows of token `tok` at position p: the token and up to ngram-1 before it (from history); an EOS (or
     // the sequence start) cuts the window
-    void ple_rows(int tok, int p, float* out) const {
-        std::vector<int64_t> cx(h.ngram);
-        cx[0] = tok;
+    // the table's rows for the token at place p of a text; at(q): the token at place q, asked only for q <= p
+    template <class At> void ple_index(At&& at, int p, int64_t* rows) const {
+        int64_t cx[16];
+        cx[0] = at(p);
         bool cut = false;
         for (int s2 = 1; s2 < h.ngram; ++s2) {
-            const int64_t t = cut || p - s2 < 0 ? -1 : history[p - s2];
+            const int64_t t = cut || p - s2 < 0 ? -1 : at(p - s2);
             cut = cut || t < 0 || t == h.ple_eos;
             cx[s2] = cut ? h.ple_eos : t;
         }
@@ -2678,13 +2689,121 @@ struct Engine {
             uint64_t mixed = (uint64_t) cx[0] * h.mult[0];
             for (int j = 1; j < n; ++j) mixed ^= (uint64_t) cx[j] * h.mult[j];
             const int base = (n - 2) * h.per_gram;
-            for (int gq = 0; gq < h.per_gram; ++gq) {
-                const int hh = base + gq;
-                const int64_t r = (int64_t) (mixed % h.vsz[hh] + h.offs[hh]);
-                dequant_row(*ple_embd, r, out + (size_t) hh * h.ple_dim);
-            }
+            for (int gq = 0; gq < h.per_gram; ++gq) rows[base + gq] = (int64_t) (mixed % h.vsz[base + gq] + h.offs[base + gq]);
         }
     }
+    int ple_heads() const { return (h.ngram - 1) * h.per_gram; }
+    size_t ple_token_bytes() const { return (size_t) ple_heads() * ple_embd->row_bytes(); }
+    void ple_dequant(const uint8_t* raw, float* out) const {
+        for (int g = 0; g < ple_heads(); ++g) dequant_bytes(*ple_embd, raw + (size_t) g * ple_embd->row_bytes(), out + (size_t) g * h.ple_dim);
+    }
+    // rows of the table that stays on the SSD; should the disk not give them, the file's mapping may still
+    // the decode's waits for them add up in table_ms (a prompt's rows come from a thread of their own: PleAhead)
+    mutable double table_ms = 0;
+    void ple_read(const int64_t* rows, size_t n, uint8_t* raw) const {
+        if (ple_file->read(rows, n, raw)) return;
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) std::fprintf(stderr, "note: the n-gram table could not be read directly from the disk; trying it through the page cache\n");
+        const size_t rb = ple_embd->row_bytes();
+        for (size_t i = 0; i < n; ++i) std::memcpy(raw + i * rb, ple_embd->data + (size_t) rows[i] * rb, rb);
+    }
+    void ple_rows(int tok, int p, float* out) const {
+        int64_t r[256];
+        ple_index([&](int q) { return q == p ? tok : history[q]; }, p, r);
+        if (ple_file) {
+            std::vector<uint8_t> raw(ple_token_bytes());
+            const double t0 = now_ms();
+            ple_read(r, (size_t) ple_heads(), raw.data());
+            table_ms += now_ms() - t0;
+            ple_dequant(raw.data(), out);
+        } else for (int g = 0; g < ple_heads(); ++g) dequant_row(*ple_embd, r[g], out + (size_t) g * h.ple_dim);
+    }
+    // the same for toks[0..n) at p, p + 1, ..: all their rows at once
+    void ple_fill(const int* toks, int p, int n, float* out) const {
+        if (!ple_file) { for (int t = 0; t < n; ++t) ple_rows(toks[t], p + t, out + (size_t) t * h.E); return; }
+        const int H = ple_heads();
+        std::vector<int64_t> r((size_t) n * H);
+        for (int t = 0; t < n; ++t) ple_index([&](int q) { return q >= p ? toks[q - p] : history[q]; }, p + t, r.data() + (size_t) t * H);
+        std::vector<uint8_t> raw((size_t) n * ple_token_bytes());
+        const double t0 = now_ms();
+        ple_read(r.data(), r.size(), raw.data());
+        table_ms += now_ms() - t0;
+        for (int t = 0; t < n; ++t) ple_dequant(raw.data() + (size_t) t * ple_token_bytes(), out + (size_t) t * h.E);
+    }
+    // the token at place p will be run soon (a draft, or the token just drawn): start reading its rows
+    template <class At> void ple_soon(At&& at, int p) const {
+        if (!ple_file) return;
+        int64_t r[256];
+        ple_index(at, p, r);
+        ple_file->ahead(r, (size_t) ple_heads());
+    }
+
+    // --offload-ngram-table: the table stays on the SSD, read past the page cache
+    bool table_ssd = false;
+    std::unique_ptr<RowFile> ple_file;
+    void open_table() {
+        ple_file.reset();
+        if (!table_ssd) return;
+        if (!ple_embd) { std::fprintf(stderr, "note: --offload-ngram-table: this model has no n-gram table\n"); return; }
+        const auto [path, at] = m.place(*ple_embd);
+        const char* v = std::getenv("AE_TABLE_CACHE_MIB");
+        ple_file = std::make_unique<RowFile>(path, at, ple_embd->row_bytes(), (size_t) (v ? std::max(0, std::atoi(v)) : 256) << 20);
+        if (ple_file->ok())
+            std::fprintf(stderr, "the n-gram table (%.1f GiB) stays on the SSD: %d rows of %zu bytes a token, read directly; %.0f MiB of RAM for the rows read last\n",
+                         gib((double) ple_embd->nbytes), ple_heads(), ple_embd->row_bytes(), ple_file->cache_bytes() / 1048576.0);
+        else {
+            std::fprintf(stderr, "note: --offload-ngram-table: %s cannot be read past the page cache (%s): the table is read through it\n", path.c_str(), ple_file->why().c_str());
+            ple_file.reset();
+        }
+    }
+    // a prompt's rows of the table, read in pieces of `step` tokens by a thread of its own, at most W pieces ahead
+    struct PleAhead {
+        const Engine& e;
+        const int* toks;
+        const int p0, n, step, W;
+        std::vector<int> before;   // the tokens in front of the prompt that its first rows depend on (history moves on meanwhile)
+        std::vector<std::unique_ptr<uint8_t[]>> buf;
+        std::mutex mu;
+        std::condition_variable cv;
+        int made = 0, used = 0;
+        bool stop = false;
+        std::thread th;
+        PleAhead(const Engine& en, const int* t, int p, int cnt, int st, int w) : e(en), toks(t), p0(p), n(cnt), step(st), W(std::min(w, (cnt + st - 1) / st)) {
+            for (int q = std::max(0, p - (e.h.ngram - 1)); q < p; ++q) before.push_back(e.history[q]);
+            for (int i = 0; i < W; ++i) buf.emplace_back(new uint8_t[(size_t) step * e.ple_token_bytes()]);
+            th = std::thread([this]() { work(); });
+        }
+        ~PleAhead() {
+            { std::lock_guard<std::mutex> l(mu); stop = true; }
+            cv.notify_all();
+            th.join();
+        }
+        void work() {
+            const int H = e.ple_heads(), b0 = p0 - (int) before.size();
+            std::vector<int64_t> r((size_t) step * H);
+            for (int k = 0; k * step < n; ++k) {
+                {
+                    std::unique_lock<std::mutex> l(mu);
+                    cv.wait(l, [&] { return stop || k < used + W; });
+                    if (stop) return;
+                }
+                const int c0 = k * step, nc = std::min(step, n - c0);
+                for (int t = 0; t < nc; ++t)
+                    e.ple_index([&](int q) { return q >= p0 ? toks[q - p0] : before[q - b0]; }, p0 + c0 + t, r.data() + (size_t) t * H);
+                e.ple_read(r.data(), (size_t) nc * H, buf[k % W].get());
+                { std::lock_guard<std::mutex> l(mu); made = k + 1; }
+                cv.notify_all();
+            }
+        }
+        // piece k's bytes; the pieces are asked for in order, and the one before k is given back
+        const uint8_t* get(int k) {
+            std::unique_lock<std::mutex> l(mu);
+            used = k;
+            cv.notify_all();
+            cv.wait(l, [&] { return made > k; });
+            return buf[k % W].get();
+        }
+    };
 
     void set_inputs(int tok) {
         *step_h = make_step(pos);

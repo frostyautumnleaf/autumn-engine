@@ -2239,6 +2239,8 @@ struct Lp {
         const bool has_ple = h.ple_layer >= 0;
         f_ready.reset(nchunks); f_emb.reset(nchunks); f_ple.reset(nchunks);
         f_sent.reset((size_t) std::max(1, NG - 1) * nchunks); f_cons.reset((size_t) std::max(1, NG - 1) * nchunks);
+        std::unique_ptr<Engine::PleAhead> rows;   // the n-gram table's rows from the SSD, ahead of the chunks
+        if (has_ple && e.ple_file) rows = std::make_unique<Engine::PleAhead>(e, toks.data(), B, P, N, 3);
         std::thread prod([&]() {
             const int T = 12;
             for (int k = 0; k < nchunks; ++k) {
@@ -2251,11 +2253,13 @@ struct Lp {
                 float* eb = emb_h + (size_t) r * N * E;
                 float* pb = ple_h + (size_t) r * N * E;
                 std::vector<std::thread> w;
+                const uint8_t* raw = rows ? rows->get(k) : nullptr;
                 for (int i = 0; i < T; ++i)
                     w.emplace_back([&, i]() {
                         for (int t = i; t < nc; t += T) {
                             e.input_row(toks[c0 + t], B + c0 + t, eb + (size_t) t * E);
-                            if (has_ple) e.ple_rows(toks[c0 + t], B + c0 + t, pb + (size_t) t * E);
+                            if (raw) e.ple_dequant(raw + (size_t) t * e.ple_token_bytes(), pb + (size_t) t * E);
+                            else if (has_ple) e.ple_rows(toks[c0 + t], B + c0 + t, pb + (size_t) t * E);
                         }
                     });
                 for (auto& t : w) t.join();
