@@ -309,6 +309,25 @@ becomes 1920x1088, 60x34 = 2,040 tokens). `/props` lists the reader under `visio
 tokens by a hash of the picture's bytes: a conversation's next turn takes an earlier picture from the cache with the
 rest of the prompt, and only pictures the cache does not hold are read.
 
+**Picture prefill experiment, 2026-12-24.** For a picture prompt that fits one layer-split chunk, the
+engine can run its first half on the next card while the previous card works on the second half. Both halves
+use the same weights, held until the second half finishes. The plan needs space for the largest group on
+each card, up to six layers. If the group will not fit, the engine uses one chunk with as much read-ahead as
+fits. `AE_VIS_SINGLE=1` disables splitting and `AE_VIS_PREFETCH=2` limits staging to two slots.
+The Loop adapter's batch kernels share inputs across four tokens and four rows, preserving the decode's sum order.
+
+| Swift Q8, 1920x1080 synthetic pictures, 2,040 image tokens | First streamed token | End of response |
+|---|---|---|
+| Strata with Natter's arguments, eight fresh requests, full answers, 8/8 right | median 10.96 s | median 13.29 s |
+| Experimental engine, two invoice prompts with the Loop, six generated tokens each | 3.75, 3.50 s | 3.94, 3.67 s at the six-token cutoff |
+
+These runs have different sampling and stopping conditions. No full-answer speed ratio was measured.
+Strata used `tests/bench_natter.py --only picture --reps 1 --full --seed 2412` with Natter's sampling settings.
+The engine check used temperature 0, a 524288 context, a frozen initial expert profile, `AE_VIS_SPLIT=35,35,30`,
+`AE_LP_SPEED=0.98,1,0.84`, and tracing and expert checksums enabled. All three cards restored their experts.
+The original and experimental binaries returned identical top-five logprob JSON on the two Loop requests and
+one single-pass request. The full regression suite and matched speed comparison remain outstanding.
+
 **The reader** (`src/vision.cuh`, `src/image.cuh`), for the mmproj of the Qwen3.5 / 3.6 / 4 models (`qwen3vl_merger`:
 27 ViT blocks of width 1152, 16 heads, 16x16 patches, 2-D rope, then a 2x2 merger to the language model's width):
 

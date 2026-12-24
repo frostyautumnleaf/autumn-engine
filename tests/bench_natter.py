@@ -29,7 +29,10 @@ ap.add_argument("--chars-per-token", type=float, default=3.41)
 ap.add_argument("--pictures", default="pictures")
 ap.add_argument("--full", action="store_true")
 ap.add_argument("--out", default="")
+ap.add_argument("--seed", type=int, help="repeat the same client-side nonces and image edits")
 args = ap.parse_args()
+if args.seed is not None:
+    random.seed(args.seed)
 
 NATTER = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0, "presence_penalty": 0.0,
           "reasoning_budget_tokens": 4096}
@@ -49,7 +52,8 @@ def run(messages, stop_after):
     r = c.getresponse()
     if r.status != 200:
         raise RuntimeError("%d %s" % (r.status, r.read()[:300]))
-    t_first = t_last = None
+    t_first = t_last = answer_start = None
+    stages = {}
     n, usage, content, reasoning, cut = 0, None, "", "", False
     # tokens: the timings' predicted_n of each chunk (both servers send it with timings_per_token); a chunk may carry
     # several tokens (the engine sends a round of kept drafts at once), so pieces undercount them
@@ -69,6 +73,10 @@ def run(messages, stop_after):
             usage = e["usage"]
         if isinstance(e.get("timings"), dict) and e["timings"].get("predicted_n") is not None:
             pn = e["timings"]["predicted_n"]
+        if isinstance(e.get("timings"), dict):
+            for key in ("image_tokens", "image_ms", "prompt_ms", "cache_n", "loop_passes"):
+                if key in e["timings"]:
+                    stages[key] = e["timings"][key]
         for ch in e.get("choices") or []:
             dl = ch.get("delta") or {}
             c_piece = dl.get("content") or ""
@@ -78,6 +86,8 @@ def run(messages, stop_after):
                 if t_first is None:
                     t_first = now
                     pn_first = pn
+                if c_piece and answer_start is None:
+                    answer_start = now - t0
                 t_last = now
                 pn_last = pn
                 n += 1
@@ -92,7 +102,7 @@ def run(messages, stop_after):
     tok_rate = ((pn_last - pn_first) / (t_last - t_first) if pn_first is not None and pn_last is not None and t_last > t_first
                 and pn_last > pn_first else None)
     toks = (usage or {}).get("completion_tokens")
-    return {"ttft": ttft, "pieces": n, "rate": rate, "tokens": pn_last, "tok_rate": tok_rate, "prompt_tokens": (usage or {}).get("prompt_tokens"),
+    return {**stages, "answer_start": answer_start, "ttft": ttft, "pieces": n, "rate": rate, "tokens": pn_last, "tok_rate": tok_rate, "prompt_tokens": (usage or {}).get("prompt_tokens"),
             "completion_tokens": toks, "cut": cut, "content": content, "reasoning_chars": len(reasoning),
             "wall": time.time() - t0}
 

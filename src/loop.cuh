@@ -64,6 +64,72 @@ __global__ void k_lr_b(const float* t, int ldt, const uint16_t* W, int R, int r0
     }
 }
 
+// Layer-split prefill only. A warp computes several tokens and rows together, keeping each
+// lane's products and the warp reduction in the same order as row_bf16 and k_lr_b.
+template<int NT, int NR, bool A>
+__global__ void k_loop_tile(const float* __restrict__ x, int ldx, const uint16_t* __restrict__ W, int rows, int K,
+                            float* __restrict__ y, int ldy, const int* nbp, bool act, float scale, float cd,
+                            const Step* st, const float* gate) {
+    const int tok = blockIdx.y * NT, lane = threadIdx.x & 31;
+    const int row = (blockIdx.x * 8 + (threadIdx.x >> 5)) * NR;
+    const int n = *nbp;
+    if (row >= rows || tok >= n) return;
+    float acc[NT][NR] = {};
+    constexpr int vec = A ? 8 : 2;
+    for (int k = lane * vec; k < K; k += 32 * vec) {
+        float v[NT][vec];
+#pragma unroll
+        for (int i = 0; i < NT; ++i) {
+            const float* p = x + (size_t) min(tok + i, n - 1) * ldx + k;
+#pragma unroll
+            for (int a = 0; a < vec; ++a) v[i][a] = p[a];
+        }
+#pragma unroll
+        for (int j = 0; j < NR; ++j) {
+            const uint16_t* p = W + (size_t) min(row + j, rows - 1) * K + k;
+            if constexpr (A) {
+                const uint4 w = *reinterpret_cast<const uint4*>(p);
+#pragma unroll
+                for (int i = 0; i < NT; ++i)
+                    acc[i][j] += bf16_lo(w.x) * v[i][0] + bf16_hi(w.x) * v[i][1] + bf16_lo(w.y) * v[i][2] + bf16_hi(w.y) * v[i][3] +
+                                 bf16_lo(w.z) * v[i][4] + bf16_hi(w.z) * v[i][5] + bf16_lo(w.w) * v[i][6] + bf16_hi(w.w) * v[i][7];
+            } else {
+                const uint32_t w = *reinterpret_cast<const uint32_t*>(p);
+#pragma unroll
+                for (int i = 0; i < NT; ++i) acc[i][j] += bf16_lo(w) * v[i][0] + bf16_hi(w) * v[i][1];
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        float a = 0.f;
+#pragma unroll
+        for (int j = 0; j < NR; ++j) {
+            const float sum = warp_sum(acc[i][j]);
+            if (lane == j) a = sum;
+        }
+        const int o = row + lane;
+        if (lane < NR && o < rows && tok + i < n) {
+            float& out = y[(size_t) (tok + i) * ldy + o];
+            if constexpr (A) out = act ? a / (1.f + expf(-a)) : a;
+            else {
+                float sc = scale;
+                if (cd >= 0.f && st[tok + i].closed) sc *= cd;
+                if (gate) sc *= gate[o];
+                out += sc * a;
+            }
+        }
+    }
+}
+
+inline void loop_batch(cudaStream_t s, int n, const int* nb, const float* x, const uint16_t* a, const uint16_t* b,
+                       int width, int rank, float* tmp, float* y, float scale, float cd, const Step* st, const float* gate) {
+    k_loop_tile<4, 4, true><<<dim3((rank + 31) / 32, (n + 3) / 4), 256, 0, s>>>(
+        x, width, a, rank, width, tmp, 256, nb, gate != nullptr, 1.f, -1.f, nullptr, nullptr);
+    k_loop_tile<4, 4, false><<<dim3((width + 31) / 32, (n + 3) / 4), 256, 0, s>>>(
+        tmp, 256, b, width, rank, y, width, nb, false, scale, cd, st, gate);
+}
+
 // dn = (m - x) * rsqrt(mean (m - x)^2 + eps) * w1 over a token's HD values (a block a token)
 __global__ void k_loop_norm(const float* x, const float* m, const float* w1, float* dn, int HD, float eps, const int* nbp) {
     const int tok = blockIdx.x;

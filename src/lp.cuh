@@ -677,7 +677,8 @@ struct LpLayer {
     float *xstate = nullptr, *xring = nullptr;
     __half *xK = nullptr, *xV = nullptr;
     LoraSlice lo[LT_N];           // LoRA adapters: the whole of each changed weight's, on the layer's card
-    const uint8_t** pw[2][3] = {};   // [slot][gate, up, down]: each expert's quants and scales in that slot
+    int pass_slot[2] = {};   // with more than two weight slots, each pass uses a known slot (single chunk only)
+    const uint8_t** pw[2][3] = {};   // [slot or pass][gate, up, down]
     const __half** pd[2][3] = {};
 };
 
@@ -697,7 +698,11 @@ struct LpDev {
     std::vector<char> tr_kind;                              // 'a' item start, 'b' input in, 'c'/'d' before/after a layer's experts, 'e' item end
     std::vector<int> tr_layer;                              // the layer of a 'c' / 'd' event
     bool jit_fill = false;                                  // its layers' borrowed experts go in just before their first run
-    uint8_t* slot[2] = {nullptr, nullptr};
+    static constexpr int max_slots = 6;
+    int depth = 2;
+    struct SlotPart { uint8_t* dst; int first, count; };
+    std::vector<SlotPart> extra[max_slots];
+    uint8_t* slot[max_slots] = {};
     size_t slot_bytes = 0;
     // VRAM the prompt may use: stretches of the decode's experts allocation that hold layers other cards run (put back
     // after), or the card's own spare memory
@@ -717,7 +722,7 @@ struct LpDev {
     std::vector<size_t> b_n;
     uint8_t* priv = nullptr;
     unsigned long long* sum = nullptr;
-    cudaEvent_t loaded[2] = {}, freed[2] = {};
+    cudaEvent_t loaded[max_slots] = {}, freed[max_slots] = {};
     std::vector<int> layers;       // every layer this card runs
     std::vector<int> runs;         // this prompt's layer runs in order (over all chunks): the weight stream's order
     int issued = 0, next_run = 0;
@@ -1159,6 +1164,8 @@ struct Lp {
             CK(cudaEventCreateWithFlags(&d.in_ready[i], cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.out_done[i], cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.xs_free[i], cudaEventDisableTiming));
+        }
+        for (int i = 0; i < LpDev::max_slots; ++i) {
             CK(cudaEventCreateWithFlags(&d.loaded[i], cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.freed[i], cudaEventDisableTiming));
         }
@@ -1252,7 +1259,7 @@ struct Lp {
     // a prompt's VRAM: the buffers, the attention layers' KV, the two slots and the borrowed experts; with three or more
     // chunks (AE_LP_BORROW=0/1: never, always) as many of the experts as fit stay for the whole prompt, the rest come with
     // every run; then each layer's expert tables and the plan for putting the decode's experts back
-    bool carve(int P, int nchunks) {
+    bool carve(int P, int nchunks, bool picture, bool paired) {
         const char* bv = std::getenv("AE_LP_BORROW");
         const bool borrow = bv ? std::atoi(bv) != 0 : nchunks >= 3;
         constexpr int FIN = 1 << 30;
@@ -1346,6 +1353,49 @@ struct Lp {
                 ns0 = lo;
             }
             fit(ns0, true);
+            d.depth = 2;
+            if (picture && !borrow && D.size() > 1) {
+                const char* limit = std::getenv("AE_VIS_PREFETCH");
+                const int depth = limit ? std::min(LpDev::max_slots, std::atoi(limit)) : LpDev::max_slots;
+                int need = 2;
+                size_t dense = 0, stride = L[d.layers.front()].exp_stride;
+                for (int l : d.layers) {
+                    dense = std::max(dense, L[l].exp_off);
+                    if (stride != L[l].exp_stride) stride = 0;
+                }
+                for (const auto& g : (lm ? GL : G))
+                    if (g.card == d.dev) need = std::max(need, (int) g.layers.size());
+                if (paired && need > depth) return false;
+                // With two chunks keep the entire group for both visits. The first two slots
+                // were placed above. Fit the rest around the card's resident experts, splitting
+                // only on record boundaries. A failed reservation falls back to a single chunk.
+                while (d.depth < std::min(need, depth)) {
+                    const int sl = d.depth;
+                    d.extra[sl].clear();
+                    if (paired) {
+                        if (!stride) return false;
+                        d.slot[sl] = take(dense);
+                        if (!ok) return false;
+                        auto& runs = d.extra[sl];
+                        for (int r = 0; r < maxn; ++r) {
+                            uint8_t* q = take(stride);
+                            if (!ok) return false;
+                            if (!runs.empty() && runs.back().dst + stride * runs.back().count == q) ++runs.back().count;
+                            else runs.push_back({q, r, 1});
+                        }
+                    } else {
+                        d.slot[sl] = take(d.slot_bytes);
+                        if (!ok) break;
+                    }
+                    ++d.depth;
+                }
+                int run = 0;
+                for (const auto& g : (lm ? GL : G)) if (g.card == d.dev)
+                    for (size_t i = 0; i < g.layers.size(); ++i)
+                        L[g.layers[i]].pass_slot[g.pass[i]] = run++ % d.depth;
+                if (std::getenv("AE_LP_VERBOSE"))
+                    std::fprintf(stderr, "picture prefill: card %d: %d weight slots of %.0f MiB, %d chunks\n", d.dev, d.depth, d.slot_bytes / 1048576.0, nchunks);
+            }
             for (auto& sp : d.spans) kv_borrowed |= sp.kv && sp.used;
             if (std::getenv("AE_LP_VERBOSE")) {
                 size_t sb = 0, bb = 0, used = 0;
@@ -1375,7 +1425,13 @@ struct Lp {
                                 pd[x] = M[mtx]->d + (size_t) idx[x] * M[mtx]->d_stride;
                             } else {
                                 const int rr = Y.rec[x];
-                                const uint8_t* b = rr < Y.n_s ? d.slot[sl] + Y.exp_off + (size_t) rr * Y.exp_stride : bp[rr];
+                                const int slot = d.depth > 2 ? Y.pass_slot[sl] : sl;
+                                const uint8_t* b = rr >= Y.n_s ? bp[rr] : d.extra[slot].empty() ? d.slot[slot] + Y.exp_off + (size_t) rr * Y.exp_stride : nullptr;
+                                if (!d.extra[slot].empty()) {
+                                    for (const auto& part : d.extra[slot])
+                                        if (rr >= part.first && rr < part.first + part.count)
+                                            b = part.dst + (size_t) (rr - part.first) * Y.exp_stride;
+                                }
                                 pw[x] = b + qo[mtx];
                                 pd[x] = reinterpret_cast<const __half*>(b + dof[mtx]);
                             }
@@ -1621,8 +1677,7 @@ struct Lp {
             const LoopCardW& w = lp.dev[d.dev];
             const int i = l - lp.cs;
             k_loop_norm<<<n, 256, 0, d.s>>>(d.res + o, d.x + o, w.w1[i], d.xn, h.HD, 1e-6f, nb);
-            k_lr_a<<<dim3((lp.r_mix + 7) / 8, n), 256, 0, d.s>>>(d.xn, h.HD, w.ma[i], lp.r_mix, h.HD, d.gate, 256, 1, nb);
-            k_lr_b<<<dim3((h.HD + 7) / 8, n), 256, 0, d.s>>>(d.gate, 256, w.mb[i], lp.r_mix, 0, h.HD, d.res + o, h.HD, 1.f, -1.f, st, w.g[i], nb);
+            loop_batch(d.s, n, nb, d.xn, w.ma[i], w.mb[i], h.HD, lp.r_mix, d.gate, d.res + o, 1.f, -1.f, st, w.g[i]);
         }
     }
     // after step (ce - 1, 0): m_prev is the streams; the second pass starts from the anchor (the two swap)
@@ -1639,9 +1694,8 @@ struct Lp {
         const int li = lp.lora(l, pass, kind);
         if (li < 0 || (e.loop_dbg & 1)) return;
         const LoopCardW& w = lp.dev[d.dev];
-        k_lr_a<<<dim3((lp.rank + 7) / 8, n), 256, 0, d.s>>>(x, h.E, w.a[li], lp.rank, h.E, d.gate, 256, 0, nb);
         const float cdv = lp.is_coda(l) ? lp.cd[l - lp.ce] : -1.f;
-        k_lr_b<<<dim3((h.E + 7) / 8, n), 256, 0, d.s>>>(d.gate, 256, w.b[li], lp.rank, 0, h.E, y, h.E, Loop::kScale, cdv, st, nullptr, nb);
+        loop_batch(d.s, n, nb, x, w.a[li], w.b[li], h.E, lp.rank, d.gate, y, Loop::kScale, cdv, st, nullptr);
     }
 
     // tokens [s0, s0 + n) of the chunk through layer l (in the Loop's pass `pass`); j: the batch's index in the chunk
@@ -1654,6 +1708,7 @@ struct Lp {
         __half* y_K = pass ? Y.xK : Y.K;
         __half* y_V = pass ? Y.xV : Y.V;
         const uint8_t* base = d.slot[sl];
+        const int table = d.depth > 2 ? pass : sl;
         const int E = h.E, HC = h.HC, HD = h.HD, K = h.k, nr = h.n_expert + 1;
         const float inv_hc = 1.f / (float) HC;
         const int* nb = d.cnt + CNT_SUB + j;
@@ -1844,12 +1899,12 @@ struct Lp {
             const unsigned tiles = (unsigned) ((P + 63) / 64 + h.n_expert);
             tc::Args a;
             a.cnt = d.ecnt; a.off = d.eoff; a.tstart = d.etst; a.G = h.n_expert; a.list = d.list;
-            a.wz = Y.pw[sl][0]; a.dz = Y.pd[sl][0]; a.R = h.ff; a.K = E; a.X = d.xh; a.x_ld = E; a.Y = gy; a.y_ld = h.ff; a.xdiv = K;
+            a.wz = Y.pw[table][0]; a.dz = Y.pd[table][0]; a.R = h.ff; a.K = E; a.X = d.xh; a.x_ld = E; a.Y = gy; a.y_ld = h.ff; a.xdiv = K;
             gemm_h(W_Q8, a, tiles, d.s, 64);
-            a.wz = Y.pw[sl][1]; a.dz = Y.pd[sl][1]; a.Y = uy;
+            a.wz = Y.pw[table][1]; a.dz = Y.pd[table][1]; a.Y = uy;
             gemm_h(W_Q8, a, tiles, d.s, 64);
             to_half(gy, h.ff, hh, h.ff, h.ff, npk, (int) P, d.s, uy);
-            a.wz = Y.pw[sl][2]; a.dz = Y.pd[sl][2]; a.R = E; a.K = h.ff; a.X = hh; a.x_ld = h.ff; a.Y = dy; a.y_ld = E; a.xdiv = 1;
+            a.wz = Y.pw[table][2]; a.dz = Y.pd[table][2]; a.R = E; a.K = h.ff; a.X = hh; a.x_ld = h.ff; a.Y = dy; a.y_ld = E; a.xdiv = 1;
             gemm_h(W_Q8, a, tiles, d.s, 64);
             k_moe_sum<<<dim3((E + 255) / 256, n), 256, 0, d.s>>>(dy, d.lids, d.wts, K, d.ysh, d.rlog + h.n_expert, E, d.pblk + (size_t) s0 * E, nr, nb);
         }
@@ -2007,12 +2062,20 @@ struct Lp {
         CK(cudaEventRecord(Y.filled, st));
     }
     void stream(LpDev& d, int i) {
-        const int l = d.runs[i], sl = i % 2;
+        const int l = d.runs[i], sl = i % d.depth;
         // the copy engine takes copies in the order they are queued, whatever their stream: the card that starts the
         // pipeline gets each layer's borrowed experts just before the layer's first run, not all of them first
         if (d.jit_fill && std::find(d.runs.begin(), d.runs.begin() + i, l) == d.runs.begin() + i) fill(d, l, d.cs);
         CK(cudaStreamWaitEvent(d.cs, d.freed[sl], 0));
-        copy_h2d(d.slot[sl], L[l].host, L[l].exp_off + (size_t) L[l].n_s * L[l].exp_stride, d.cs);
+        const auto& Y = L[l];
+        if (d.extra[sl].empty()) copy_h2d(d.slot[sl], Y.host, Y.exp_off + (size_t) Y.n_s * Y.exp_stride, d.cs);
+        else {
+            copy_h2d(d.slot[sl], Y.host, Y.exp_off, d.cs);
+            for (const auto& part : d.extra[sl]) {
+                const int cnt = std::min(Y.n_s - part.first, part.count);
+                if (cnt > 0) copy_h2d(part.dst, Y.host + Y.exp_off + (size_t) part.first * Y.exp_stride, (size_t) cnt * Y.exp_stride, d.cs);
+            }
+        }
         CK(cudaEventRecord(d.loaded[sl], d.cs));
     }
 
@@ -2061,14 +2124,24 @@ struct Lp {
         const int sd = lm ? SDL : SD;
         std::vector<cudaEvent_t>& snt = lm ? sentL : sent;
         std::vector<cudaEvent_t>& cns = lm ? consL : consumed;
-        const int nchunks = (P + N - 1) / N, NG = (int) GG.size();
+        int nchunks = (P + N - 1) / N, NG = (int) GG.size();
         const bool check = std::getenv("AE_LP_CHECK") != nullptr;
         std::vector<unsigned long long> sum0(D.size());
         if (check) for (size_t i = 0; i < D.size(); ++i) sum0[i] = checksum(D[i].dev);
         ms_takeover = 0;
         if (B > 0) takeover(B);   // before anything is written into what the prompt borrows
         const double tc0 = now_ms();
-        if (!carve(T, nchunks)) return false;
+        const bool picture = std::any_of(e.spans.begin(), e.spans.end(), [=](const auto& sp) { return sp.p0 >= B && sp.p0 < T; });
+        const bool short_image = picture && nchunks == 1 && D.size() > 1 && !std::getenv("AE_LP_BORROW");
+        bool paired = short_image && P >= 1536 && max_chunks >= 2 && !std::getenv("AE_VIS_SINGLE");
+        if (paired) {
+            const int full = N;
+            N = ((P + 255) / 256) * 128; // earlier tokens of the next group overlap the previous group's tail
+            S = std::min(S_cfg, N);
+            if (carve(T, 2, true, true)) nchunks = 2;
+            else { paired = false; N = full; S = std::min(S_cfg, N); }
+        }
+        if (!paired && !carve(T, nchunks, short_image, false)) return false;
         ms_carve = now_ms() - tc0;
         e.history.resize(B);
         e.history.insert(e.history.end(), toks.begin(), toks.end());
@@ -2105,7 +2178,7 @@ struct Lp {
                 }
             }
             CK(cudaMemsetAsync(d.prof, 0, (size_t) h.n_layer * h.n_expert * 4, d.s));
-            for (int i = 0; i < 2; ++i) CK(cudaEventRecord(d.freed[i], d.s));
+            for (int i = 0; i < d.depth; ++i) CK(cudaEventRecord(d.freed[i], d.s));
         }
         if (nchunks > max_chunks) { std::fprintf(stderr, "layer-split prefill: %d chunks (room for %d)\n", nchunks, max_chunks); std::exit(1); }
         // the per-chunk token counts on the cards: the chunk, its batches, their picks, the attention's micro-batches
@@ -2134,7 +2207,7 @@ struct Lp {
         for (int k = 0; k < nchunks; ++k) for (int g = 0; g < NG; ++g) items.push_back({k, g});
         std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.k + a.g != b.k + b.g ? a.k + a.g < b.k + b.g : a.g > b.g; });
         for (auto& d : D) { d.runs.clear(); d.issued = d.next_run = 0; d.items_done = 0; }
-        for (auto& it : items) for (int l : GG[it.g].layers) D[GG[it.g].card].runs.push_back(l);
+        for (auto& it : items) if (!paired || it.k == 0) for (int l : GG[it.g].layers) D[GG[it.g].card].runs.push_back(l);
         // the borrowed experts, each layer's before its first run: on the other cards all at once now (their first input
         // comes after the first card's first item)
         for (auto& d : D) {
@@ -2148,7 +2221,11 @@ struct Lp {
                 fill(d, l, d.fs);
             }
         }
-        for (auto& d : D) if (!d.runs.empty()) { CK(cudaSetDevice(d.dev)); stream(d, d.issued++); }
+        for (auto& d : D) if (!d.runs.empty()) {
+            CK(cudaSetDevice(d.dev));
+            // Issue one first, so that the input transfer can get onto the copy engine promptly.
+            stream(d, d.issued++);
+        }
         // one thread queues each card's work (a card's launch queue fills and blocks its thread, not the others'); one
         // makes the chunks' inputs ahead into the ring; host flags order the events the threads record and wait on
         const bool has_ple = h.ple_layer >= 0;
@@ -2190,6 +2267,8 @@ struct Lp {
                 CK(cudaStreamWaitEvent(d.s, d.xs_free[set], 0));   // the set's last state has gone out
                 d.st = d.st_all + c0;
                 d.cnt = d.cnt_all + (size_t) k * CNT_N;
+                if (d.items_done == 1)
+                    while (d.issued < d.depth && d.issued < (int) d.runs.size()) stream(d, d.issued++);
                 trace(d, 'a');
                 if (g == 0) {
                     f_ready.wait(k);
@@ -2229,14 +2308,17 @@ struct Lp {
                     const int l = GG[g].layers[q], pass = GG[g].pass[q];
                     // the layer's last run of the prompt (with the Loop a core layer's is in its second pass)
                     const bool last_run = k == nchunks - 1 && (!lm || pass == 1 || !e.loop->is_core(l));
-                    const int i = d.next_run++, sl = i % 2;
-                    if (d.issued < (int) d.runs.size()) stream(d, d.issued++);
+                    const bool release = !paired || k == nchunks - 1;
+                    const int i = release ? d.next_run++ : d.next_run + (int) q, sl = i % d.depth;
                     trace(d, 'c', l);
                     CK(cudaStreamWaitEvent(d.s, d.loaded[sl], 0));
                     if (k == 0) CK(cudaStreamWaitEvent(d.s, L[l].filled, 0));
                     trace(d, 'd', l);
                     for (int j = 0, s0 = 0; s0 < nc; ++j, s0 += S) layer(d, l, pass, sl, s0, std::min(S, nc - s0), j);
-                    CK(cudaEventRecord(d.freed[sl], d.s));
+                    if (release) {
+                        CK(cudaEventRecord(d.freed[sl], d.s));
+                        if (d.issued < (int) d.runs.size()) stream(d, d.issued++);
+                    }
                     if (last_run) {   // the layer's last run: the decode's experts under its borrowed ones go back
                         CK(cudaEventRecord(L[l].done, d.s));
                         CK(cudaStreamWaitEvent(d.fs, L[l].done, 0));

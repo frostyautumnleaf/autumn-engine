@@ -1,7 +1,7 @@
 // The Loop adapter's kernels against a plain double-precision version of the trainer's formulas, on the real file:
 //   nvcc -O2 -std=c++17 -arch=sm_86 -Isrc -o loop_unit tests/loop_unit.cu && ./loop_unit Qwen4-35B-A3B-Loop.safetensors
 // The mixer h += sigmoid(gate) * mix_b(silu(mix_a(rms(m_prev - h) * (1 + norm)))) and a LoRA y += 0.25 * cd * B(A x),
-// its rows split over three "cards" the way the engine adds them before the all-reduce, for three tokens at once.
+// its rows split over three "cards" the way the engine adds them before the all-reduce, for seven tokens at once (including a partial tile).
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -49,7 +49,7 @@ struct File {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: loop_unit FILE.safetensors\n"); return 2; }
-    const int E = 2048, HC = 4, HD = E * HC, NT = 3, C = 3;
+    const int E = 2048, HC = 4, HD = E * HC, NT = 7, C = 3;
     Loop L;
     std::string err;
     if (!L.load(argv[1], "universal", 2, 40, E, HC, 1, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
@@ -112,6 +112,11 @@ int main(int argc, char** argv) {
         k_lr_b<<<dim3((HD + 7) / 8, NT), 256>>>(dt, 256, w.mb[i], L.r_mix, 0, HD, dh, HD, 1.f, -1.f, dst, w.g[i], dnb);
         std::vector<float> got(h.size());
         CK(cudaMemcpy(got.data(), dh, got.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(dh, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+        loop_batch(nullptr, NT, dnb, ddn, w.ma[i], w.mb[i], HD, L.r_mix, dt, dh, 1.f, -1.f, dst, w.g[i]);
+        std::vector<float> batched(got.size());
+        CK(cudaMemcpy(batched.data(), dh, got.size() * 4, cudaMemcpyDeviceToHost));
+        if (std::memcmp(got.data(), batched.data(), got.size() * 4)) { std::fprintf(stderr, "mixer batch differs at %d\n", li); return 1; }
         const std::string p = "mixers." + std::to_string(li) + ".";
         const auto nw = F.get(p + "norm.weight"), ma = F.get(p + "mix_a.weight"), mb = F.get(p + "mix_b.weight"), gt = F.get(p + "gate.weight");
         const int R = (int) ma.size() / HD;
@@ -153,6 +158,15 @@ int main(int argc, char** argv) {
             CK(cudaMemcpy(part.data(), dy, part.size() * 4, cudaMemcpyDeviceToHost));
             for (size_t q = 0; q < acc.size(); ++q) acc[q] += part[q];
         }
+        // Compare the whole projection, including its residual addition, before the decode's all-reduce.
+        std::vector<float> single(y.size()), batched(y.size());
+        CK(cudaMemcpy(dy, y.data(), y.size() * 4, cudaMemcpyHostToDevice));
+        k_lr_b<<<dim3((E + 7) / 8, NT), 256>>>(dt, 256, w.b[li], L.rank, 0, E, dy, E, Loop::kScale, cdv, dst, nullptr, dnb);
+        CK(cudaMemcpy(single.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(dy, y.data(), y.size() * 4, cudaMemcpyHostToDevice));
+        loop_batch(nullptr, NT, dnb, dx, w.a[li], w.b[li], E, L.rank, dt, dy, Loop::kScale, cdv, dst, nullptr);
+        CK(cudaMemcpy(batched.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+        if (std::memcmp(single.data(), batched.data(), y.size() * 4)) { std::fprintf(stderr, "LoRA batch differs at %d\n", li); return 1; }
         const std::string b = cs.name;
         const auto A = F.get(b + "_a.weight"), B = F.get(b + "_b.weight");
         const int R = (int) A.size() / E;
