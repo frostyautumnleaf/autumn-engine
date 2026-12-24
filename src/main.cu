@@ -2341,8 +2341,16 @@ static void stamp_report(int C, const char* what) {
     }
 }
 
+// --seed N: a whole number; a negative one is the same as none (a random seed)
+static eng::Sampler::Seed seed_arg(const std::string& t) {
+    const eng::Sampler::Seed s = eng::Sampler::read_seed(t);
+    if (!s.ok) { std::fprintf(stderr, "--seed: expected a whole number (-1: a random one), got \"%s\"\n", t.c_str()); std::exit(2); }
+    return s;
+}
+
 static int run(const Model& m, int argc, char** argv) {
     std::string prompt, effort = "off", strata_profile, dump_path;
+    eng::Sampler::Seed seed;
     int rb_every = 0;   // --rebalance N: move experts to the cards every N tokens of the answer (the first time after --rb-first)
     int rb_swaps = 24, rb_first = 16;
     bool rb_prompt = false;   // --rb-prompt: and all it can right after the prompt
@@ -2373,7 +2381,7 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "--temp") smp.temp = (float) std::atof(next().c_str());
         else if (a == "--top-k") smp.top_k = std::atoi(next().c_str());
         else if (a == "--top-p") smp.top_p = (float) std::atof(next().c_str());
-        else if (a == "--seed") smp.set_seed(std::strtoull(next().c_str(), nullptr, 10));
+        else if (a == "--seed") seed = seed_arg(next());
         else if (a == "--top") show_top = std::atoi(next().c_str());
         else if (a == "--profile") strata_profile = next();
         else if (a == "--ids") given_ids = parse_ids(next());
@@ -2400,6 +2408,7 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "--kv-initial") kv_initial = std::max(0, std::atoi(next().c_str()));
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
+    if (seed.given) smp.set_seed(seed.v); else smp.set_random();
     Tokenizer tok(m);
     std::string text = prompt;
     // the Qwen4 format (an effort system turn, <think></think> with no padding) or the Qwen3.5/3.8 one, by the model's template
@@ -2679,6 +2688,7 @@ static int serve(const Model& m, int argc, char** argv) {
         else if (a == "--temp") S.d_temp = (float) std::atof(next().c_str());
         else if (a == "--top-p") S.d_top_p = (float) std::atof(next().c_str());
         else if (a == "--top-k") S.d_top_k = std::atoi(next().c_str());
+        else if (a == "--seed") S.d_seed = seed_arg(next());
         else if (a == "--min-p") S.d_min_p = (float) std::atof(next().c_str());
         else if (a == "--snapshots") S.n_snap = std::max(0, std::atoi(next().c_str()));
         else if (a == "--parallel" || a == "-np") S.parallel = std::max(1, std::min(32, std::atoi(next().c_str())));

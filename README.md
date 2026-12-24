@@ -152,7 +152,7 @@ How a round runs:
    min(1, p/q), but the answer no longer depends on the drafts: the same seed gives the same text from a cached
    prompt or not, and with MTP or without but for a near-tie the verify's rounding settles otherwise (a story at
    temperature 1: the same first 106 tokens, then two tokens 0.002 apart). With min(1, p/q) the draft head's state,
-   which a cached prompt changes, changes which tokens are drawn. Natter sends no seed. Every way, the tokens come out distributed as without drafting: `autumn-engine
+   which a cached prompt changes, changes which tokens are drawn. Every way, the tokens come out distributed as without drafting: `autumn-engine
    spectest x` checks each rule on the host, a million rounds against random distributions (every token's
    frequency within 3.6 standard errors of p, and the seeded token always the one drawn without a draft). When sampling, rounds take at most 2
    drafts (`--draft-sampling`) and stop below 0.1 (`--draft-min-p-sampling`); greedy, 3 and 0.3.
@@ -211,10 +211,15 @@ Options: `--host`, `--port`, `-c N`, `--parallel N` / `-np N` (below), `--alias 
 `AE_API_KEY`: `Authorization: Bearer` required), `--mtp auto|model|off|FILE`, `--draft D`, `--draft-min-p P`,
 `--draft-sampling D` and `--draft-min-p-sampling P` (the same for sampled requests, 2 and 0.1), `--ngram
 N`, `--effort E` (the default reasoning effort, `high`), `--temp` / `--top-p` / `--top-k` / `--min-p` (defaults: Qwen's
-recommendation for the mode), `--snapshots N` (4), `--rebalance N` (64) / `--no-rebalance` (below), `--profile FILE`,
+recommendation for the mode), `--seed N` (below), `--snapshots N` (4), `--rebalance N` (64) / `--no-rebalance` (below), `--profile FILE`,
 `--loop-adapter FILE` / `--loop-passes N` / `--loop-coda NAME` (next section), `--reasoning-budget N` (the default
 thinking budget, 0: none), `--lora FILE` / `--lora-scaled FILE SCALE` (LoRA adapters, below), `--kv-initial N` (the
 KV's first size, default 65,536: it grows with the sequence, below).
+
+**Seeds.** `--seed N` is the seed of every request that names none, and a request's own `"seed"` goes before it. The
+same seed gives the same answer to the same request. Where neither gives one, or the one given is negative, every
+answer is drawn from fresh random numbers of the system, so no two are alike. A seed is a whole number up to 2^64 - 1;
+anything else is refused (`--seed` at the start, a request with status 400).
 
 **Several chats at once** (`--parallel N`, at most 32). The server has N slots, 0 to N-1, each with a sequence of its
 own: its KV cache region, DeltaNet states, conv rings, MTP window and prompt-cache snapshots, and a context of `-c`
@@ -648,7 +653,7 @@ engine this way from a clone you name when it is started with `--autumnengine` (
 `run` options: `-p TEXT` / `-f FILE` the user turn; `--raw` the text as it is, no chat format; `-n N` tokens to
 generate; `-c N` context to allocate; `--effort off|low|medium|high` (Swift: the system turn's reasoning effort, `off`
 closes the think block; Qwen3.8: `off` an empty think block, anything else thinking on); `--temp`, `--top-k`,
-`--top-p`, `--seed`; `--top N` print the top N candidates each step; `--ids "1 2 3"` give the prompt as token ids;
+`--top-p`, `--seed N` (none, or a negative one: a random seed each run); `--top N` print the top N candidates each step; `--ids "1 2 3"` give the prompt as token ids;
 `--force "4 5 6"` feed these tokens instead of sampling; `--dump FILE` each step's top 8 as JSON lines; `--profile
 FILE` start from a Strata routing profile (STRP) when the engine has none of its own yet; `--no-batch` (or
 `AE_NO_BATCH=1`) prefill token by token instead of in batches; `--mtp model|FILE`, `--draft D`, `--draft-min-p P`

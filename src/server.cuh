@@ -427,6 +427,7 @@ struct Server {
     // sampling defaults (negative: the Qwen recommendation for the mode)
     float d_temp = -1, d_top_p = -1, d_min_p = 0;
     int d_top_k = -1;
+    eng::Sampler::Seed d_seed;     // --seed, for the requests that name none (not given: a random one for each answer)
     int eos = -1, im_end = -1, eot = -1;
     std::vector<std::string> pieces;   // every token's bytes (a required tool call's name is spelled from them)
     std::unique_ptr<Snapshots> snaps;
@@ -1021,8 +1022,12 @@ struct Server {
         if (b["logit_bias"].is_obj())
             for (auto& kv : b["logit_bias"].o)
                 if (kv.second.is_num()) p.bias.push_back({std::atoi(kv.first.c_str()), (float) std::max(-100.0, std::min(100.0, kv.second.num()))});
-        if (b["seed"].is_num()) p.set_seed((uint64_t) b["seed"].integer());
-        else p.rng.seed(std::random_device{}() ^ ((uint64_t) std::random_device{}() << 32));
+        eng::Sampler::Seed sd = d_seed;   // the request's seed, else the server's (--seed), else a random one for this answer
+        if (!b["seed"].is_null()) {
+            sd = eng::Sampler::read_seed(b["seed"].is_num() ? b["seed"].s : "");
+            if (!sd.ok) throw chat::Error("seed: expected a whole number (-1: a random one)");
+        }
+        if (sd.given) p.set_seed(sd.v); else p.set_random();
         int mt = -1;
         for (const char* k : {"max_completion_tokens", "max_tokens", "n_predict"})
             if (b[k].is_num()) { mt = (int) b[k].integer(); break; }
@@ -1473,6 +1478,7 @@ struct Server {
         d.set("top_p", d_top_p >= 0 ? Value::fixed(d_top_p, 3) : Value("0.95 thinking, 0.8 otherwise"));
         d.set("top_k", d_top_k >= 0 ? d_top_k : 20);
         d.set("min_p", Value::fixed(d_min_p, 3));
+        d.set("seed", d_seed.given ? Value((unsigned long long) d_seed.v) : Value(-1));
         o.set("default_generation_settings", d);
         Value mo = Value::object();
         mo.set("vision", vision != nullptr);

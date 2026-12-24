@@ -2792,6 +2792,26 @@ struct Sampler {
     uint64_t seed = 0;
     long long at = 0;
     void set_seed(uint64_t s) { seeded = true; seed = s; rng.seed(s); }
+    // no seed: the system's random numbers start the generator, so no two answers are drawn alike
+    void set_random() {
+        std::random_device d;
+        std::seed_seq q{d(), d(), d(), d(), d(), d(), d(), d()};
+        seeded = false;
+        rng.seed(q);
+    }
+    // a seed as written: a whole number up to 2^64 - 1, or a negative one for none (a random one each time)
+    struct Seed { bool ok = false, given = false; uint64_t v = 0; };
+    static Seed read_seed(const std::string& t) {
+        Seed r;
+        const bool neg = !t.empty() && t[0] == '-';
+        const std::string d = t.substr(neg ? 1 : 0);
+        if (d.empty() || d.size() > 20 || d.find_first_not_of("0123456789") != std::string::npos) return r;
+        errno = 0;
+        r.v = std::strtoull(d.c_str(), nullptr, 10);
+        r.ok = errno == 0;
+        r.given = !neg;
+        return r;
+    }
     static uint64_t mix64(uint64_t x) {
         x += 0x9E3779B97F4A7C15ull;
         x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;

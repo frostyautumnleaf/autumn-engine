@@ -213,6 +213,15 @@ if want("sampling"):
     s, r1 = chat([{"role": "user", "content": "Write a haiku about autumn."}], **b)
     s, r2 = chat([{"role": "user", "content": "Write a haiku about autumn."}], **b)
     check("sampling: a seed repeats", r1["choices"][0]["message"]["content"] == r2["choices"][0]["message"]["content"], repr(r1["choices"][0]["message"]["content"][:60]))
+    f = dict(b); f.pop("seed")
+    for name, x in (("no seed", {}), ("seed -1", {"seed": -1})):
+        t = {chat([{"role": "user", "content": "Write a haiku about autumn."}], **f, **x)[1]["choices"][0]["message"]["content"] for _ in range(4)}
+        check("sampling: %s is random each time" % name, len(t) >= 3, "%d different of 4" % len(t))
+    big = {chat([{"role": "user", "content": "Write a haiku about autumn."}], **f, seed=2**64 - 1)[1]["choices"][0]["message"]["content"] for _ in range(2)}
+    check("sampling: the largest seed repeats", len(big) == 1, "")
+    for bad in ("x", 1.5, True, 2**64):
+        s, r = chat([{"role": "user", "content": "Hi"}], max_tokens=1, seed=bad)
+        check("sampling: seed %r is refused" % (bad,), s == 400, str(r)[:120])
     s, r3 = chat([{"role": "user", "content": "Write a haiku about autumn."}], presence_penalty=1.5, **b)
     check("sampling: presence penalty runs", s == 200 and r3["choices"][0]["message"]["content"], "")
 
