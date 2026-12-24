@@ -56,7 +56,9 @@ The story is where the engine is furthest from 2x. Natter samples at temperature
 spreads its probability, so fewer MTP drafts are kept (about half, against 66-74% on code). Each verify row costs
 more with the Loop's second pass of layers 12-27, and the CPU still computes 2-11% of the expert picks there (the
 server moves experts to the cards as an answer goes; Strata keeps all of them on the cards at 4 bits, the engine
-keeps 6,956 of 10,240 at Q8). Drafts drawn from the MTP head's distribution, 2 a round when sampling (below), gave the
+keeps 6,957 of 10,240 at Q8). The Loop itself costs what its 16 extra layers should: the story decoded plainly (no
+drafts, the same expert placement) at 55.9 tok/s with one pass and 40.7 with two, 6.7 ms a token where 16/40 of the
+step is 7.2 ms. What is left is the decode's per-kernel latency (see "Speed"), which every row of every pass pays. Drafts drawn from the MTP head's distribution, 2 a round when sampling (below), gave the
 story 57.3 against 54.9 tok/s with the earlier drafting (its most likely token, 3 a round, the same server and
 requests, 3 each) and left code unchanged.
 
