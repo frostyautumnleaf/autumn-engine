@@ -61,6 +61,18 @@ def want(name):
     return not args.only or name in args.only.split(",")
 
 
+def call_parts(ev):
+    """the tool calls of a stream, their parts put together by their index"""
+    calls = {}
+    for e in ev:
+        for tc in (e["choices"][0]["delta"].get("tool_calls") or []) if e.get("choices") else []:
+            c = calls.setdefault(tc["index"], {"id": "", "function": {"name": "", "arguments": ""}})
+            c["id"] += tc.get("id") or ""
+            for k in ("name", "arguments"):
+                c["function"][k] += tc["function"].get(k) or ""
+    return [calls[i] for i in sorted(calls)]
+
+
 def chat(msgs, **kw):
     b = dict(messages=msgs, **kw)
     return call("POST", "/v1/chat/completions", b)
@@ -150,7 +162,7 @@ if want("tools"):
     args_ = json.loads(calls[0]["function"]["arguments"]) if calls else {}
     check("tools: a call", ok and args_.get("city") == "Paris" and args_.get("days") == 3, json.dumps(ch)[:300])
     ev, _ = stream("/v1/chat/completions", dict(messages=q, tools=tools, temperature=0, max_tokens=400, reasoning_effort="off"))
-    sc = [tc for e in ev if e.get("choices") for tc in (e["choices"][0]["delta"].get("tool_calls") or [])]
+    sc = call_parts(ev)
     check("tools: streamed call", sc and sc[0]["function"]["name"] == "get_weather" and json.loads(sc[0]["function"]["arguments"]) == args_, json.dumps(sc)[:200])
     if calls:
         q2 = q + [{"role": "assistant", "content": ch["message"].get("content"), "tool_calls": calls},
@@ -185,7 +197,7 @@ if want("tool_choice"):
     check("tool_choice named (effort high): reasoning, then the call", bool(c0["message"].get("reasoning_content")) and bool(calls) and calls[0]["function"]["name"] == "get_time",
           json.dumps(r)[:300])
     ev, _ = stream("/v1/chat/completions", dict(messages=q, tools=tools2, temperature=0, max_tokens=600, reasoning_effort="off", tool_choice={"type": "function", "function": {"name": "get_time"}}))
-    sc = [tc for e in ev if e.get("choices") for tc in (e["choices"][0]["delta"].get("tool_calls") or [])]
+    sc = call_parts(ev)
     check("tool_choice named: streamed", sc and sc[0]["function"]["name"] == "get_time", json.dumps(sc)[:200])
     s, r = chat(q, tools=tools2, max_tokens=50, tool_choice={"type": "function", "function": {"name": "nope"}})
     check("tool_choice: an unknown function -> 400", s == 400, str(r)[:120])

@@ -8,6 +8,7 @@
 //   goes back into every stream: res_s += 2 sigmoid(inject_s) * b.
 #pragma once
 #include "kernels.cuh"
+#include "meter.cuh"
 
 namespace ae {
 

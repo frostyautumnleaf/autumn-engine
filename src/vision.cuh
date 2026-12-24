@@ -12,6 +12,7 @@
 #pragma once
 #include "gguf.h"
 #include "image.cuh"
+#include "meter.cuh"
 #include "tc.cuh"
 
 #include <cuda_fp16.h>
@@ -624,6 +625,7 @@ struct Tower {
     int pieces = 2;               // each card's keys and values go to the others in this many pieces
     bool loaded = false;
     std::vector<Part> parts;
+    Meter meter;                  // how far the picture being read is
 
     // one block's weights, the same layout in pinned RAM and in a card slot
     size_t o_qkv = 0, o_out = 0, o_up = 0, o_down = 0, o_vec = 0, rec = 0;
@@ -1106,6 +1108,7 @@ struct Tower {
             CK(cudaEventRecord(pt.ev_b, pt.s));
         }
 
+        meter.begin(L * np);
         // the blocks, weights streamed two ahead on every card (three slots), each block's weights after the block
         // before's keys and values on the same stream (they share the copy engine; the keys come first)
         auto fetch = [&](Part& pt, int l) {
@@ -1210,6 +1213,7 @@ struct Tower {
                 gemm<EP_GELU>(pt, pt.hbuf, E, (const __half*) (R + o_up), E, pt.n, F, E, vec + v_up_b, pt.mid, FP);
                 gemm<EP_RES>(pt, pt.mid, FP, (const __half*) (R + o_down), FP, pt.n, E, FP, vec + v_down_b, pt.x, E);
                 CK(cudaEventRecord(pt.ev_free[ws], pt.s));
+                meter.mark(i, pt.s);
             }
         }
         // the merger on each card's rows: post-norm, 4 neighbouring patches as one row of 4E, then mm.0, GELU, mm.2;
@@ -1226,6 +1230,7 @@ struct Tower {
             CK(cudaEventRecord(pt.ev_c, pt.s));
         }
         for (int i = 0; i < np; ++i) { CK(cudaSetDevice(parts[i].dev)); CK(cudaEventSynchronize(parts[i].ev_c)); }
+        meter.end();
         float a_ms = 0, b_ms = 0;
         CK(cudaSetDevice(p0.dev));
         CK(cudaEventElapsedTime(&a_ms, p0.ev_a, p0.ev_b));

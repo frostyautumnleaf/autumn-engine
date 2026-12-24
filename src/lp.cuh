@@ -2210,6 +2210,11 @@ struct Lp {
         for (int k = 0; k < nchunks; ++k) for (int g = 0; g < NG; ++g) items.push_back({k, g});
         std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.k + a.g != b.k + b.g ? a.k + a.g < b.k + b.g : a.g > b.g; });
         for (auto& d : D) { d.runs.clear(); d.issued = d.next_run = 0; d.items_done = 0; }
+        {
+            int steps = 0;
+            for (auto& it : items) steps += (int) GG[it.g].layers.size();
+            e.meter.begin(steps);
+        }
         for (auto& it : items) if (!paired || it.k == 0) for (int l : GG[it.g].layers) D[GG[it.g].card].runs.push_back(l);
         // the borrowed experts, each layer's before its first run: on the other cards all at once now (their first input
         // comes after the first card's first item)
@@ -2322,6 +2327,7 @@ struct Lp {
                         CK(cudaEventRecord(d.freed[sl], d.s));
                         if (d.issued < (int) d.runs.size()) stream(d, d.issued++);
                     }
+                    e.meter.mark(card, d.s);
                     if (last_run) {   // the layer's last run: the decode's experts under its borrowed ones go back
                         CK(cudaEventRecord(L[l].done, d.s));
                         CK(cudaStreamWaitEvent(d.fs, L[l].done, 0));
@@ -2360,6 +2366,7 @@ struct Lp {
             prod.join();
         }
         for (auto& dd : D) { CK(cudaSetDevice(dd.dev)); CK(cudaStreamSynchronize(dd.s)); CK(cudaStreamSynchronize(dd.xs)); CK(cudaStreamSynchronize(dd.xi)); }
+        e.meter.end();
         const double t1 = now_ms();
         ms_chunks = t1 - t0;
         if (trace_on) {

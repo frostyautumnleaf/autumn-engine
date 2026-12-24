@@ -2595,7 +2595,10 @@ struct Engine {
 
     // the prompt's tokens from the next position on, a batch of up to MB at a time; logits of the last token to
     // logits_h when want_logits
+    std::atomic<int> prefill_done{0};   // the tokens of the call that are through (another thread may look)
+    Meter meter;                        // the same for the layer-split prefill, in its steps
     void prefill(const std::vector<int>& toks, bool want_logits) {
+        prefill_done.store(0, std::memory_order_relaxed);
         flush();
         if (pos + (int) toks.size() > ctx_max) { std::fprintf(stderr, "context full (%d)\n", ctx_max); std::exit(1); }
         ensure_kv(pos + (int) toks.size());
@@ -2636,6 +2639,7 @@ struct Engine {
                     }
             pos += nb;
             i += nb;
+            prefill_done.store((int) i, std::memory_order_relaxed);
             recent_tokens += nb;
             // a line every 16,384 tokens on long prompts
             if (toks.size() >= 32768 && (i / MB) % std::max(1, 16384 / MB) == 0 && i < toks.size())

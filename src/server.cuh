@@ -224,6 +224,14 @@ struct Stats {
     double picture_ms = 0;                      // reading them: decoding, resizing, the tower
 };
 
+// how far a request's prompt is read, for the client that asks for it (return_progress)
+struct Progress {
+    int at = 0;                  // the tokens that are in the sequence (those from the cache too)
+    double ms = 0;               // the time its text has taken so far
+    int image = 0, images = 0;   // the picture being read (from 1; 0: text) of how many
+    double image_part = 0;       // how much of that picture is done, 0 to 1
+};
+
 // a picture of a request: its file and where its tokens go in the prompt
 struct Pic {
     std::vector<uint8_t> bytes;
@@ -278,7 +286,7 @@ struct Job {
     int lmode = 0;            // with a Loop adapter: 1 runs its passes, 0 the model alone
     int id_slot = -1;         // the slot the request asks for (-1: any)
     int budget = 0;           // the thinking budget (0: none)
-    bool stream = false, include_usage = false, timings_per_token = true, return_tokens = false;
+    bool stream = false, include_usage = false, timings_per_token = true, return_tokens = false, return_progress = false;
 
     std::mutex mu;
     std::condition_variable cv;
@@ -286,6 +294,8 @@ struct Job {
     chat::Delta pend;
     std::vector<int> pend_tok;
     Value pend_lp = Value::array();
+    Progress prog;
+    bool prog_new = false;
     bool started = false, done = false;
     int err_status = 0;
     std::string err_msg, finish;
@@ -458,6 +468,64 @@ struct Server {
         ++met.errors;
     }
 
+    // ---- the progress of a prompt ----------------------------------------------------------------------------------
+    // What the engine thread is reading, so that a thread of its own can look how far the cards are with it and tell
+    // the request's stream, while the engine thread waits for them.
+    struct Reading {
+        std::shared_ptr<Job> job;   // none: nothing is being read
+        int a = 0, b = 0;           // the tokens under way
+        double t0 = 0, ms0 = 0;     // since when, and the time the text before them took
+        int image = 0, images = 0;
+    };
+    Reading rd;
+    std::mutex rd_m;
+    std::condition_variable rd_cv;
+    static void tell(Job& j, const Progress& p) {
+        if (!j.return_progress || !j.stream) return;
+        {
+            std::lock_guard<std::mutex> lk(j.mu);
+            j.prog = p;
+            j.prog_new = true;
+        }
+        j.cv.notify_all();
+    }
+    void reading(const std::shared_ptr<Job>& j, int a, int b, int image, int images) {
+        if (!j->return_progress || !j->stream) return;
+        e->prefill_done.store(0, std::memory_order_relaxed);
+        e->meter.clear();
+        if (vision) vision->meter.clear();
+        {
+            std::lock_guard<std::mutex> lk(rd_m);
+            rd = Reading{j, a, b, now_ms(), j->s.prefill_ms, image, images};
+        }
+        rd_cv.notify_all();
+        tell(*j, Progress{a, j->s.prefill_ms, image, images, 0});
+    }
+    void read_done(const std::shared_ptr<Job>& j, int at, int image, int images) {
+        {
+            std::lock_guard<std::mutex> lk(rd_m);
+            if (!rd.job) return;
+            rd.job.reset();
+        }
+        tell(*j, Progress{at, j->s.prefill_ms, image, images, 1});
+    }
+    void progress_loop() {
+        std::unique_lock<std::mutex> lk(rd_m);
+        while (!g_stop) {
+            if (!rd.job) { rd_cv.wait_for(lk, std::chrono::milliseconds(500)); continue; }
+            rd_cv.wait_for(lk, std::chrono::milliseconds(70));   // a new piece begins its own wait
+            if (!rd.job || now_ms() - rd.t0 < 60) continue;
+            Progress p{rd.a, rd.ms0, rd.image, rd.images, 0};
+            if (rd.image) p.image_part = vision ? vision->meter.part() : 0;
+            else {
+                const int n = rd.b - rd.a;
+                p.at += std::min(n, std::max(e->prefill_done.load(std::memory_order_relaxed), (int) (n * e->meter.part())));
+                p.ms += now_ms() - rd.t0;
+            }
+            tell(*rd.job, p);
+        }
+    }
+
     const char* prefill(const std::vector<int>& T, int a, int b, bool want) {
         std::vector<int> part(T.begin() + a, T.begin() + b);
         if (lp && e->pos == a && (int) part.size() >= 2) {
@@ -517,8 +585,7 @@ struct Server {
         bool snap_end = false;          // the prompt's end is saved once the first token is out
         double snap_ms = 0, cu0 = 0;
         long long pk0 = 0, cp0 = 0;
-        double ring[32] = {};           // when the last tokens came
-        int ring_n = 0;
+        std::deque<double> recent;      // when the tokens of the last seconds came
         Value lp_cur;
         long long used = 0;
     };
@@ -660,7 +727,7 @@ struct Server {
         if (st.pos == n && st.sn) sl.logits = st.sn->logits;
         sl.pic = 0;
         sl.snap_ms = 0;
-        sl.ring_n = 0;
+        sl.recent.clear();
         sl.snap_end = false;
         const double t0 = now_ms();
         e->select(sl.id);
@@ -678,6 +745,7 @@ struct Server {
         s.cache_n = st.pos;
         s.prompt_n = n - st.pos;
         while (sl.pic < j.pics.size() && j.pics[sl.pic].p0 < st.pos) ++sl.pic;   // those are in the cache
+        tell(j, Progress{st.pos, 0, sl.pic < j.pics.size() ? (int) sl.pic + 1 : 0, (int) j.pics.size(), 0});
         show(sl);
     }
 
@@ -693,11 +761,13 @@ struct Server {
             Pic& pc = j.pics[sl.pic];
             int nx = 0, ny = 0;
             std::string err;
+            reading(sl.job, sl.at, sl.at, (int) sl.pic + 1, (int) j.pics.size());
             if (!vision || !vision->encode_file(pc.bytes.data(), pc.bytes.size(), nx, ny, err)) return drop(sl, 400, "picture " + std::to_string(sl.pic + 1) + ": " + (vision ? err : "no picture reader"));
             if (nx != pc.nx || ny != pc.ny) return drop(sl, 500, "picture reader: unexpected token grid");
             pc.emb.assign(vision->out_h, vision->out_h + (size_t) pc.n * e->h.E);
             e->spans.push_back({pc.p0, pc.n, nx, ny, pc.key, pc.emb.data()});
             ++sl.pic;
+            read_done(sl.job, sl.at, (int) sl.pic, (int) j.pics.size());
             std::lock_guard<std::mutex> lk(j.mu);
             ++s.pictures;
             s.picture_tokens += pc.n;
@@ -719,6 +789,7 @@ struct Server {
                 const int most = big ? std::max(8192, (8192 + a / 4) / 4096 * 4096) : 256;
                 if (b - a > most + (big ? lp->min_tokens : 0)) b = a + most;
             }
+            reading(sl.job, a, b, 0, (int) j.pics.size());
             const char* how = prefill(j.prompt, a, b, b == sl.n);
             sl.at = b;
             const double ms = now_ms() - t0;
@@ -729,6 +800,7 @@ struct Server {
                 s.cpu_items += e->cpu_b_experts - ci0;
                 if (s.path.find(how) == std::string::npos) s.path += (s.path.empty() ? "" : "+") + std::string(how);
             }
+            read_done(sl.job, b, 0, (int) j.pics.size());
             if (to_static && b == sp) snapshot(sl, false);
             sl.snap_end = true;
         }
@@ -783,16 +855,18 @@ struct Server {
         const bool stop_tok = tk == eos || tk == im_end || tk == eot;
         if (!stop_tok) j.parser.feed(tok.piece(tk));
         chat::Delta d = j.parser.take();
-        sl.ring[sl.ring_n % 32] = t;
-        ++sl.ring_n;
+        // the speed of the last two seconds: the tokens after the first moment of them (a round brings several at once)
+        sl.recent.push_back(t);
+        while (sl.recent.size() > 2 && t - sl.recent.front() > 2000) sl.recent.pop_front();
+        const double t_old = sl.recent.front();
+        int came = 0;
+        for (size_t i = sl.recent.size(); i-- > 0 && sl.recent[i] > t_old + 1;) ++came;
         {
             std::lock_guard<std::mutex> lk(j.mu);
             if (s.n_gen == 0) s.t_first = t;
             ++s.n_gen;
             s.t_last = t;
-            const int w = std::min(sl.ring_n, 32);
-            const double t_old = sl.ring[(sl.ring_n - w) % 32];
-            s.recent_tps = w > 1 && t > t_old ? (w - 1) * 1000.0 / (t - t_old) : 0;
+            s.recent_tps = came ? came * 1000.0 / (t - t_old) : 0;
             s.rounds = gs.rounds; s.drafted = gs.drafted; s.accepted = gs.accepted; s.ngram_rounds = gs.ngram_rounds;
             j.pend.append(std::move(d));
             j.pend_tok.push_back(tk);
@@ -827,7 +901,8 @@ struct Server {
         Stats& s = j.s;
         e->select(sl.id);
         if (sl.phase == 1) e->trim_spans(e->pos);   // ended while its prompt was read
-        j.parser.finish();
+        // cut off by its limit or stopped, not ended by the model: a call being written stays as far as it came
+        j.parser.finish(j.finish == "cancelled" || (j.finish.empty() && s.n_gen >= sl.n_max));
         chat::Delta d = j.parser.take();
         {
             std::lock_guard<std::mutex> lk(j.mu);
@@ -1041,6 +1116,7 @@ struct Server {
         j.include_usage = b["stream_options"]["include_usage"].truthy();
         if (b["timings_per_token"].is_bool()) j.timings_per_token = b["timings_per_token"].b;
         j.return_tokens = b["return_tokens"].truthy();
+        j.return_progress = b["return_progress"].truthy();
         if (b["cache_prompt"].is_bool()) j.cache_prompt = b["cache_prompt"].b;
         if (b["id_slot"].is_num()) {
             j.id_slot = (int) std::max(-1LL, b["id_slot"].integer());
@@ -1184,14 +1260,15 @@ struct Server {
         if (b["logprobs"].is_num()) j.logprobs = (int) std::max(0LL, std::min(20LL, b["logprobs"].integer()));
     }
 
-    Value timings(const Stats& s, bool final) const {
+    // final: the answer is over; first: the first piece of a stream (both have the numbers that do not change)
+    Value timings(const Stats& s, bool final, bool first = false) const {
         Value t = Value::object();
-        if (final || s.n_gen <= 1) {
-            t.set("cache_n", s.cache_n);
-            t.set("prompt_n", s.prompt_n);
-            t.set("prompt_ms", Value::fixed(s.prefill_ms, 3));
-            t.set("prompt_per_token_ms", Value::fixed(s.prompt_n ? s.prefill_ms / s.prompt_n : 0, 3));
-            t.set("prompt_per_second", Value::fixed(s.prompt_n && s.prefill_ms > 0 ? s.prompt_n * 1000.0 / s.prefill_ms : 0, 2));
+        t.set("cache_n", s.cache_n);
+        t.set("prompt_n", s.prompt_n);
+        t.set("prompt_ms", Value::fixed(s.prefill_ms, 3));
+        t.set("prompt_per_token_ms", Value::fixed(s.prompt_n ? s.prefill_ms / s.prompt_n : 0, 3));
+        t.set("prompt_per_second", Value::fixed(s.prompt_n && s.prefill_ms > 0 ? s.prompt_n * 1000.0 / s.prefill_ms : 0, 2));
+        if (final || first) {
             t.set("prompt_path", s.path);
             if (loop_T > 1) t.set("loop_passes", s.passes);
             if (s.pictures || vision) {
@@ -1255,20 +1332,50 @@ struct Server {
         return (int) j.tokens.size();
     }
 
-    Value tool_calls_json(const std::vector<chat::ToolCall>& calls, size_t base, bool stream) const {
+    static Value tool_calls_json(const std::vector<chat::ToolCall>& calls) {
         Value a = Value::array();
-        for (size_t i = 0; i < calls.size(); ++i) {
+        for (const auto& x : calls) {
             Value c = Value::object();
-            if (stream) c.set("index", (int) (base + i));
-            c.set("id", calls[i].id);
+            c.set("id", x.id);
             c.set("type", "function");
             Value f = Value::object();
-            f.set("name", calls[i].name);
-            f.set("arguments", calls[i].args);
+            f.set("name", x.name);
+            f.set("arguments", x.args);
             c.set("function", f);
             a.push(c);
         }
         return a;
+    }
+    // the parts of a stream's piece: the id and the name with a call's first part only
+    static Value tool_parts_json(const std::vector<chat::CallPart>& parts) {
+        Value a = Value::array();
+        for (const auto& x : parts) {
+            Value c = Value::object();
+            c.set("index", x.index);
+            Value f = Value::object();
+            if (!x.id.empty()) {
+                c.set("id", x.id);
+                c.set("type", "function");
+                f.set("name", x.name);
+            }
+            f.set("arguments", x.args);
+            c.set("function", f);
+            a.push(c);
+        }
+        return a;
+    }
+    static Value progress_json(const Progress& p, int total, int cached) {
+        Value o = Value::object();
+        o.set("total", total);
+        o.set("cache", cached);
+        o.set("processed", p.at);
+        o.set("time_ms", (long long) std::llround(p.ms));
+        if (p.images) {
+            o.set("images", p.images);
+            o.set("image", p.image);
+            o.set("image_part", Value::fixed(p.image ? p.image_part : 0, 3));
+        }
+        return o;
     }
 
     Value base_obj(const Job& j, const char* object) const {
@@ -1317,7 +1424,7 @@ struct Server {
                 msg.set("role", "assistant");
                 msg.set("content", j.calls.empty() || !j.content.empty() ? Value(j.content) : Value());
                 if (!j.reasoning.empty()) msg.set("reasoning_content", j.reasoning);
-                if (!j.calls.empty()) msg.set("tool_calls", tool_calls_json(j.calls, 0, false));
+                if (!j.calls.empty()) msg.set("tool_calls", tool_calls_json(j.calls));
                 ch.set("message", msg);
             } else ch.set("text", j.content);
             if (j.logprobs >= 0) {
@@ -1335,16 +1442,20 @@ struct Server {
             return c.json(200, o, r.keep_alive);
         }
         // streaming: each wake sends what was released since the last one
-        bool begun = false, role_sent = false;
-        size_t n_calls = 0;
+        bool begun = false, role_sent = false, timed = false;
+        double t_sent = 0;
         for (;;) {
             chat::Delta d;
             std::vector<int> toks;
             Value lps;
-            bool done;
+            bool done, prog;
+            Progress pr;
             {
-                if (!wait(c, j, [&] { return j.done || !j.pend.empty() || !j.pend_tok.empty(); })) return false;
+                if (!wait(c, j, [&] { return j.done || j.prog_new || !j.pend.empty() || !j.pend_tok.empty(); })) return false;
                 std::lock_guard<std::mutex> lk(j.mu);
+                prog = j.prog_new;
+                j.prog_new = false;
+                pr = j.prog;
                 d = std::move(j.pend);
                 j.pend = chat::Delta{};
                 toks.swap(j.pend_tok);
@@ -1354,7 +1465,7 @@ struct Server {
                 if (j.err_status && !begun) return c.json(j.err_status == 499 ? 400 : j.err_status, error_body(j.err_status, j.err_msg), r.keep_alive);
             }
             if (!begun) { if (!c.sse_begin(r.keep_alive)) { j.cancel = true; return false; } begun = true; }
-            if (j.err_status) {   // after the stream began (not reached today: errors come before the first token)
+            if (j.err_status) {   // after the stream began (a picture that cannot be read, behind its progress)
                 c.sse(error_body(j.err_status, j.err_msg));
                 c.sse_end();
                 return r.keep_alive;
@@ -1362,13 +1473,16 @@ struct Server {
             Value o = base_obj(j, j.chat ? "chat.completion.chunk" : "text_completion");
             Value ch = Value::object();
             ch.set("index", 0);
-            const bool has = !d.empty() || (j.chat && !role_sent) || (j.return_tokens && !toks.empty()) || lps.size() > 0;
+            // tokens that say nothing yet (the start of a tag) are told by the numbers alone, now and then
+            const double t_now = now_ms();
+            const bool has = prog || !d.empty() || (j.chat && !role_sent) || (j.return_tokens && !toks.empty()) || lps.size() > 0 ||
+                             (j.timings_per_token && !toks.empty() && t_now - t_sent > 100);
             if (j.chat) {
                 Value delta = Value::object();
                 if (!role_sent) { delta.set("role", "assistant"); role_sent = true; }
                 if (!d.reasoning.empty()) delta.set("reasoning_content", d.reasoning);
                 if (!d.content.empty() || (delta.has("role") && d.reasoning.empty() && d.calls.empty())) delta.set("content", d.content);
-                if (!d.calls.empty()) { delta.set("tool_calls", tool_calls_json(d.calls, n_calls, true)); n_calls += d.calls.size(); }
+                if (!d.calls.empty()) delta.set("tool_calls", tool_parts_json(d.calls));
                 ch.set("delta", delta);
             } else ch.set("text", d.content);
             if (j.logprobs >= 0 && lps.size()) { Value lpv = Value::object(); lpv.set("content", lps); ch.set("logprobs", lpv); }
@@ -1385,7 +1499,9 @@ struct Server {
                 Value chs = Value::array();
                 chs.push(ch);
                 o.set("choices", chs);
-                if (j.timings_per_token) o.set("timings", timings(snap, false));
+                if (prog) o.set("prompt_progress", progress_json(pr, (int) j.prompt.size(), snap.cache_n));
+                if (j.timings_per_token && snap.n_gen > 0) { o.set("timings", timings(snap, false, !timed)); timed = true; }
+                t_sent = t_now;
                 if (j.return_tokens) { Value t = Value::array(); for (int x : toks) t.push(x); o.set("tokens", t); }
                 if (!c.sse(o)) { j.cancel = true; return false; }
             }

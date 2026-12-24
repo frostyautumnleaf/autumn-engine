@@ -1,0 +1,104 @@
+// The tool calls the output parser gives piece by piece, against the same text parsed whole (chat::parse_call): random
+// calls cut at random places.  g++ -std=c++17 -O2 -Isrc -o /path/tool_stream_test tests/tool_stream_test.cpp
+#include <cstdio>
+#include <random>
+#include "chat.h"
+using js::Value;
+
+static int fails = 0;
+static void check(bool ok, const std::string& what) { if (!ok) { ++fails; std::printf("FAIL %s\n", what.c_str()); } }
+
+struct Got { std::string content, reasoning; std::vector<chat::ToolCall> calls; int parts = 0; std::string longest; };
+static Got run(const std::string& text, const Value& tools, std::mt19937& rng, int most, bool cut) {
+    chat::OutParser p;
+    p.tools = true;
+    p.schema = &tools;
+    p.start();
+    Got g;
+    auto take = [&] {
+        chat::Delta d = p.take();
+        g.content += d.content;
+        for (auto& c : d.calls) {
+            ++g.parts;
+            if (!c.id.empty()) { check(c.index == (int) g.calls.size(), "a new call's index"); g.calls.push_back({c.id, c.name, ""}); }
+            check(c.index < (int) g.calls.size(), "a part of a call that has begun");
+            if (c.index < (int) g.calls.size()) g.calls[c.index].args += c.args;
+        }
+    };
+    for (size_t i = 0; i < text.size();) {
+        const size_t n = 1 + rng() % most;
+        p.feed(text.substr(i, n));
+        i += n;
+        take();
+    }
+    p.finish(cut);
+    take();
+    check(p.calls.size() == g.calls.size(), "as many calls as were sent");
+    for (size_t i = 0; i < std::min(p.calls.size(), g.calls.size()); ++i) check(p.calls[i].args == g.calls[i].args && p.calls[i].id == g.calls[i].id, "the parts are the whole");
+    return g;
+}
+
+int main() {
+    Value tools;
+    if (!js::parse(R"([{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{
+        "path":{"type":"string"},"text":{"type":"string"},"mode":{"type":"integer"},"ratio":{"type":"number"},"force":{"type":"boolean"},
+        "edits":{"type":"array"},"meta":{"type":"object"},"free":{}}}}}])", tools)) return 1;
+    std::mt19937 rng(1);
+    const std::vector<std::string> str = {"a", " b", "\n", "\n\n", "  x = \"q\"\\n", "\t", "é", "日本", "😀", "<", "</", "</p>", "<parameter", "</param", "{\"k\": [1, 2]}", "</functio", "\"", "\\",
+                                          "if a < b:\n    return", "</function> more", "123", "<tool_call"};
+    const std::vector<std::string> arr = {"[]", "[1, 2, 3]", "[{\"old\": \"a\\nb\", \"new\": \"c \\\"d\\\"\"}]", "[\n  {\"name\": \"x\", \"v\": [true, null]},\n  {\"y\": {\"z\": 1.5}}\n]"};
+    const std::vector<std::string> obj = {"{}", "{\"a\": 1}", "{\"a\": {\"b\": [\"}\", \"]\"]}}"};
+    int n = 0;
+    for (int trial = 0; trial < 20000; ++trial) {
+        std::string body = "\n<function=write_file>\n";
+        std::vector<std::string> keys = {"path", "text", "mode", "ratio", "force", "edits", "meta", "free", "unknown"};
+        std::shuffle(keys.begin(), keys.end(), rng);
+        const int nk = rng() % 6;
+        bool odd = false;
+        for (int i = 0; i < nk; ++i) {
+            std::string v;
+            if (keys[i] == "mode") v = rng() % 5 ? "42" : "many";
+            else if (keys[i] == "ratio") v = "0.25";
+            else if (keys[i] == "force") v = rng() % 2 ? "True" : "false";
+            else if (keys[i] == "edits") v = arr[rng() % arr.size()];
+            else if (keys[i] == "meta") v = obj[rng() % obj.size()];
+            else for (int k = rng() % 8; k > 0; --k) v += str[rng() % str.size()];
+            odd |= v.find("</function>") != std::string::npos;   // the whole parser takes the rest of such a call for text after it
+            body += "<parameter=" + keys[i] + ">\n" + v + "\n</parameter>\n";
+        }
+        body += "</function>\n";
+        chat::ToolCall whole;
+        check(chat::parse_call(body, tools, whole), "the whole parser reads it");
+        const std::string text = "Some words.\n\n<tool_call>" + body + "</tool_call>";
+        const Got g = run(text, tools, rng, 1 + rng() % 12, false);
+        check(g.content == "Some words.", "the words before it: " + g.content);
+        check(g.calls.size() == 1 && g.calls[0].name == "write_file", "one call");
+        if (g.calls.size() != 1) continue;
+        Value a, b;
+        check(js::parse(g.calls[0].args, a), "the arguments are JSON: " + g.calls[0].args);
+        js::parse(whole.args, b);
+        if (!odd) check(js::dump(a) == js::dump(b), "the same arguments:\n  " + js::dump(a) + "\n  " + js::dump(b));
+        ++n;
+    }
+    // a call goes out while it is written, one that is cut off stays open, two in one answer, the other form, no call
+    {
+        const std::string text = "<tool_call>\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=text>\n" + std::string(400, 'z');
+        Got g = run(text, tools, rng, 5, true);
+        check(g.calls.size() == 1 && g.parts > 50 && g.calls[0].args == "{\"path\":\"a.txt\",\"text\":\"" + std::string(400, 'z'), "cut off: " + std::to_string(g.parts) + " parts");
+        g = run(text, tools, rng, 5, false);
+        check(g.calls.size() == 1 && g.calls[0].args.size() > 420 && g.calls[0].args.substr(g.calls[0].args.size() - 3) == "z\"}", "ended by the model without its tags");
+        g = run("<tool_call>\n<function=write_file>\n<parameter=edits>\n[{\"a\": \"x\ny\"}, 5", tools, rng, 3, false);
+        check(g.calls.size() == 1 && g.calls[0].args == "{\"edits\":[{\"a\": \"x\\ny\"}, 5]}", "an array left open: " + (g.calls.empty() ? "" : g.calls[0].args));
+        const std::string one = "<tool_call>\n<function=write_file>\n<parameter=mode>\n1\n</parameter>\n</function>\n</tool_call>";
+        g = run(one + "\n" + one, tools, rng, 7, false);
+        check(g.calls.size() == 2 && g.calls[1].args == "{\"mode\":1}" && g.content.empty(), "two calls");
+        g = run("<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"mode\": 2}}\n</tool_call>", tools, rng, 7, false);
+        check(g.calls.size() == 1 && g.calls[0].name == "write_file" && g.calls[0].args == "{\"mode\":2}", "the JSON form");
+        g = run("<tool_call>\nnothing\n</tool_call> after", tools, rng, 7, false);
+        check(g.calls.empty() && g.content == "<tool_call>\nnothing\n</tool_call> after", "no call: " + g.content);
+        g = run("<tool_call>\n<function=noargs>\n</function>\n</tool_call>", tools, rng, 7, false);
+        check(g.calls.size() == 1 && g.calls[0].args == "{}", "no arguments");
+    }
+    std::printf("%d random calls, %s\n", n, fails ? (std::to_string(fails) + " FAILED").c_str() : "all ok");
+    return fails != 0;
+}

@@ -200,7 +200,7 @@ order (`--max-queue N`, default 64, then 503). The socket is open from the start
 
 | endpoint | what |
 |---|---|
-| `POST /v1/chat/completions` (`/chat/completions`) | the model's chat format (Qwen4 for Swift, Qwen3.8's own), pictures as `image_url` parts (next section), `tools` and `tool_choice` (`auto`, `none`, `required`, a named function), reasoning in `reasoning_content` (`reasoning_effort` / `chat_template_kwargs.enable_thinking`, `reasoning_format: none` leaves the `<think>` text in the content), `stop`, `logprobs` / `top_logprobs` (up to 20), `seed`, `temperature` / `top_p` / `top_k` / `min_p`, presence / frequency / repetition penalties, `logit_bias`, `max_tokens` / `max_completion_tokens`, `reasoning_budget_tokens` (also `thinking_token_budget`, `thinking_budget`, `thinking_budget_tokens`), `loop_passes` (with a Loop adapter) |
+| `POST /v1/chat/completions` (`/chat/completions`) | the model's chat format (Qwen4 for Swift, Qwen3.8's own), pictures as `image_url` parts (next section), `tools` and `tool_choice` (`auto`, `none`, `required`, a named function), reasoning in `reasoning_content` (`reasoning_effort` / `chat_template_kwargs.enable_thinking`, `reasoning_format: none` leaves the `<think>` text in the content), `stop`, `logprobs` / `top_logprobs` (up to 20), `seed`, `temperature` / `top_p` / `top_k` / `min_p`, presence / frequency / repetition penalties, `logit_bias`, `max_tokens` / `max_completion_tokens`, `reasoning_budget_tokens` (also `thinking_token_budget`, `thinking_budget`, `thinking_budget_tokens`), `loop_passes` (with a Loop adapter), `return_progress` (below) |
 | `POST /v1/completions` (`/completion`) | raw text or token ids, no chat format |
 | `GET /v1/models`, `/props`, `/health` | the model, its context, MTP, sampling defaults, snapshot size |
 | `GET /slots` | the chats: `id`, `is_processing`, `n_ctx`, `n_past` (tokens it holds), the prompt's progress, tokens written |
@@ -215,6 +215,21 @@ recommendation for the mode), `--seed N` (below), `--snapshots N` (4), `--rebala
 `--loop-adapter FILE` / `--loop-passes N` / `--loop-coda NAME` (next section), `--reasoning-budget N` (the default
 thinking budget, 0: none), `--lora FILE` / `--lora-scaled FILE SCALE` (LoRA adapters, below), `--kv-initial N` (the
 KV's first size, default 65,536: it grows with the sequence, below).
+
+**While an answer is on its way.** With `"stream": true`:
+
+- A tool call is sent as it is written: its first part has the `index`, the `id` and the function's `name`, every
+  further one more text of the `arguments` (JSON; the parts of a call put together are the whole). A call that the
+  token limit cuts off stays unfinished, and the answer's `finish_reason` is `length`.
+- With `"return_progress": true` the stream begins as soon as the prompt is taken up, and has a chunk about every
+  70 ms while it is read, as llama-server does: `prompt_progress` with `total`, `cache` (tokens kept from before),
+  `processed` (those included) and `time_ms` (reading text, without the pictures). For a prompt with pictures it also
+  has `images`, how many, `image`, the one being read (from 1; 0 once the text is), and `image_part`, 0 to 1. The cards
+  record an event after each layer and a thread of its own looks which have passed, so it costs the prompt nothing. An
+  error after this point comes as an `error` event in the stream, not as a status.
+- `timings` come with every chunk (`"timings_per_token": false`: only with the last): `prompt_n`, `cache_n`,
+  `prompt_per_second`, `predicted_n`, `predicted_per_second` (since the first token) and `recent_per_second` (the last
+  two seconds). Tokens that show nothing yet, like the start of a tag, still send the numbers ten times a second.
 
 **Seeds.** `--seed N` is the seed of every request that names none, and a request's own `"seed"` goes before it. The
 same seed gives the same answer to the same request. Where neither gives one, or the one given is negative, every
@@ -315,7 +330,9 @@ rows are 1.9x and 2.1x. Strata keeps every expert on the cards in a 4-bit pack (
 experts and has about a fifth of them in RAM, so prose that picks experts the cards lack pays for the CPU's share (next
 section). `tests/server_test.py` checks the server's answers against `run`'s, streaming against non-streaming, the
 cache and snapshots against fresh prompts, tool calls, stop strings, logprobs, errors and cancellation (a client that
-goes away stops its request).
+goes away stops its request). `tests/stream_test.py` checks what a client sees meanwhile (the progress, the speeds,
+tool calls in parts), and `tests/tool_stream_test.cpp` the reader of the tool calls alone, on random calls cut into
+random pieces.
 
 ## Pictures
 

@@ -490,15 +490,224 @@ inline bool parse_call(const std::string& body, const js::Value& tools, ToolCall
     return true;
 }
 
+// a part of a tool call as it is written: a call's first part has its id and name, every part more of the text of its
+// arguments (JSON; the parts of a call put together are the whole)
+struct CallPart { int index = 0; std::string id, name, args; };
+
 // what the parser released since the last take
 struct Delta {
     std::string reasoning, content;
-    std::vector<ToolCall> calls;
+    std::vector<CallPart> calls;
     bool empty() const { return reasoning.empty() && content.empty() && calls.empty(); }
     void append(Delta&& o) {
         reasoning += o.reasoning;
         content += o.content;
-        for (auto& c : o.calls) calls.push_back(std::move(c));
+        for (auto& c : o.calls) add(std::move(c));
+    }
+    void add(CallPart&& c) {
+        if (!calls.empty() && calls.back().index == c.index && c.id.empty()) calls.back().args += c.args;
+        else calls.push_back(std::move(c));
+    }
+};
+
+// how much of the end of s could be the start of one of the markers
+inline size_t partial_end(const std::string& s, const std::vector<std::string>& marks) {
+    size_t best = 0;
+    for (const auto& m : marks)
+        for (size_t k = std::min(m.size() - 1, s.size()); k > best; --k)
+            if (s.compare(s.size() - k, k, m, 0, k) == 0) { best = k; break; }
+    return best;
+}
+
+// JSON text of an array or object as the model writes it, passed on piece by piece: it ends where its brackets close
+// (what follows is dropped), and a line break or tab inside a string, which JSON does not allow as such, is escaped.
+struct JsonText {
+    std::string open;        // the closing brackets still owed
+    bool str = false, esc = false, done = false;
+    std::string put(const std::string& s) {
+        std::string r;
+        for (char c : s) {
+            if (done) break;
+            if (str) {
+                if ((unsigned char) c < 0x20) { std::string q = js::dump(js::Value(std::string(1, c))); r += q.substr(1, q.size() - 2); esc = false; continue; }
+                r += c;
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') str = false;
+                continue;
+            }
+            r += c;
+            if (c == '"') str = true;
+            else if (c == '{') open += '}';
+            else if (c == '[') open += ']';
+            else if ((c == '}' || c == ']') && !open.empty()) { open.pop_back(); done = open.empty(); }
+        }
+        return r;
+    }
+    std::string end() {   // what closes a text that stopped early
+        std::string r;
+        if (str) r = esc ? "\\\"" : "\"";
+        while (!open.empty()) { r += open.back(); open.pop_back(); }
+        str = esc = false;
+        done = true;
+        return r;
+    }
+};
+
+// The inside of a <tool_call> block, read as it is written: <function=NAME>, then <parameter=KEY>VALUE</parameter> for
+// each argument.  The name goes out as soon as it is whole, a string argument as its text comes (all but an end that
+// could be the start of a closing tag), an array or object as its JSON text comes; numbers, booleans and values of no
+// known type that look like JSON when they are whole.
+struct CallReader {
+    const js::Value* schema = nullptr;
+    std::vector<ToolCall>* calls = nullptr;   // the calls so far; the one being written is the last
+    Delta* out = nullptr;
+
+    bool begun() const { return n_ > 0; }     // a call of this block has gone out
+    void start() { st_ = 0; n_ = 0; buf_.clear(); }
+    void feed(const std::string& s) {
+        buf_ += s;
+        while (step(false)) {}
+    }
+    // the block is over (cut: the answer was cut off inside it, so nothing is made whole)
+    void end(bool cut) {
+        while (step(!cut)) {}
+        if (cut || st_ == 0) return;
+        if (st_ == 2) close_value(buf_);
+        close_call();
+    }
+
+private:
+    int st_ = 0;            // 0 before a call's name, 1 between its arguments, 2 inside a value
+    int n_ = 0, args_ = 0;
+    std::string buf_, key_, type_;
+    int kind_ = 0;          // the value: 0 not known yet, 1 a string that goes out as it comes, 2 JSON text likewise, 3 whole at its end
+    bool head_ = true;      // the line break after the opening tag is still to come
+    JsonText json_;
+
+    void put(const std::string& t) {
+        if (t.empty()) return;
+        calls->back().args += t;
+        CallPart p;
+        p.index = (int) calls->size() - 1;
+        p.args = t;
+        out->add(std::move(p));
+    }
+    void open_call(const std::string& name) {
+        ToolCall tc;
+        tc.id = rand_id("call_");
+        tc.name = name;
+        CallPart p;
+        p.index = (int) calls->size();
+        p.id = tc.id;
+        p.name = name;
+        calls->push_back(std::move(tc));
+        out->add(std::move(p));
+        ++n_;
+        args_ = 0;
+        put("{");
+    }
+    void close_call() { put("}"); st_ = 0; }
+    static std::string quoted(const std::string& t) { const std::string q = js::dump(js::Value(t)); return q.substr(1, q.size() - 2); }
+    void open_value(const std::string& key) {
+        key_ = key;
+        type_ = schema ? param_type(*schema, calls->back().name, key) : "";
+        kind_ = type_ == "string" ? 1 : type_ == "array" || type_ == "object" || type_.empty() ? 0 : 3;
+        head_ = true;
+        json_ = JsonText{};
+        put((args_++ ? "," : "") + js::dump(js::Value(key)) + ":" + (kind_ == 1 ? "\"" : ""));
+        st_ = 2;
+    }
+    // text of the value that is certain to be of it
+    void value(std::string t) {
+        if (t.empty()) return;
+        if (kind_ == 1) put(quoted(t));
+        else if (kind_ == 2) put(json_.put(t));
+    }
+    void close_value(std::string rest) {
+        if (head_ && !rest.empty() && rest[0] == '\n') rest.erase(0, 1);
+        if (!rest.empty() && rest.back() == '\n') rest.pop_back();
+        if (kind_ == 1) { value(rest); put("\""); }
+        else if (kind_ == 2) { value(rest); put(json_.end()); }
+        else put(js::dump(param_value(rest, type_)));
+        st_ = 1;
+    }
+    bool step(bool last) {
+        if (st_ == 0) {
+            const size_t f = buf_.find("<function=");
+            if (f == std::string::npos) return false;
+            const size_t g = buf_.find('>', f);
+            if (g == std::string::npos) return false;
+            const std::string name = trim(buf_.substr(f + 10, g - f - 10));
+            buf_.erase(0, g + 1);
+            if (name.empty()) return true;
+            open_call(name);
+            st_ = 1;
+            return true;
+        }
+        if (st_ == 1) {
+            const size_t a = buf_.find("<parameter="), b = buf_.find("</function>");
+            if (b != std::string::npos && (a == std::string::npos || b < a)) {
+                buf_.erase(0, b + 11);
+                close_call();
+                return true;
+            }
+            if (a == std::string::npos) return false;
+            const size_t q = buf_.find('>', a);
+            if (q == std::string::npos) return false;
+            const std::string key = trim(buf_.substr(a + 11, q - a - 11));
+            buf_.erase(0, q + 1);
+            open_value(key);
+            return true;
+        }
+        // inside a value: up to its closing tag, or the next one's opening, or the end of the call
+        if (head_ && !buf_.empty()) {
+            if (buf_[0] == '\n') buf_.erase(0, 1);
+            head_ = false;
+        }
+        if (kind_ == 0) {   // JSON or words: its first character says
+            size_t i = 0;
+            while (i < buf_.size() && is_ws((unsigned char) buf_[i])) ++i;
+            if (i < buf_.size() && buf_[i] != '<') {
+                const bool js = buf_[i] == (type_ == "object" ? '{' : '[') || (type_.empty() && buf_[i] == '{');
+                kind_ = type_.empty() ? (js ? 3 : 1) : js ? 2 : 3;
+                if (kind_ == 1) put("\"");
+                if (kind_ == 2) buf_.erase(0, i);
+            }
+        }
+        const size_t e = buf_.find("</parameter>"), nx = buf_.find("<parameter=");
+        size_t fe = buf_.find("</function>");
+        while (fe != std::string::npos) {   // the end of the call only when nothing but the block's end follows
+            size_t i = fe + 11;
+            while (i < buf_.size() && is_ws((unsigned char) buf_[i])) ++i;
+            if (i == buf_.size()) break;
+            fe = buf_.find("</function>", fe + 11);
+        }
+        const size_t at = std::min(e, nx);
+        if (at != std::string::npos) {
+            const std::string v = buf_.substr(0, at);
+            buf_.erase(0, at == e ? at + 12 : at);
+            close_value(v);
+            return true;
+        }
+        if (fe != std::string::npos) {
+            if (!last) { release(fe); return false; }
+            const std::string v = buf_.substr(0, fe);
+            buf_.erase(0, fe);
+            close_value(v);
+            return true;
+        }
+        release(buf_.size());
+        return false;
+    }
+    void release(size_t n) {
+        if (kind_ != 1 && kind_ != 2) return;
+        static const std::vector<std::string> marks = {"</parameter>", "\n</parameter>", "<parameter=", "\n<parameter=", "</function>", "\n</function>"};
+        std::string t = buf_.substr(0, n);
+        t.resize(t.size() - partial_end(t, marks));
+        if (n < buf_.size() && !t.empty() && t.back() == '\n') t.pop_back();
+        value(t);
+        buf_.erase(0, t.size());
     }
 };
 
@@ -526,25 +735,27 @@ struct OutParser {
         pend_.erase(0, ok);
         process(text);
     }
-    void finish() {
+    // cut: the answer ran into its limit or was stopped, so a call that is being written stays unfinished
+    void finish(bool cut = false) {
         if (!stopped && !pend_.empty()) { process(pend_); }   // a cut character, as it is
         pend_.clear();
         if (stopped) return;
         if (mode_ == 0) put_reasoning(buf_, true);
         else if (mode_ == 1) put_content(buf_, true);
         else {
-            ToolCall tc;
-            if (parse_call(buf_, schema ? *schema : js::Value(), tc)) push_call(std::move(tc));
-            else put_content("<tool_call>" + buf_, true);
+            call_.feed(buf_.substr(fed_));
+            end_call(cut);
         }
         buf_.clear();
     }
     Delta take() { Delta d = std::move(out); out = Delta{}; return d; }
-    void start() { mode_ = reasoning ? 0 : 1; }
+    void start() { mode_ = reasoning ? 0 : 1; call_.schema = schema; call_.calls = &calls; call_.out = &out; }
 
 private:
     std::string pend_, buf_, hold_r_, hold_c_;
     int mode_ = 1;            // 0 reasoning, 1 content, 2 inside a tool call
+    CallReader call_;
+    size_t fed_ = 0;          // how much of buf_ (the block so far) the reader has
     bool started_r_ = false, started_c_ = false;
 
     static size_t complete_utf8(const std::string& s) {
@@ -561,14 +772,6 @@ private:
             ++back;
         }
         return n;
-    }
-    // how much of the end of s could be the start of one of the markers
-    static size_t partial(const std::string& s, const std::vector<std::string>& marks) {
-        size_t best = 0;
-        for (const auto& m : marks)
-            for (size_t k = std::min(m.size() - 1, s.size()); k > best; --k)
-                if (s.compare(s.size() - k, k, m, 0, k) == 0) { best = k; break; }
-        return best;
     }
     void put(std::string s, bool final, bool& started, std::string& hold, std::string& delta, std::string& full) {
         if (!trim_text) { delta += s; full += s; return; }
@@ -594,9 +797,17 @@ private:
     }
     void put_reasoning(const std::string& s, bool final) { put(s, final, started_r_, hold_r_, out.reasoning, full_reasoning); }
     void put_content(const std::string& s, bool final) { put(s, final, started_c_, hold_c_, out.content, full_content); }
-    void push_call(ToolCall&& tc) {
-        calls.push_back(tc);
-        out.calls.push_back(std::move(tc));
+    // the block in buf_ is over
+    void end_call(bool cut) {
+        call_.end(cut);
+        if (call_.begun()) return;
+        ToolCall tc;   // not in the tags' form: {"name": .., "arguments": {..}}, or no call at all
+        if (!parse_call(buf_, schema ? *schema : js::Value(), tc)) { put_content("<tool_call>" + buf_ + (cut ? "" : "</tool_call>"), cut); return; }
+        CallPart p;
+        p.index = (int) calls.size();
+        p.id = tc.id; p.name = tc.name; p.args = tc.args;
+        calls.push_back(std::move(tc));
+        out.add(std::move(p));
     }
     void process(std::string text) {
         while (!text.empty() && !stopped) {
@@ -611,7 +822,7 @@ private:
                     mode_ = 1;
                     continue;
                 }
-                const size_t h = partial(buf_, {"</think>"});
+                const size_t h = partial_end(buf_, {"</think>"});
                 put_reasoning(buf_.substr(0, buf_.size() - h), false);
                 buf_.erase(0, buf_.size() - h);
             } else if (mode_ == 1) {
@@ -634,20 +845,23 @@ private:
                     text = buf_.substr(tf + 11);
                     buf_.clear();
                     mode_ = 2;
+                    call_.start();
+                    fed_ = 0;
                     continue;
                 }
                 std::vector<std::string> marks = stops;
                 if (tools) marks.push_back("<tool_call>");
-                const size_t h = marks.empty() ? 0 : partial(buf_, marks);
+                const size_t h = marks.empty() ? 0 : partial_end(buf_, marks);
                 put_content(buf_.substr(0, buf_.size() - h), false);
                 buf_.erase(0, buf_.size() - h);
             } else {
-                const size_t f = buf_.find("</tool_call>");
+                const size_t f = buf_.find("</tool_call>", fed_ > 11 ? fed_ - 11 : 0);
+                const size_t n = f != std::string::npos ? f : buf_.size() - partial_end(buf_, {"</tool_call>"});
+                if (n > fed_) { call_.feed(buf_.substr(fed_, n - fed_)); fed_ = n; }
                 if (f == std::string::npos) return;
-                ToolCall tc;
-                if (parse_call(buf_.substr(0, f), schema ? *schema : js::Value(), tc)) push_call(std::move(tc));
-                else put_content("<tool_call>" + buf_.substr(0, f + 12), false);
                 text = buf_.substr(f + 12);
+                buf_.resize(f);
+                end_call(false);
                 buf_.clear();
                 mode_ = 1;
                 started_c_ = started_c_ && calls.empty();   // whitespace between calls is dropped

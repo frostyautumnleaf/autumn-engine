@@ -2745,6 +2745,7 @@ static int serve(const Model& m, int argc, char** argv) {
     if (!S.open_listener()) return 1;
     std::fprintf(stderr, "listening on http://%s:%d (loading %s)\n", S.host.c_str(), S.port, alias.c_str());
     std::thread acc([&] { S.accept_loop(); });
+    std::thread tell([&] { S.progress_loop(); });
     // the reader first: its buffers come off the card before the engine sizes its caches to what is left
     std::unique_ptr<vis::Tower> tower;
     if (!mmproj.empty() && mmproj != "off") {
