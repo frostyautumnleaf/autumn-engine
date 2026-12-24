@@ -216,6 +216,29 @@ recommendation for the mode), `--seed N` (below), `--snapshots N` (4), `--rebala
 thinking budget, 0: none), `--lora FILE` / `--lora-scaled FILE SCALE` (LoRA adapters, below), `--kv-initial N` (the
 KV's first size, default 65,536: it grows with the sequence, below).
 
+**A chat template of your own.** `--chat-template TEXT` or `--chat-template-file FILE` (serve, run and `chat-template`;
+the last one given counts) puts a Jinja template in place of the model's. Without it the engine uses its own written-out
+form of the model's template, which makes the same prompts faster. `src/jinja.h` runs templates by Jinja2's rules with
+the settings Hugging Face renders chat templates with (`trim_blocks`, `lstrip_blocks`, loop controls, `generation`,
+`tojson`, `raise_exception`, `strftime_now`); there are no includes and no inheritance.
+
+- A template that cannot be read stops the start and names the line; one that refuses a request (`raise_exception`)
+  answers it with status 400 and its own words.
+- It gets `messages`, `tools`, `add_generation_prompt`, `bos_token`, `eos_token`, everything in the request's
+  `chat_template_kwargs`, and `enable_thinking` and `reasoning_effort` when the request or `--effort` say something
+  (`thinking` too, when the template has that name). A call's `arguments` are given as an object, or as text to a
+  template that wants text; system messages of the role `developer` as `system`, unless it knows them.
+- Control tokens count only in the template's own words. A message that contains `<|im_start|>` stays text.
+- Thinking, tool calls (in `<tool_call>` tags, as `<function=...>` or JSON) and `tool_choice` are read off what the
+  template writes. A picture's part becomes the model's picture tokens, also with a template that knows only text.
+- What it writes the same way in front of every first question (the system message, the tools) is kept in the prompt
+  cache, as with the model's own.
+
+`autumn-engine chat-template MODEL.gguf REQUEST.json [--tokens] [--chat-template-file FILE]` prints the prompt of a
+request without loading the weights. `tests/template_test.py` compares the model's own template, given as a file, with
+the written-out form token for token, and other templates with the real Jinja2; `tests/jinja_test.py` does so for the
+language itself.
+
 **While an answer is on its way.** With `"stream": true`:
 
 - A tool call is sent as it is written: its first part has the `index`, the `id` and the function's `name`, every

@@ -2247,6 +2247,33 @@ static std::string read_file(const std::string& p) {
     return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
 
+// a chat template of the user's own: --chat-template TEXT, --chat-template-file FILE (the last one given counts)
+struct TemplateArg {
+    std::string text, from;
+    template <class Next> bool read(const std::string& a, Next&& next) {
+        if (a != "--chat-template" && a != "--chat-template-file") return false;
+        const std::string v = next();
+        from = a;
+        if (a == "--chat-template") { text = v; return true; }
+        from += " " + v;
+        std::ifstream f(v, std::ios::binary);
+        struct stat st;
+        if (!f || stat(v.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) { std::fprintf(stderr, "%s: there is no such file, or it cannot be read\n", from.c_str()); std::exit(2); }
+        text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        return true;
+    }
+    // false (and the reason on stderr) when it is no template that can be read
+    bool apply(srv::Server& S) const {
+        if (from.empty()) return true;
+        try { S.set_template(text, from); }
+        catch (const chat::Error& ex) { std::fprintf(stderr, "%s\n", ex.what()); return false; }
+        const chat::Custom& c = *S.custom;
+        if (!c.trouble.empty()) std::fprintf(stderr, "%s: warning: it does not write a simple question into a prompt: %s\n", from.c_str(), c.trouble.c_str());
+        else if (!c.uses_tools()) std::fprintf(stderr, "%s: it has no tools: the model will not hear of a request's\n", from.c_str());
+        return true;
+    }
+};
+
 // `run`: generate from a prompt (chat-wrapped unless --raw).  Options:
 //   -p TEXT | -f FILE   the prompt          --raw            use it as is (no chat template)
 //   -n N                tokens to generate  --effort E       off|low|high|xhigh (chat only; default off)
@@ -2255,6 +2282,7 @@ static std::string read_file(const std::string& p) {
 //   --profile FILE      a Strata expert profile (STRP) to place the experts by, when the engine has none of its own
 //   --ids "1 2 3"       the prompt as token ids     --force "4 5"   feed these tokens as the continuation (no sampling)
 //   --dump FILE         the top 8 tokens and probabilities of each step, as JSON lines
+//   --chat-template TEXT | --chat-template-file FILE   a Jinja chat template in place of the model's own
 // "0,1,2" -> {0, 1, 2}
 static std::vector<int> parse_cards(const std::string& s) {
     std::vector<int> v;
@@ -2365,6 +2393,7 @@ static int run(const Model& m, int argc, char** argv) {
     std::string mtp_path, loop_path, loop_coda = "universal";
     int loop_passes = 2, kv_initial = 0;
     std::vector<eng::Lora::Spec> lora_specs;
+    TemplateArg own_template;
     double oracle_err = 0.0;
     std::vector<int> given_ids, forced, oracle;
     eng::Sampler smp;
@@ -2378,6 +2407,7 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "-n") n_gen = std::atoi(next().c_str());
         else if (a == "-c") ctx = std::atoi(next().c_str());
         else if (a == "--effort") effort = next();
+        else if (own_template.read(a, next)) {}
         else if (a == "--temp") smp.temp = (float) std::atof(next().c_str());
         else if (a == "--top-k") smp.top_k = std::atoi(next().c_str());
         else if (a == "--top-p") smp.top_p = (float) std::atof(next().c_str());
@@ -2418,7 +2448,21 @@ static int run(const Model& m, int argc, char** argv) {
                "<|im_end|>\n<|im_start|>assistant\n<think>" + (effort == "off" ? "</think>" : "");
     else if (!raw)
         text = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n" + (effort == "off" ? "<think>\n\n</think>\n\n" : "<think>\n");
-    std::vector<int> ids = given_ids.empty() ? tok.encode(text) : given_ids;
+    std::vector<int> ids = given_ids;
+    if (ids.empty() && !raw && !own_template.from.empty()) {
+        srv::Server S(m, tok);
+        if (!own_template.apply(S)) return 2;
+        js::Value b = js::Value::object(), u = js::Value::object(), l = js::Value::array();
+        u.set("role", "user");
+        u.set("content", prompt);
+        l.push(u);
+        b.set("messages", l);
+        b.set("reasoning_effort", effort);
+        srv::Job j;
+        try { (void) S.build_chat(b, j); }
+        catch (const chat::Error& ex) { std::fprintf(stderr, "%s\n", ex.what()); return 2; }
+        ids = j.prompt;
+    } else if (ids.empty()) ids = tok.encode(text);
     if (!forced.empty()) n_gen = (int) forced.size();
     FILE* dump = dump_path.empty() ? nullptr : std::fopen(dump_path.c_str(), "w");
     if (ids.empty()) { std::fprintf(stderr, "empty prompt\n"); return 2; }
@@ -2651,6 +2695,7 @@ static int run(const Model& m, int argc, char** argv) {
 //   unset: Qwen's 0.6/0.95/20 when thinking, 0.7/0.8/20 otherwise)  --snapshots N (4)  --max-queue N (64)  --profile FILE
 //   --rebalance N: move experts an answer picks from the CPU to the cards every N tokens of it (64; 0: only between
 //   requests)  --no-rebalance: never (the placement stays as the routing profile made it at the start)
+//   --chat-template TEXT | --chat-template-file FILE: a Jinja chat template in place of the model's own
 static void on_signal(int) {
     if (srv::g_stop) _exit(130);
     srv::g_stop = true;
@@ -2663,6 +2708,7 @@ static int serve(const Model& m, int argc, char** argv) {
     std::string mtp_opt = "auto", alias, strata_profile, mmproj, loop_path, loop_coda = "universal";
     int loop_passes = 2;
     std::vector<eng::Lora::Spec> lora_specs;
+    TemplateArg own_template;
     int kv_initial = 65536;   // the KV's positions to start with; it grows with the sequence up to -c (0: all of -c at once)
     std::vector<int> vcards;   // the reader's cards: all by default
     int vmin = 1024, vmax = 4096;
@@ -2684,7 +2730,8 @@ static int serve(const Model& m, int argc, char** argv) {
         else if (a == "--ngram") S.ngram = std::max(0, std::min(MT_MAX - 1, std::atoi(next().c_str())));
         else if (a == "--alias") alias = next();
         else if (a == "--api-key") S.api_key = next();
-        else if (a == "--effort") S.effort = next();
+        else if (a == "--effort") { S.effort = next(); S.effort_given = true; }
+        else if (own_template.read(a, next)) {}
         else if (a == "--temp") S.d_temp = (float) std::atof(next().c_str());
         else if (a == "--top-p") S.d_top_p = (float) std::atof(next().c_str());
         else if (a == "--top-k") S.d_top_k = std::atoi(next().c_str());
@@ -2737,7 +2784,8 @@ static int serve(const Model& m, int argc, char** argv) {
         alias = b;
     }
     S.model_name = alias;
-    try { (void) chat::resolve_effort(S.fmt, S.effort, -1, "high"); }
+    if (!own_template.apply(S)) return 2;
+    try { if (!S.custom) (void) chat::resolve_effort(S.fmt, S.effort, -1, "high"); }
     catch (const chat::Error& ex) { std::fprintf(stderr, "--effort: %s\n", ex.what()); return 2; }
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
@@ -2821,7 +2869,7 @@ static int serve(const Model& m, int argc, char** argv) {
     if (S.parallel > 1)
         std::fprintf(stderr, "%d chats at the same time, each with a context of %d and a KV of %d positions to start with\n", S.parallel, ctx, e.kv_ctx);
     std::fprintf(stderr, "ready: %s, context %d, MTP %s, Loop %s, chat format %s, %d prompt-cache snapshots of %.1f MiB, pictures %s\n", alias.c_str(), ctx,
-                 S.mtp_desc.c_str(), S.loop_desc.c_str(), S.fmt == chat::Fmt::Qwen4 ? "Qwen4" : "Qwen3.5/3.8", S.n_snap, S.snaps->total() / 1048576.0,
+                 S.mtp_desc.c_str(), S.loop_desc.c_str(), S.custom ? "your own" : S.fmt == chat::Fmt::Qwen4 ? "Qwen4" : "Qwen3.5/3.8", S.n_snap, S.snaps->total() / 1048576.0,
                  tower ? (S.vision_desc + " on " + std::to_string(tower->parts.size()) + " card" + (tower->parts.size() > 1 ? "s" : "") + ", " + std::to_string(vmin) + "-" +
                           std::to_string(vmax) + " tokens").c_str() : "off");
     S.worker();
@@ -3010,9 +3058,21 @@ int main(int argc, char** argv) {
     if (cmd == "run") return run(m, argc, argv);
     if (cmd == "serve") return serve(m, argc, argv);
     if (cmd == "chat-template") {   // the prompt a chat request (a JSON file) becomes, without loading the weights
-        if (argc < 4) { std::fprintf(stderr, "usage: autumn-engine chat-template <model.gguf> request.json [--tokens]\n"); return 2; }
+        if (argc < 4) { std::fprintf(stderr, "usage: autumn-engine chat-template <model.gguf> request.json [--tokens] [--chat-template TEXT | --chat-template-file FILE]\n"); return 2; }
         Tokenizer tok(m);
         srv::Server S(m, tok);
+        TemplateArg own_template;
+        bool show_tokens = false;
+        for (int i = 4; i < argc; ++i) {
+            const std::string a = argv[i];
+            auto next = [&]() -> std::string {
+                if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); }
+                return argv[++i];
+            };
+            if (a == "--tokens") show_tokens = true;
+            else if (!own_template.read(a, next)) { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
+        }
+        if (!own_template.apply(S)) return 2;
         js::Value b;
         std::string err;
         if (!js::parse(read_file(argv[3]), b, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
@@ -3020,7 +3080,7 @@ int main(int argc, char** argv) {
         try {
             const std::string text = S.build_chat(b, j);
             std::fwrite(text.data(), 1, text.size(), stdout);
-            if (argc > 4 && std::string(argv[4]) == "--tokens") {
+            if (show_tokens) {
                 std::printf("\n---- %zu tokens, static part %zu\n", j.prompt.size(), j.static_tokens);
                 for (int id : j.prompt) std::printf("%d ", id);
                 std::printf("\n");

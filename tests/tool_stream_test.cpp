@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <random>
 #include "chat.h"
+#include <tuple>
 using js::Value;
 
 static int fails = 0;
@@ -39,6 +40,31 @@ static Got run(const std::string& text, const Value& tools, std::mt19937& rng, i
 }
 
 int main() {
+    // JSON calls, one of them not closed; and text that is no call
+    for (const auto& [text, want] : std::vector<std::pair<std::string, size_t>>{
+             {"<tool_call>\n{\"name\": \"a\", \"arguments\": {\"x\": \"<tool_call>\"}}\n</tool_call>", 1},
+             {"<tool_call>\n{\"name\": \"a\", \"arguments\": {}}\n<tool_call>\n{\"name\": \"b\", \"arguments\": {\"y\": 2}}\n</tool_call>", 2},
+             {"<tool_call>\nnot a call\n<tool_call>\n{\"name\": \"b\", \"arguments\": {}}\n</tool_call>", 0}}) {
+        chat::OutParser p;
+        p.tools = true;
+        p.start();
+        std::string shown;
+        for (const char c : text) { p.feed(std::string(1, c)); shown += p.take().content; }
+        p.finish();
+        shown += p.take().content;
+        if (p.calls.size() != want || (want == 0) != (shown == text)) { std::printf("FAIL JSON calls: %zu of %zu, shown %s\n", p.calls.size(), want, shown.c_str()); return 1; }
+    }
+    // a template that leaves <think> to the model
+    for (const auto& [text, think, say] : std::vector<std::tuple<std::string, std::string, std::string>>{
+             {"\n<think>\nwhy\n</think>\n\nbecause <think>", "why", "because <think>"}, {"<thin air", "", "<thin air"}, {"plain", "", "plain"}}) {
+        chat::OutParser p;
+        p.may_think = true;
+        p.start();
+        for (const char c : text) p.feed(std::string(1, c));
+        p.finish();
+        if (p.full_reasoning != think || p.full_content != say) { std::printf("FAIL a <think> of the model's: %s | %s\n", p.full_reasoning.c_str(), p.full_content.c_str()); return 1; }
+    }
+
     Value tools;
     if (!js::parse(R"([{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{
         "path":{"type":"string"},"text":{"type":"string"},"mode":{"type":"integer"},"ratio":{"type":"number"},"force":{"type":"boolean"},

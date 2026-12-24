@@ -44,6 +44,7 @@ struct Prompt {
     std::vector<std::pair<size_t, size_t>> tmpl;
     size_t static_end = 0;
     int images = 0;
+    bool every_control = false;   // a template of the user's own: any control token of the tokenizer counts in its words
     std::vector<std::string> image_urls;   // the pictures' URLs, in the order of their placeholders
     // a picture's place while the messages are written (message text is data; this is made template text after)
     static constexpr const char* PIC = "\x1b\x1b<|ae-picture|>\x1b\x1b";
@@ -125,6 +126,15 @@ private:
             r1 = std::min(r1, e);
             if (r0 >= r1) continue;
             size_t p = r0;
+            if (every_control) {
+                ae::Tokenizer::Special f;
+                while (p < r1 && tk.next_special(text, p, r1, f)) {
+                    tk.encode_plain(text.substr(from, f.at - from), out);
+                    out.push_back(f.id);
+                    from = p = f.at + f.len;
+                }
+                continue;
+            }
             const std::string_view range(text.data(), r1);   // searches stay inside the template's range
             while (p < r1) {
                 size_t best = std::string::npos, blen = 0;
@@ -716,6 +726,7 @@ private:
 // template trims them when the turn comes back.
 struct OutParser {
     bool reasoning = false;    // the prompt ended inside <think>
+    bool may_think = false;    // the model may open <think> itself, as the first thing it writes
     bool tools = false;        // parse <tool_call> blocks
     bool trim_text = true;     // chat: trim reasoning and content; completions: the text as it is
     const js::Value* schema = nullptr;
@@ -801,13 +812,29 @@ private:
     void end_call(bool cut) {
         call_.end(cut);
         if (call_.begun()) return;
-        ToolCall tc;   // not in the tags' form: {"name": .., "arguments": {..}}, or no call at all
-        if (!parse_call(buf_, schema ? *schema : js::Value(), tc)) { put_content("<tool_call>" + buf_ + (cut ? "" : "</tool_call>"), cut); return; }
-        CallPart p;
-        p.index = (int) calls.size();
-        p.id = tc.id; p.name = tc.name; p.args = tc.args;
-        calls.push_back(std::move(tc));
-        out.add(std::move(p));
+        // not in the tags' form: {"name": .., "arguments": {..}}, or several of them with the </tool_call> between two
+        // forgotten, or no call at all
+        std::vector<ToolCall> got(1);
+        const js::Value sch = schema ? *schema : js::Value();
+        if (!parse_call(buf_, sch, got[0])) {
+            static const std::string open = "<tool_call>";
+            got.clear();
+            for (size_t a = 0; a <= buf_.size();) {
+                const size_t b = std::min(buf_.find(open, a), buf_.size());
+                got.emplace_back();
+                if (b == buf_.size() && a == 0) { got.clear(); break; }
+                if (!parse_call(buf_.substr(a, b - a), sch, got.back())) { got.clear(); break; }
+                a = b == buf_.size() ? b + 1 : b + open.size();
+            }
+        }
+        if (got.empty()) { put_content("<tool_call>" + buf_ + (cut ? "" : "</tool_call>"), cut); return; }
+        for (ToolCall& tc : got) {
+            CallPart p;
+            p.index = (int) calls.size();
+            p.id = tc.id; p.name = tc.name; p.args = tc.args;
+            calls.push_back(std::move(tc));
+            out.add(std::move(p));
+        }
     }
     void process(std::string text) {
         while (!text.empty() && !stopped) {
@@ -826,6 +853,21 @@ private:
                 put_reasoning(buf_.substr(0, buf_.size() - h), false);
                 buf_.erase(0, buf_.size() - h);
             } else if (mode_ == 1) {
+                if (may_think) {
+                    size_t a = 0;
+                    while (a < buf_.size() && is_ws((unsigned char) buf_[a])) ++a;
+                    static const std::string open = "<think>";
+                    const size_t n = std::min(open.size(), buf_.size() - a);
+                    if (buf_.compare(a, n, open, 0, n) == 0) {
+                        if (n < open.size()) return;   // the rest of it may still come
+                        text = buf_.substr(a + n);
+                        buf_.clear();
+                        mode_ = 0;
+                        may_think = false;
+                        continue;
+                    }
+                    may_think = false;
+                }
                 size_t sf = std::string::npos;
                 for (const auto& s : stops) {
                     if (s.empty()) continue;

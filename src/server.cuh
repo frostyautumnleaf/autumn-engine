@@ -6,6 +6,7 @@
 // its own slot's or, for a beginning that chats share, another one's.
 #pragma once
 #include "chat.h"
+#include "template.h"
 #include "gen.cuh"
 
 #include <arpa/inet.h>
@@ -419,6 +420,8 @@ struct Server {
     std::string vision_desc;
     const ae::Tokenizer& tok;
     chat::Fmt fmt;
+    std::unique_ptr<chat::Custom> custom;   // --chat-template, --chat-template-file: in place of fmt's own
+    bool effort_given = false;              // --effort was
     std::string model_name, mtp_desc = "off", api_key, effort = "high", host = "127.0.0.1";
     int port = 8080, draft = 3, ngram = 3, max_queue = 64, n_snap = 4;
     // the Loop adapter's passes (loop_T, 0 without one): thinking turns run them, others the model alone (as Strata's
@@ -1195,55 +1198,97 @@ struct Server {
         const Value& tc = b["tool_choice"];
         if (tc.is_str() && tc.s == "none") tools = Value();
         const Value& kw = b["chat_template_kwargs"];
+        std::string fname;
+        const bool must = tool_choice(tc, tools, fname);
         std::string er = b["reasoning_effort"].str();
         if (er.empty()) er = kw["reasoning_effort"].str();
         if (er.empty() && b["reasoning"].is_obj()) er = b["reasoning"]["effort"].str();
         int et = -1;
         for (const Value* v : {&b["enable_thinking"], &kw["enable_thinking"], &b["think"]}) if (opt_bool(*v) >= 0) { et = opt_bool(*v); break; }
-        const bool preserve = kw["preserve_thinking"].is_bool() ? kw["preserve_thinking"].b : true;
-        const std::string eff = chat::resolve_effort(fmt, er, et, effort);
         const bool add_gen = !(b["add_generation_prompt"].is_bool() && !b["add_generation_prompt"].b);
-        chat::Prompt P = chat::render(fmt, b["messages"], tools, eff, preserve, add_gen);
+        chat::Prompt P;
+        bool thinking;                 // the answer begins with reasoning
+        std::string head, tail;        // a call that tool_choice asks for: in front of the function's name, and behind it
+        j.parser.reasoning = false;
+        if (custom) {
+            chat::Custom::Ask a;
+            a.messages = &b["messages"];
+            a.tools = tools;
+            a.kwargs = &kw;
+            a.effort = er.empty() && et < 0 && effort_given ? effort : er;
+            a.thinking = et;
+            a.add_gen = add_gen;
+            chat::Custom::Out o = custom->render(a);
+            P = std::move(o.p);
+            j.parser.reasoning = o.open;
+            j.parser.may_think = !o.open && !o.closed;
+            thinking = o.open || (j.parser.may_think && et != 0);
+            if (must && !custom->call.known) throw chat::Error("tool_choice: the chat template shows no tool call in <tool_call> tags that the server could begin");
+            head = (o.open ? custom->call.between : "") + custom->call.before;
+            tail = custom->call.after;
+        } else {
+            const bool preserve = kw["preserve_thinking"].is_bool() ? kw["preserve_thinking"].b : true;
+            const std::string eff = chat::resolve_effort(fmt, er, et, effort);
+            P = chat::render(fmt, b["messages"], tools, eff, preserve, add_gen);
+            j.parser.reasoning = thinking = eff != "off";
+            // the template's own text: Qwen4 writes a call right after </think>, Qwen3.8 after "</think>\n\n"
+            head = (fmt == chat::Fmt::Qwen38 && thinking ? "\n\n" : "") + std::string("<tool_call>\n<function=");
+            tail = ">\n";
+        }
         j.prompt = P.tokens(tok, &j.static_tokens);
         if (P.images > 0) add_pictures(P, j);
         j.tools = tools;
         j.parser.schema = &j.tools;
-        j.parser.reasoning = eff != "off";
         j.parser.tools = tools.is_arr() && !tools.a.empty();
         j.parser.trim_text = true;
-        if (b["reasoning_format"].str() == "none") { j.parser.reasoning = false; j.parser.trim_text = false; }
-        sampling(b, j, eff != "off");
+        const bool open = j.parser.reasoning;
+        if (b["reasoning_format"].str() == "none") { j.parser.reasoning = j.parser.may_think = false; j.parser.trim_text = false; }
+        sampling(b, j, thinking);
         if (b["logprobs"].truthy()) j.logprobs = (int) std::max(0LL, std::min(20LL, b["top_logprobs"].integer(0)));
-        // tool_choice "required" or a named function: the call's start is forced once the reasoning is over (the
-        // template's own text: Qwen4 writes a call right after </think>, Qwen3.8 after "</think>\n\n")
-        std::string fname;
+        if (must) {   // the call's start is forced once the reasoning is over
+            std::vector<std::string> choices;   // "required" with several tools: the name is the model's pick among them
+            if (!fname.empty()) head += fname + tail;
+            else for (const auto& nm : tool_names(tools)) choices.push_back(nm + tail);
+            chat::Prompt F;
+            F.t(head);
+            j.smp.pieces = &pieces;
+            j.smp.force(F.tokens(tok), open ? tok.id_of("</think>") : -1, std::move(choices));
+        }
+        return P.text;
+    }
+
+    static std::vector<std::string> tool_names(const Value& tools) {
+        std::vector<std::string> names;
+        for (const auto& t : tools.a) {
+            const Value& f = t["function"].is_obj() ? t["function"] : t;
+            if (!f["name"].str().empty()) names.push_back(f["name"].str());
+        }
+        return names;
+    }
+    // tool_choice "required" or a named function: true, and the function when it is certain which
+    static bool tool_choice(const Value& tc, const Value& tools, std::string& fname) {
         bool must = tc.is_str() && tc.s == "required";
         if (tc.is_obj()) {
             fname = tc["function"].is_obj() ? tc["function"]["name"].str() : tc["name"].str();
             if (fname.empty()) throw chat::Error("tool_choice: a function's name is missing");
             must = true;
         }
-        if (must) {
-            if (!j.parser.tools) throw chat::Error("tool_choice requires a tool, and the request defines none");
-            std::vector<std::string> names;
-            for (const auto& t : tools.a) {
-                const Value& f = t["function"].is_obj() ? t["function"] : t;
-                if (!f["name"].str().empty()) names.push_back(f["name"].str());
-            }
-            if (!fname.empty() && std::find(names.begin(), names.end(), fname) == names.end())
-                throw chat::Error("tool_choice names \"" + fname + "\", which is not among the tools");
-            if (fname.empty() && names.size() == 1) fname = names[0];
-            const bool thinking = eff != "off";
-            std::string ft = (fmt == chat::Fmt::Qwen38 && thinking ? "\n\n" : "") + std::string("<tool_call>\n<function=");
-            std::vector<std::string> choices;   // "required" with several tools: the name is the model's pick among them
-            if (!fname.empty()) ft += fname + ">\n";
-            else for (const auto& nm : names) choices.push_back(nm + ">\n");
-            chat::Prompt F;
-            F.t(ft);
-            j.smp.pieces = &pieces;
-            j.smp.force(F.tokens(tok), thinking ? tok.id_of("</think>") : -1, std::move(choices));
-        }
-        return P.text;
+        if (!must) return false;
+        if (!tools.is_arr() || tools.a.empty()) throw chat::Error("tool_choice requires a tool, and the request defines none");
+        const std::vector<std::string> names = tool_names(tools);
+        if (!fname.empty() && std::find(names.begin(), names.end(), fname) == names.end())
+            throw chat::Error("tool_choice names \"" + fname + "\", which is not among the tools");
+        if (fname.empty() && names.size() == 1) fname = names[0];
+        return true;
+    }
+
+    // a chat template of the user's own (throws chat::Error, with the line, when it cannot be read)
+    void set_template(const std::string& text, const std::string& from) {
+        if (text.find_first_not_of(" \t\r\n") == std::string::npos) throw chat::Error(from + " is empty");
+        if (text.find("{{") == std::string::npos && text.find("{%") == std::string::npos) throw chat::Error(from + " is not a Jinja template: it has no {{ }} and no {% %}");
+        const int bos = (int) m.i("tokenizer.ggml.bos_token_id", -1);
+        try { custom = std::make_unique<chat::Custom>(text, tok, bos >= 0 ? tok.piece(bos) : "", tok.eos >= 0 ? tok.piece(tok.eos) : ""); }
+        catch (const jinja::Error& e) { throw chat::Error(from + ": " + e.what()); }
     }
 
     void build_text(const Value& b, Job& j) {
@@ -1554,7 +1599,8 @@ struct Server {
         o.set("model", model_name);
         o.set("model_path", m.paths.empty() ? "" : m.paths[0]);
         o.set("arch", m.arch);
-        o.set("chat_format", fmt == chat::Fmt::Qwen4 ? "qwen4" : "qwen3.5/3.8");
+        o.set("chat_format", custom ? "custom" : fmt == chat::Fmt::Qwen4 ? "qwen4" : "qwen3.5/3.8");
+        o.set("chat_template", custom ? custom->source() : m.s("tokenizer.chat_template"));
         o.set("n_ctx", e ? e->ctx_max : 0);   // of each chat
         o.set("total_slots", parallel);
         o.set("default_reasoning_effort", effort);

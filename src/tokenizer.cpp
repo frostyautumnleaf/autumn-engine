@@ -152,6 +152,8 @@ Tokenizer::Tokenizer(const Model& m) {
     for (size_t i = 0; i < tokens_.size(); ++i)
         if (types_[i] == 3 || types_[i] == 4) specials_.push_back({tokens_[i], (int) i});
     std::sort(specials_.begin(), specials_.end(), [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    for (size_t i = 0; i < specials_.size(); ++i)
+        if (!specials_[i].first.empty()) special_by_[(unsigned char) specials_[i].first[0]].push_back((int) i);
     // GPT-2's bytes_to_unicode: printable bytes stand for themselves, the rest go to 256, 257, ...
     int extra = 0;
     for (int b = 0; b < 256; ++b) {
@@ -244,6 +246,18 @@ void Tokenizer::encode_plain(const std::string& text, std::vector<int>& out) con
         out.push_back(best_id);
         pos = best_at + best_len;
     }
+}
+
+bool Tokenizer::next_special(const std::string& text, size_t from, size_t to, Special& out) const {
+    to = std::min(to, text.size());
+    for (size_t p = from; p < to; ++p)
+        for (const int i : special_by_[(unsigned char) text[p]]) {
+            const auto& [s, id] = specials_[i];
+            if (p + s.size() > to || text.compare(p, s.size(), s) != 0) continue;
+            out = {p, s.size(), id};
+            return true;
+        }
+    return false;
 }
 
 std::vector<int> Tokenizer::encode_plain(const std::string& text) const {
