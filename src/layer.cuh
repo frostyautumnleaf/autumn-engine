@@ -20,6 +20,10 @@ struct Step {
     int rp[3];        // the rope position (t, h, w): the cell minus what pictures before it saved, or a picture token's
     int bp[3];        // the rope position of the first cell of the token's block of kpool (its pooled key's)
     int closed;       // 1: the sequence's first </think> is at or before this cell (the Loop's coda gate)
+    // which sequence (chat) the token belongs to: the engine keeps several, each with recurrent states of its own (index
+    // sq) and a part of every KV cache (from local cell kb on every card, its pooled keys from block pb)
+    int sq, kb, pb;
+    int r0, rn;       // the batch's rows of this sequence: rn rows from row r0 on, consecutive positions
 };
 // rope pair i turns by component i % 3 of the position (M-RoPE interleaved, sections 11/11/10: text has t = h = w)
 
@@ -144,6 +148,7 @@ __global__ void k_ple_gate(const float* key, const float* value, const float* re
 __global__ void k_ple_conv(const float* gated, const float* wc, const void* cw, int cw_f16, float* ring, int hist, float* res, int E,
                            int HC, int K, int dil, const Step* st, float eps) {
     const int s = blockIdx.x, HD = E * HC, t = st->pos;
+    ring += (size_t) st->sq * hist * HD;
     const float* g = gated + (size_t) s * E;
     float ss = 0.f;
     for (int i = threadIdx.x; i < E; i += blockDim.x) ss += g[i] * g[i];
@@ -171,6 +176,7 @@ __global__ void k_gdn_conv(const float* x, const float* cw, float* ring, float* 
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
     const int t = st->pos, H = K - 1;
+    ring += (size_t) st->sq * H * ch;
     float acc = 0.f;
     for (int k = 0; k < K; ++k) {
         const int back = K - 1 - k;
@@ -187,8 +193,9 @@ __global__ void k_gdn_conv(const float* x, const float* cw, float* ring, float* 
 // sigmoid(z).
 __global__ void __launch_bounds__(256) k_gdn_step(const float* conv, const float* z, const float* beta_raw, const float* alpha_raw,
                                                   const float* dt_bias, const float* A, const float* norm_w, float* state, float* out,
-                                                  int nk, int nv, float eps) {
+                                                  int nk, int nv, float eps, const Step* st) {
     constexpr int D = 128;
+    state += (size_t) st->sq * nv * D * D;
     const int h = blockIdx.x, kh = h % nk;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     __shared__ __align__(16) float qs[D], ks[D];
@@ -273,7 +280,7 @@ __global__ void k_kv_write(const float* k, const float* v, __half* K, __half* V,
     st += t;
     const int b = st->pos / kpool;
     if (b % C != card) return;
-    const size_t slot = (size_t) (b / C) * kpool + st->pos % kpool;
+    const size_t slot = (size_t) st->kb + (size_t) (b / C) * kpool + st->pos % kpool;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         K[slot * n + i] = __float2half(k[i]);
         V[slot * n + i] = __float2half(v[i]);
@@ -288,6 +295,8 @@ __global__ void k_idx_pool(const float* ik, __half* raw, __half* pooled, const f
     constexpr int D = 128;
     __shared__ float y[D];
     const int t = threadIdx.x, pos = st->pos;
+    raw += (size_t) st->sq * kpool * D;
+    pooled += (size_t) st->pb * D;
     raw[(size_t) (pos % kpool) * D + t] = __float2half(ik[t]);
     if (pos % kpool != kpool - 1) return;
     float s = __half2float(raw[t]);
@@ -318,6 +327,7 @@ __global__ void k_idx_score(const float* q, int n_h, const __half* pooled, const
     score += t * ld_s;
     st += t;
     if (st->dense) return;
+    pooled += (size_t) st->pb * 128;
     __shared__ __align__(16) float qs[8 * 128];
     for (int i = threadIdx.x; i < n_h * 128; i += blockDim.x) qs[i] = q[i];
     __syncthreads();
@@ -403,16 +413,17 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* score, const S
     const int off = block_scan(mine, &tot);
     e = eq_before;
     int w = off * kpool;
+    const int kb = st->kb;
     for (int i = i0; i < i1; ++i) {
         const bool pick = bits[i] > prefix || (bits[i] == prefix && (unsigned) e++ < need);
         if (pick && i % C == card)
-            for (int r = 0; r < kpool; ++r) slots[w++] = (i / C) * kpool + r;
+            for (int r = 0; r < kpool; ++r) slots[w++] = kb + (i / C) * kpool + r;
     }
     if (threadIdx.x == 0) {
         int cnt = tot * kpool;
         const int pos = st->pos, ob = pos / kpool;
         if ((pos + 1) % kpool != 0 && ob % C == card)   // the open block: its positions up to this token
-            for (int r = 0; r <= pos % kpool; ++r) slots[cnt++] = (ob / C) * kpool + r;
+            for (int r = 0; r <= pos % kpool; ++r) slots[cnt++] = kb + (ob / C) * kpool + r;
         *n_slots = cnt;
     }
 }
@@ -450,7 +461,8 @@ __global__ void __launch_bounds__(256) attn_qsa_partial(const __half* __restrict
 #pragma unroll
         for (int k = 0; k < B; ++k) l |= ((j >> (B - 1 - k)) & 1) << (4 - k);
         return l; };
-    auto slot = [&](int t) { return dense ? t : slots[t]; };
+    const int kb = st->kb;
+    auto slot = [&](int t) { return dense ? kb + t : slots[t]; };
     float m_own = -1e30f, l_own = 0.f;
     float acc[HG][8];
 #pragma unroll
@@ -684,30 +696,43 @@ struct FfnInB {
     float x[1];
 };
 
+// The rows of a batch belong to one sequence (a prompt's) or to several (a verify step of chats that generate at the
+// same time): a run of rows from r0 on for each, st[r0].rn of them.  The kernels below that carry state walk the runs.
+
 // DeltaNet conv over a batch: one thread a channel walks the tokens (the ring holds the K-1 positions before the
 // batch, slot = position % (K-1)); x rows of ld_x, out rows of ch
-// ext != null (a verify batch): rows [the H positions before the batch | the batch's inputs], for a rollback
+// ext != null (a verify batch): for the run at r0, from row r0 * K on: [the H positions before the run | its inputs], for
+// a rollback
 __global__ void k_gdn_conv_b(const float* x, int ld_x, const float* cw, float* ring, float* out, int ch, int K, const Step* st, const int* nbp,
                              float* ext = nullptr) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
-    const int nb = *nbp, H = K - 1, p0 = st[0].pos;
-    if (ext) {
-        for (int j = 0; j < H; ++j) { const int q = p0 - H + j; ext[(size_t) j * ch + c] = q < 0 ? 0.f : ring[(size_t) (q % H) * ch + c]; }
-        for (int t = 0; t < nb; ++t) ext[(size_t) (H + t) * ch + c] = x[(size_t) t * ld_x + c];
-    }
-    for (int t = 0; t < nb; ++t) {
-        const int p = p0 + t;
-        float acc = 0.f;
-        for (int k = 0; k < K; ++k) {
-            const int back = K - 1 - k, q = p - back;
-            const float xv = back == 0 ? x[(size_t) t * ld_x + c]
-                                       : (q < 0 ? 0.f : (q >= p0 ? x[(size_t) (q - p0) * ld_x + c] : ring[(size_t) (q % H) * ch + c]));
-            acc += cw[(size_t) c * K + k] * xv;
+    const int nb_all = *nbp, H = K - 1;
+    const float* x_all = x;
+    float *ring_all = ring, *out_all = out, *ext_all = ext;
+    for (int r0 = 0; r0 < nb_all; r0 += st[r0].rn) {
+        const int nb = st[r0].rn, p0 = st[r0].pos;
+        x = x_all + (size_t) r0 * ld_x;
+        out = out_all + (size_t) r0 * ch;
+        ring = ring_all + (size_t) st[r0].sq * H * ch;
+        if (ext_all) {
+            ext = ext_all + (size_t) r0 * K * ch;
+            for (int j = 0; j < H; ++j) { const int q = p0 - H + j; ext[(size_t) j * ch + c] = q < 0 ? 0.f : ring[(size_t) (q % H) * ch + c]; }
+            for (int t = 0; t < nb; ++t) ext[(size_t) (H + t) * ch + c] = x[(size_t) t * ld_x + c];
         }
-        out[(size_t) t * ch + c] = silu_f(acc);
+        for (int t = 0; t < nb; ++t) {
+            const int p = p0 + t;
+            float acc = 0.f;
+            for (int k = 0; k < K; ++k) {
+                const int back = K - 1 - k, q = p - back;
+                const float xv = back == 0 ? x[(size_t) t * ld_x + c]
+                                           : (q < 0 ? 0.f : (q >= p0 ? x[(size_t) (q - p0) * ld_x + c] : ring[(size_t) (q % H) * ch + c]));
+                acc += cw[(size_t) c * K + k] * xv;
+            }
+            out[(size_t) t * ch + c] = silu_f(acc);
+        }
+        for (int q = max(p0, p0 + nb - H); q < p0 + nb; ++q) ring[(size_t) (q % H) * ch + c] = x[(size_t) (q - p0) * ld_x + c];
     }
-    for (int q = max(p0, p0 + nb - H); q < p0 + nb; ++q) ring[(size_t) (q % H) * ch + c] = x[(size_t) (q - p0) * ld_x + c];
 }
 
 // DeltaNet, before the recurrence: q and k of every key head L2-normed (as k_gdn_step forms them), and each value
@@ -749,19 +774,25 @@ __device__ __forceinline__ void gdn_row(float4& m, float4 kk, float4 qq, float v
 // DeltaNet recurrence over a batch: grid (nv, 8), 8 warps; block (h, g) keeps rows j = 16 g .. 16 g + 15 of head h's
 // state in registers (a warp two rows, a lane four columns) and walks the tokens; os rows: [nv x 128] of o / sqrt(128)
 // (the norm and gate follow in k_gdn_out_b).  The same operations in the same order as k_gdn_step.
-// snap != null (a verify batch): the state after each token but the last, snap + t * nv * 128 * 128, for a rollback
+// snap != null (a verify batch): the state after each token but its run's last, snap + t * nv * 128 * 128, for a rollback
 __global__ void __launch_bounds__(256) k_gdn_rec_b(const float* qk, const float* conv, int ld_conv, const float* bd, float* state, float* os,
-                                                   int nk, int nv, const int* nbp, float* snap = nullptr) {
+                                                   int nk, int nv, const Step* st, const int* nbp, float* snap = nullptr) {
     constexpr int D = 128;
     const int h = blockIdx.x, kh = h % nk;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int j0 = blockIdx.y * 16 + warp * 2;
     const float inv_sqrt_d = 1.f / sqrtf((float) D);
-    float* S = state + (size_t) h * D * D;
-    float4 m0 = reinterpret_cast<float4*>(S + (size_t) j0 * D)[lane];
-    float4 m1 = reinterpret_cast<float4*>(S + (size_t) (j0 + 1) * D)[lane];
     const int nb = *nbp;
+    float* S = nullptr;
+    float4 m0, m1;
+    int end = 0;   // the run's end
     for (int t = 0; t < nb; ++t) {
+        if (t == end) {   // a run starts: its sequence's state
+            end = min(nb, t + st[t].rn);
+            S = state + ((size_t) st[t].sq * nv + h) * D * D;
+            m0 = reinterpret_cast<float4*>(S + (size_t) j0 * D)[lane];
+            m1 = reinterpret_cast<float4*>(S + (size_t) (j0 + 1) * D)[lane];
+        }
         const float* row = qk + (size_t) t * 2 * nk * D;
         const float4 qq = reinterpret_cast<const float4*>(row + (size_t) kh * D)[lane];
         const float4 kk = reinterpret_cast<const float4*>(row + (size_t) (nk + kh) * D)[lane];
@@ -770,14 +801,16 @@ __global__ void __launch_bounds__(256) k_gdn_rec_b(const float* qk, const float*
         float* o_row = os + (size_t) t * nv * D + (size_t) h * D + j0;
         gdn_row(m0, kk, qq, v[j0], beta, decay, inv_sqrt_d, lane, o_row);
         gdn_row(m1, kk, qq, v[j0 + 1], beta, decay, inv_sqrt_d, lane, o_row + 1);
-        if (snap && t + 1 < nb) {
+        if (t + 1 < end) {
+            if (!snap) continue;
             float* Sn = snap + (size_t) t * nv * D * D + (size_t) h * D * D;
             reinterpret_cast<float4*>(Sn + (size_t) j0 * D)[lane] = m0;
             reinterpret_cast<float4*>(Sn + (size_t) (j0 + 1) * D)[lane] = m1;
+        } else {
+            reinterpret_cast<float4*>(S + (size_t) j0 * D)[lane] = m0;
+            reinterpret_cast<float4*>(S + (size_t) (j0 + 1) * D)[lane] = m1;
         }
     }
-    reinterpret_cast<float4*>(S + (size_t) j0 * D)[lane] = m0;
-    reinterpret_cast<float4*>(S + (size_t) (j0 + 1) * D)[lane] = m1;
 }
 
 // DeltaNet output: RMS norm of each head's 128 values, times the norm weight and sigmoid(z).  Grid (nv, tokens), 128.
@@ -792,18 +825,27 @@ __global__ void k_gdn_out_b(const float* os, const float* z, int ld_z, const flo
 }
 
 // the indexer keys of a batch, in order (one block of 128 threads): as k_idx_pool, token by token
-// rsnap != null (a verify batch): rows [the open ring before the batch (kpool) | the batch's raw keys], for a rollback
+// rsnap != null (a verify batch): for the run at r0, from row r0 * (kpool + 1) on: [the open ring before it (kpool) | its
+// raw keys], for a rollback
 __global__ void k_idx_pool_b(const float* ik, int ld_ik, __half* raw, __half* pooled, const float* w, const Step* st, int kpool, int n_rot,
                              float theta_scale, float eps, const int* nbp, __half* rsnap = nullptr) {
     constexpr int D = 128;
     __shared__ float y[D];
     const int nb = *nbp, t = threadIdx.x;
-    if (rsnap)
-        for (int m = 0; m < kpool; ++m) rsnap[(size_t) m * D + t] = raw[(size_t) m * D + t];
+    __half *raw_all = raw, *pooled_all = pooled;
+    int r0 = 0, end = 0;
     for (int tk = 0; tk < nb; ++tk) {
+        if (tk == end) {   // a run starts
+            r0 = tk;
+            end = tk + st[tk].rn;
+            raw = raw_all + (size_t) st[tk].sq * kpool * D;
+            pooled = pooled_all + (size_t) st[tk].pb * D;
+            if (rsnap)
+                for (int m = 0; m < kpool; ++m) rsnap[((size_t) r0 * (kpool + 1) + m) * D + t] = raw[(size_t) m * D + t];
+        }
         const int pos = st[tk].pos;
         raw[(size_t) (pos % kpool) * D + t] = __float2half(ik[(size_t) tk * ld_ik + t]);
-        if (rsnap) rsnap[(size_t) (kpool + tk) * D + t] = raw[(size_t) (pos % kpool) * D + t];
+        if (rsnap) rsnap[((size_t) r0 * (kpool + 1) + kpool + tk - r0) * D + t] = raw[(size_t) (pos % kpool) * D + t];
         if (pos % kpool != kpool - 1) continue;
         float s = __half2float(raw[t]);
         for (int m = 1; m < kpool; ++m) s += __half2float(raw[(size_t) m * D + t]);
@@ -834,9 +876,11 @@ __global__ void k_ple_conv_b(const float* gated, const float* wc, const void* cw
     if (pext)
         for (int tk = 0; tk < nb; ++tk)
             for (int i = threadIdx.x; i < E; i += blockDim.x)
-                pext[(size_t) tk * HD + s * E + i] = ring[(size_t) ((st[0].pos + tk) % hist) * HD + s * E + i];
+                pext[(size_t) tk * HD + s * E + i] = ring[((size_t) st[tk].sq * hist + st[tk].pos % hist) * HD + s * E + i];
+    float* const ring_all = ring;
     for (int tk = 0; tk < nb; ++tk) {
         const int t = st[tk].pos;
+        ring = ring_all + (size_t) st[tk].sq * hist * HD;
         const float* g = gated + (size_t) tk * HD + (size_t) s * E;
         float* rs = res + (size_t) tk * HD;
         float ss = 0.f;
@@ -924,6 +968,7 @@ __global__ void k_h_ring(const float* res, const float* blk, const float* inj, i
     const float wt = 2.f * sigm(inj[(size_t) t * ld_inj + s] * inv);
     const float* x = res + ((size_t) t * HC + s) * E;
     const float* b = blk + (size_t) t * E;
+    if (st) ring += (size_t) st[t].sq * HR * HC * E;
     float* o = ring + ((size_t) (p % HR) * HC + s) * E;
     for (int i = threadIdx.x; i < E; i += blockDim.x) o[i] = x[i] + b[i] * wt;
 }
@@ -939,39 +984,53 @@ __global__ void k_pick_last(const float* res_b, const float* blk_b, const float*
     }
 }
 
-// ---- the rollback after a verify batch: only the first *keep of its *nbp tokens stay -------------------------------
-// the DeltaNet state from the snapshot after token keep - 1, the conv ring from the batch's rows; grid (blocks), 256
+// ---- the rollback after a verify batch: of each sequence's run of rows (at r0) only the first keep[r0] stay --------------
+
+// the DeltaNet state after the run's token keep - 1, the conv ring's last H positions from ext
 __global__ void k_roll_gdn(float* state, const float* snap, size_t n_state, float* ring, const float* ext, int ch, int K, const Step* st,
                            const int* nbp, const int* keep) {
-    const int nb = *nbp, kp = *keep;
-    if (kp >= nb) return;
-    const float* src = snap + (size_t) (kp - 1) * n_state;
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n_state / 4; i += (size_t) gridDim.x * blockDim.x)
-        reinterpret_cast<float4*>(state)[i] = reinterpret_cast<const float4*>(src)[i];
-    const int H = K - 1, P = st[0].pos + kp;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < H * ch; i += gridDim.x * blockDim.x) {
-        const int j = i / ch, c = i - j * ch, q = P - H + j;
-        if (q >= 0) ring[(size_t) (q % H) * ch + c] = ext[(size_t) (kp + j) * ch + c];
+    const int nb = *nbp, H = K - 1;
+    for (int r0 = 0; r0 < nb; r0 += st[r0].rn) {
+        const int kp = keep[r0];
+        if (kp >= st[r0].rn) continue;
+        const float* src = snap + (size_t) (r0 + kp - 1) * n_state;
+        float* S = state + (size_t) st[r0].sq * n_state;
+        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n_state / 4; i += (size_t) gridDim.x * blockDim.x)
+            reinterpret_cast<float4*>(S)[i] = reinterpret_cast<const float4*>(src)[i];
+        const float* ex = ext + (size_t) r0 * K * ch;
+        float* rg = ring + (size_t) st[r0].sq * H * ch;
+        const int P = st[r0].pos + kp;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < H * ch; i += gridDim.x * blockDim.x) {
+            const int j = i / ch, c = i - j * ch, q = P - H + j;
+            if (q >= 0) rg[(size_t) (q % H) * ch + c] = ex[(size_t) (kp + j) * ch + c];
+        }
     }
 }
-// the indexer's open block: its positions before the new end from the ring as it was or the batch's rows (128 threads)
+// the indexer's open block: its positions before the new end from the ring as it was or the run's rows (128 threads)
 __global__ void k_roll_raw(__half* raw, const __half* rsnap, int kpool, const Step* st, const int* nbp, const int* keep) {
     constexpr int D = 128;
-    const int nb = *nbp, kp = *keep;
-    if (kp >= nb) return;
-    const int p0 = st[0].pos, P = p0 + kp, t = threadIdx.x;
-    for (int q = (P / kpool) * kpool; q < P; ++q)
-        raw[(size_t) (q % kpool) * D + t] = q < p0 ? rsnap[(size_t) (q % kpool) * D + t] : rsnap[(size_t) (kpool + q - p0) * D + t];
+    const int nb = *nbp, t = threadIdx.x;
+    for (int r0 = 0; r0 < nb; r0 += st[r0].rn) {
+        const int kp = keep[r0];
+        if (kp >= st[r0].rn) continue;
+        const int p0 = st[r0].pos, P = p0 + kp;
+        const __half* rs = rsnap + (size_t) r0 * (kpool + 1) * D;
+        __half* rw = raw + (size_t) st[r0].sq * kpool * D;
+        for (int q = (P / kpool) * kpool; q < P; ++q)
+            rw[(size_t) (q % kpool) * D + t] = q < p0 ? rs[(size_t) (q % kpool) * D + t] : rs[(size_t) (kpool + q - p0) * D + t];
+    }
 }
 // the PLE ring: the slots of the dropped tokens as they were, the last dropped first
 __global__ void k_roll_ple(float* ring, const float* pext, int hist, int HD, const Step* st, const int* nbp, const int* keep) {
-    const int nb = *nbp, kp = *keep;
-    if (kp >= nb) return;
-    for (int tk = nb - 1; tk >= kp; --tk) {
-        float* dst = ring + (size_t) ((st[0].pos + tk) % hist) * HD;
-        const float* src = pext + (size_t) tk * HD;
-        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < HD; i += gridDim.x * blockDim.x) dst[i] = src[i];
-        __syncthreads();
+    const int nb = *nbp;
+    for (int r0 = 0; r0 < nb; r0 += st[r0].rn) {
+        const int kp = keep[r0];
+        for (int tk = st[r0].rn - 1; tk >= kp; --tk) {
+            float* dst = ring + ((size_t) st[r0].sq * hist + (st[r0].pos + tk) % hist) * HD;
+            const float* src = pext + (size_t) (r0 + tk) * HD;
+            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < HD; i += gridDim.x * blockDim.x) dst[i] = src[i];
+            __syncthreads();
+        }
     }
 }
 

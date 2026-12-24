@@ -1902,9 +1902,11 @@ struct SockPool {
                 pin_core(core);
                 int seen = 0;
                 for (;;) {
-                    while (gen.load(std::memory_order_acquire) == seen) {
+                    // between requests (not between layers) back off, so an idle engine does not hold its cores at 100%
+                    for (long spins = 0; gen.load(std::memory_order_acquire) == seen;) {
                         if (stop.load(std::memory_order_relaxed)) return;
-                        _mm_pause();
+                        if (++spins > 2000000) std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        else _mm_pause();
                     }
                     if (stop.load(std::memory_order_acquire)) return;
                     seen = gen.load(std::memory_order_acquire);
@@ -2679,6 +2681,7 @@ static int serve(const Model& m, int argc, char** argv) {
         else if (a == "--top-k") S.d_top_k = std::atoi(next().c_str());
         else if (a == "--min-p") S.d_min_p = (float) std::atof(next().c_str());
         else if (a == "--snapshots") S.n_snap = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--parallel" || a == "-np") S.parallel = std::max(1, std::min(32, std::atoi(next().c_str())));
         else if (a == "--max-queue") S.max_queue = std::max(1, std::atoi(next().c_str()));
         else if (a == "--rebalance") S.rb_every = std::max(0, std::atoi(next().c_str()));
         else if (a == "--no-rebalance") { S.rb_every = 0; S.rb_idle = false; }
@@ -2743,6 +2746,8 @@ static int serve(const Model& m, int argc, char** argv) {
     }
     eng::Engine e(m, ctx);
     e.kv_init = kv_initial;
+    e.NS = S.parallel;
+    if (S.parallel > 1) e.MV = MT_MAX;   // a verify batch carries a row of every chat that answers, and drafts
     if (tower && tower->P != e.h.E) {
         std::fprintf(stderr, "%s: the reader makes %d-wide tokens, the model takes %d\n", mmproj.c_str(), tower->P, e.h.E);
         return 1;
@@ -2788,7 +2793,7 @@ static int serve(const Model& m, int argc, char** argv) {
     if (mtp_opt != "off" && mtp_opt != "none") {
         if (mtp_opt != "model") mtp_file = std::make_unique<Model>(mtp_opt);
         mtp = std::make_unique<eng::Mtp>(e, mtp_file ? *mtp_file : m);
-        e.MV = std::max(S.draft, S.ngram) + 1;
+        e.MV = S.parallel > 1 ? MT_MAX : std::max(S.draft, S.ngram) + 1;
         e.after_cards = [&]() { mtp->load(); };
         S.mtp_desc = mtp_opt == "model" ? "model" : mtp_opt;
     }
@@ -2798,9 +2803,12 @@ static int serve(const Model& m, int argc, char** argv) {
     S.mtp = mtp.get();
     S.lp = eng::lp_make(e);
     S.snaps = std::make_unique<srv::Snapshots>(e);
-    S.snaps->init(S.n_snap);
+    S.snaps->init(S.n_snap * S.parallel);
+    S.make_slots();
     srv::g_state = 1;
     if (e.kv_ctx < ctx) std::fprintf(stderr, "the KV holds %d positions to start with and grows with the sequence up to %d\n", e.kv_ctx, ctx);
+    if (S.parallel > 1)
+        std::fprintf(stderr, "%d chats at the same time, each with a context of %d and a KV of %d positions to start with\n", S.parallel, ctx, e.kv_ctx);
     std::fprintf(stderr, "ready: %s, context %d, MTP %s, Loop %s, chat format %s, %d prompt-cache snapshots of %.1f MiB, pictures %s\n", alias.c_str(), ctx,
                  S.mtp_desc.c_str(), S.loop_desc.c_str(), S.fmt == chat::Fmt::Qwen4 ? "Qwen4" : "Qwen3.5/3.8", S.n_snap, S.snaps->total() / 1048576.0,
                  tower ? (S.vision_desc + " on " + std::to_string(tower->parts.size()) + " card" + (tower->parts.size() > 1 ? "s" : "") + ", " + std::to_string(vmin) + "-" +

@@ -195,18 +195,19 @@ verification.
 
     ./autumn-engine serve <model.gguf> --port 8080 -c 65536            # MTP on when the model has its block
 
-One model, one sequence: requests run one at a time in arrival order (`--max-queue N`, default 64, then 503). The
-socket is open from the start; `/health` says `loading` (503) until the model is ready.
+One model; `--parallel N` chats are answered at the same time (default 1, below), the other requests wait in arrival
+order (`--max-queue N`, default 64, then 503). The socket is open from the start; `/health` says `loading` (503) until the model is ready.
 
 | endpoint | what |
 |---|---|
 | `POST /v1/chat/completions` (`/chat/completions`) | the model's chat format (Qwen4 for Swift, Qwen3.8's own), pictures as `image_url` parts (next section), `tools` and `tool_choice` (`auto`, `none`, `required`, a named function), reasoning in `reasoning_content` (`reasoning_effort` / `chat_template_kwargs.enable_thinking`, `reasoning_format: none` leaves the `<think>` text in the content), `stop`, `logprobs` / `top_logprobs` (up to 20), `seed`, `temperature` / `top_p` / `top_k` / `min_p`, presence / frequency / repetition penalties, `logit_bias`, `max_tokens` / `max_completion_tokens`, `reasoning_budget_tokens` (also `thinking_token_budget`, `thinking_budget`, `thinking_budget_tokens`), `loop_passes` (with a Loop adapter) |
 | `POST /v1/completions` (`/completion`) | raw text or token ids, no chat format |
 | `GET /v1/models`, `/props`, `/health` | the model, its context, MTP, sampling defaults, snapshot size |
+| `GET /slots` | the chats: `id`, `is_processing`, `n_ctx`, `n_past` (tokens it holds), the prompt's progress, tokens written |
 | `GET /metrics` | Prometheus text: requests, prompt and generated tokens, cached prompt tokens, drafts kept, time in prefill and decode |
 | `POST /tokenize`, `/detokenize`, `/apply-template` | the tokenizer and the chat format alone |
 
-Options: `--host`, `--port`, `-c N`, `--alias NAME` (the model's name in responses), `--api-key KEY` (or
+Options: `--host`, `--port`, `-c N`, `--parallel N` / `-np N` (below), `--alias NAME` (the model's name in responses), `--api-key KEY` (or
 `AE_API_KEY`: `Authorization: Bearer` required), `--mtp auto|model|off|FILE`, `--draft D`, `--draft-min-p P`,
 `--draft-sampling D` and `--draft-min-p-sampling P` (the same for sampled requests, 2 and 0.1), `--ngram
 N`, `--effort E` (the default reasoning effort, `high`), `--temp` / `--top-p` / `--top-k` / `--min-p` (defaults: Qwen's
@@ -214,6 +215,22 @@ recommendation for the mode), `--snapshots N` (4), `--rebalance N` (64) / `--no-
 `--loop-adapter FILE` / `--loop-passes N` / `--loop-coda NAME` (next section), `--reasoning-budget N` (the default
 thinking budget, 0: none), `--lora FILE` / `--lora-scaled FILE SCALE` (LoRA adapters, below), `--kv-initial N` (the
 KV's first size, default 65,536: it grows with the sequence, below).
+
+**Several chats at once** (`--parallel N`, at most 32). The server has N slots, 0 to N-1, each with a sequence of its
+own: its KV cache region, DeltaNet states, conv rings, MTP window and prompt-cache snapshots, and a context of `-c`
+tokens (the size is each chat's, not shared; `--kv-initial` is shared by the slots at the start, and each slot's
+region grows by itself when its chat needs more). `"id_slot": k` asks for slot k and waits for it; without it (or with
+-1) a request takes the idle slot whose conversation begins the same for the longest, then the one unused for the
+longest. A beginning that another slot has read (the same system prompt and tools) is copied from there: KV, indexer
+keys and a snapshot.
+
+The slots that are answering share the verify batches: every round has a row for each chat's last token, and the
+rows left (8 a batch) go to the MTP and n-gram drafts most likely to be kept, of any chat, while a larger batch brings
+more tokens a second. More than eight chats take turns in batches of eight, and chats in different Loop modes in
+batches of their own. A row's result does not depend on the other rows, so a chat's answer is token for token the one
+it gets alone (`--no-rebalance`: experts that move between the cards and the CPU change last bits). While others are
+answering, a prompt is read in pieces (8,192 tokens and up in the layer-split prefill), with rounds in between. A
+client that goes away frees its slot; the others do not notice. `tests/parallel_test.py` checks all of this.
 
 **Thinking budget.** `reasoning_budget_tokens: N` (Natter sends 4096) ends the thinking after N tokens the way Strata
 does: at the first clean point after them (a whole character, no part of `</think>` held back) the sampler writes

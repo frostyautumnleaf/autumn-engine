@@ -19,12 +19,13 @@ namespace eng {
 
 // the h rows of an MTP batch into hin: from (0) the verify batch's rows, (1) the block's own last output, (2) the token
 // path's streams (after a prefill's or a step's head), (3) the h ring (the prefill's rows: row t at position p reads
-// the streams of position p - 1); (1) and (2) are one row
+// the streams of position p - 1); (1) and (2) are one row.  hdr[1] = from | the verify batch's first row of these << 8
 __global__ void k_mtp_hsel(const int* hdr, const Step* st, const float* res_b, const float* hout, const float* res1, const float* ring, int HR,
                            float* hin, int HD) {
-    const int t = blockIdx.y, nb = hdr[0], from = hdr[1];
+    const int t = blockIdx.y, nb = hdr[0], from = hdr[1] & 255, r0 = hdr[1] >> 8;
     if (t >= nb) return;
-    const float* src = from == 0 ? res_b + (size_t) t * HD : from == 1 ? hout : from == 2 ? res1 : ring + (size_t) ((st[t].pos - 1) % HR) * HD;
+    const float* src = from == 0 ? res_b + (size_t) (r0 + t) * HD : from == 1 ? hout : from == 2 ? res1
+                     : ring + ((size_t) st[t].sq * HR + (st[t].pos - 1) % HR) * HD;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < HD; i += gridDim.x * blockDim.x) hin[(size_t) t * HD + i] = src[i];
 }
 
@@ -51,11 +52,11 @@ __global__ void k_mtp_in(const int* nbp, const float* emb, const float* hin, con
     }
 }
 
-// each row's K (normed, roped) and V into the ring at slot pos % W (rows of n = n_kv * hd)
+// each row's K (normed, roped) and V into its sequence's ring at slot pos % W (rows of n = n_kv * hd)
 __global__ void k_mtp_kv(const int* nbp, const Step* st, const float* kn, const float* v, __half* K, __half* V, int W, int n) {
     const int t = blockIdx.x;
     if (t >= *nbp) return;
-    const size_t slot = (size_t) (st[t].pos % W);
+    const size_t slot = (size_t) st[t].sq * W + st[t].pos % W;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         K[slot * n + i] = __float2half(kn[(size_t) t * n + i]);
         V[slot * n + i] = __float2half(v[(size_t) t * n + i]);
@@ -71,6 +72,8 @@ __global__ void __launch_bounds__(256) k_mtp_attn(const int* nbp, const Step* st
     const int j = blockIdx.x, t = blockIdx.y;
     if (t >= *nbp) return;
     const int p = st[t].pos, kvh = (h0 + j) / G;
+    K += (size_t) st[t].sq * W * n_kv * HDIM;
+    V += (size_t) st[t].sq * W * n_kv * HDIM;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const float* q = qn + ((size_t) t * hn + j) * HDIM + lane * 8;
     float qv[8];
@@ -264,7 +267,6 @@ struct Mtp {
     int RB = 0;         // the rows of the graph being captured
     int W = 2048;       // the attention window
     int VS = 0;         // the draft head's vocabulary: the first VS token ids (0: all)
-    int lo = 0;         // the first position of the sequence whose row is in the MTP's KV
     int catchup = 256;  // prompt positions the block runs over after a prefill (the ring's size)
     std::vector<MtpC> mc;
     int* hdr_h = nullptr;   // pinned: the header and the Steps
@@ -394,7 +396,7 @@ struct Mtp {
                 m.eu = upload_experts(T("ffn_up_exps.weight"), mine, h.ff, c);
                 m.ed = upload_experts(T("ffn_down_exps.weight"), mine, h.E, c);
                 // the window ring and the rows' buffers
-                const size_t kvn = (size_t) W * h.n_kv * h.hd;
+                const size_t kvn = (size_t) e.NS * W * h.n_kv * h.hd;
                 m.K = dalloc<__half>(kvn); m.V = dalloc<__half>(kvn);
                 const size_t B = (size_t) NB, E = h.E, HD = h.HD;
                 m.hdr = dalloc<int>(4 + B * sizeof(Step) / 4);
@@ -529,12 +531,13 @@ struct Mtp {
 
     // n rows: tokens toks at positions pos0 .., their h from `from` (0: the verify batch's rows 0 .. n - 1; 1: the
     // block's last output; 2: the token path's streams; 1 and 2: one row); the draft for the position after the last,
-    // and its probability under the draft head (prob, when given)
-    int run(const int* toks, int n, int pos0, int from, float* prob = nullptr) {
+    // and its probability under the draft head (prob, when given).  The rows are the engine's current sequence's; r0: its
+    // first row in the verify batch (from 0)
+    int run(const int* toks, int n, int pos0, int from, float* prob = nullptr, int r0 = 0) {
         e.flush();
         const double t0 = now_ms();
         if (n < 1 || n > NB) { std::fprintf(stderr, "MTP: %d rows (at most %d)\n", n, NB); std::exit(1); }
-        hdr_h[0] = n; hdr_h[1] = from; hdr_h[2] = n * e.h.HC; hdr_h[3] = lo;
+        hdr_h[0] = n; hdr_h[1] = from | r0 << 8; hdr_h[2] = n * e.h.HC; hdr_h[3] = e.mtp_lo;
         *topk_h = std::min(std::max(topk, 0), TOPK);
         Step* st = reinterpret_cast<Step*>(hdr_h + 4);
         for (int t = 0; t < n; ++t) {
@@ -576,8 +579,8 @@ struct Mtp {
     int catch_up() {
         const int P = e.pos;
         const int q0 = std::max(e.h_lo + 1, P - catchup);
-        lo = std::min(q0, P);
-        if (catchup <= 0 || q0 >= P) { lo = P; return 0; }
+        e.mtp_lo = std::min(q0, P);
+        if (catchup <= 0 || q0 >= P) { e.mtp_lo = P; return 0; }
         const double t0 = now_ms();
         const int tk = topk;   // nothing is drawn from these runs
         topk = 0;

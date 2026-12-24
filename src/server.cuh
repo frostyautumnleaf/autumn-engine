@@ -1,7 +1,9 @@
-// autumn-engine: the OpenAI-compatible HTTP server (`autumn-engine serve`).  One engine; requests run one at a time in
-// arrival order.  Streams (SSE) carry each round's tokens as they are decoded, with the speed so far; every response
-// ends with full timings.  The prompt cache: a new request continues the last sequence where its tokens match, or
-// restarts from a snapshot of the recurrent state (taken at each prompt's end and after a long system part).
+// autumn-engine: the OpenAI-compatible HTTP server (`autumn-engine serve`).  One engine with --parallel chats (slots):
+// that many requests are answered at the same time, their tokens in the same verify batches; the others wait in arrival
+// order.  Streams (SSE) carry each round's tokens as they are decoded, with the speed so far; every response ends with
+// full timings.  The prompt cache: every slot keeps its last conversation; a new request continues it where its tokens
+// match, or restarts from a snapshot of the recurrent state (taken at each prompt's end and after a long system part),
+// its own slot's or, for a beginning that chats share, another one's.
 #pragma once
 #include "chat.h"
 #include "gen.cuh"
@@ -217,6 +219,7 @@ struct Stats {
     long long cpu_items = 0;
     int swaps = 0;                              // experts moved from the CPU to the cards during the answer
     int passes = 1;                             // the Loop adapter's passes this answer ran
+    int slot = 0;                               // the chat's slot
     int pictures = 0, picture_tokens = 0;       // pictures read for this prompt (not from the cache), their tokens
     double picture_ms = 0;                      // reading them: decoding, resizing, the tower
 };
@@ -273,6 +276,7 @@ struct Job {
     Value tools;
     int logprobs = -1;        // -1: none; else how many alternatives
     int lmode = 0;            // with a Loop adapter: 1 runs its passes, 0 the model alone
+    int id_slot = -1;         // the slot the request asks for (-1: any)
     int budget = 0;           // the thinking budget (0: none)
     bool stream = false, include_usage = false, timings_per_token = true, return_tokens = false;
 
@@ -294,21 +298,23 @@ struct Job {
     std::atomic<bool> cancel{false};
 };
 
-// the recurrent state of every card (DeltaNet states and conv rings, the indexer's open block, the PLE ring), copied to
-// pinned host memory at given positions; with the KV cache (position-indexed) that is the whole sequence state
+// the recurrent state of a chat on every card (DeltaNet states and conv rings, the indexer's open block, the PLE ring),
+// copied to pinned host memory at given positions; with the KV cache (position-indexed) that is the whole sequence
+// state.  All on the engine's current sequence but where a sequence is named.
 struct Snapshots {
     eng::Engine& e;
-    struct Region { void* dev; size_t bytes, off; };
+    struct Region { uint8_t* dev; size_t bytes, off; };   // dev: sequence 0's; sequence i's is i * bytes further
     std::vector<std::vector<Region>> regions;   // per card
     std::vector<size_t> bytes;                  // per card
-    struct Slot {
+    struct Snap {
         int pos = -1;
+        uint64_t owners = 0;   // the sequences that begin with the pos tokens it was taken after (0: free)
         bool has_logits = false;
         std::vector<float> logits;
         std::vector<uint8_t*> host;
         long long used = 0;
     };
-    std::vector<Slot> slots;
+    std::vector<Snap> snaps;
     long long tick = 0;
 
     explicit Snapshots(eng::Engine& en) : e(en) {}
@@ -318,64 +324,71 @@ struct Snapshots {
         bytes.assign(e.C, 0);
         for (int c = 0; c < e.C; ++c)
             e.each_layer(e.cards[c], [&](eng::LayerC& L, int l) {
-                auto add = [&](void* p, size_t b) { if (p && b) { regions[c].push_back({p, b, bytes[c]}); bytes[c] += (b + 255) / 256 * 256; } };
+                auto add = [&](void* p, size_t b) { if (p && b) { regions[c].push_back({(uint8_t*) p, b, bytes[c]}); bytes[c] += (b + 255) / 256 * 256; } };
                 add(L.state, (size_t) L.nv_l * h.sd * h.sd * 4);
                 add(L.ring, (size_t) (h.conv_k - 1) * L.ch * 4);
                 add(L.raw, (size_t) h.kpool * h.idx_dim * 2);
                 if (&L == &e.cards[c].L[l]) add(L.pring, (size_t) (h.ple_k - 1) * h.ngram * h.HD * 4);   // (an extra pass's copy shares the PLE ring)
             });
-        slots.resize(n);
-        for (auto& s : slots) {
-            s.host.assign(e.C, nullptr);
-            for (int c = 0; c < e.C; ++c) {
-                CK(cudaSetDevice(c));
-                CK(cudaHostAlloc(&s.host[c], std::max<size_t>(bytes[c], 1), cudaHostAllocDefault));
-            }
+        snaps.resize(n);
+        for (int i = 0; i < std::min(n, 4); ++i) alloc(snaps[i]);   // the rest when they are first used
+    }
+    void alloc(Snap& s) {
+        if (!s.host.empty()) return;
+        s.host.assign(e.C, nullptr);
+        for (int c = 0; c < e.C; ++c) {
+            CK(cudaSetDevice(c));
+            CK(cudaHostAlloc(&s.host[c], std::max<size_t>(bytes[c], 1), cudaHostAllocDefault));
         }
     }
     size_t total() const { size_t t = 0; for (auto b : bytes) t += b; return t; }
-    void clear() { for (auto& s : slots) { s.pos = -1; s.has_logits = false; } }
-    void drop_above(int p) { for (auto& s : slots) if (s.pos > p) { s.pos = -1; s.has_logits = false; } }
-    bool has(int p) const { for (auto& s : slots) if (s.pos == p) return true; return false; }
-    // the latest usable snapshot for a prompt of n tokens that matches the sequence for k: before the prompt's end, or
-    // at it with the logits
-    Slot* best(int k, int n) {
-        Slot* b = nullptr;
-        for (auto& s : slots) {
-            if (s.pos < 0 || s.pos > k || s.pos > e.pos) continue;
+    static uint64_t bit(int seq) { return (uint64_t) 1 << seq; }
+    void disown(Snap& s, int seq) { s.owners &= ~bit(seq); if (!s.owners) { s.pos = -1; s.has_logits = false; } }
+    // the current sequence lost its tokens from position p on
+    void drop_above(int p) { for (auto& s : snaps) if ((s.owners & bit(e.cur)) && s.pos > p) disown(s, e.cur); }
+    bool has(int p) const { for (auto& s : snaps) if ((s.owners & bit(e.cur)) && s.pos == p) return true; return false; }
+    // the latest usable snapshot of sequence seq for a prompt of n tokens that matches it for k: before the prompt's
+    // end, or at it with the logits
+    Snap* best(int seq, int k, int n) {
+        Snap* b = nullptr;
+        for (auto& s : snaps) {
+            if (!(s.owners & bit(seq)) || s.pos > k || s.pos > e.pos_of(seq) || s.pos > n) continue;
             if (s.pos == n && !s.has_logits) continue;
-            if (s.pos > n) continue;
             if (!b || s.pos > b->pos) b = &s;
         }
         return b;
     }
     // (neither waits for the layer-split's put-back: the state is not in the experts' memory)
     void save(bool with_logits) {
-        if (slots.empty()) return;
-        Slot* s = nullptr;
-        for (auto& x : slots) if (x.pos == e.pos) s = &x;
-        if (!s) for (auto& x : slots) if (x.pos < 0) { s = &x; break; }
-        if (!s) { s = &slots[0]; for (auto& x : slots) if (x.used < s->used) s = &x; }
+        if (snaps.empty()) return;
+        Snap* s = nullptr;
+        for (auto& x : snaps) if ((x.owners & bit(e.cur)) && x.pos == e.pos) s = &x;
+        if (!s) for (auto& x : snaps) if (!x.owners) { s = &x; break; }
+        if (!s) { s = &snaps[0]; for (auto& x : snaps) if (x.used < s->used) s = &x; }
+        alloc(*s);
         for (int c = 0; c < e.C; ++c) {
             CK(cudaSetDevice(c));
-            for (auto& r : regions[c]) CK(cudaMemcpyAsync(s->host[c] + r.off, r.dev, r.bytes, cudaMemcpyDeviceToHost, e.cards[c].s));
+            for (auto& r : regions[c]) CK(cudaMemcpyAsync(s->host[c] + r.off, r.dev + (size_t) e.cur * r.bytes, r.bytes, cudaMemcpyDeviceToHost, e.cards[c].s));
         }
         for (int c = 0; c < e.C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(e.cards[c].s)); }
+        if (s->pos != e.pos || !(s->owners & bit(e.cur))) s->owners = bit(e.cur);
         s->pos = e.pos;
         s->has_logits = with_logits;
         if (with_logits) s->logits.assign(e.logits_h, e.logits_h + e.h.vocab);
         s->used = ++tick;
     }
-    void restore(Slot& s) {
+    // into the current sequence, whose KV and history hold at least the snapshot's positions
+    void restore(Snap& s) {
         for (int c = 0; c < e.C; ++c) {
             CK(cudaSetDevice(c));
-            for (auto& r : regions[c]) CK(cudaMemcpyAsync(r.dev, s.host[c] + r.off, r.bytes, cudaMemcpyHostToDevice, e.cards[c].s));
+            for (auto& r : regions[c]) CK(cudaMemcpyAsync(r.dev + (size_t) e.cur * r.bytes, s.host[c] + r.off, r.bytes, cudaMemcpyHostToDevice, e.cards[c].s));
         }
         for (int c = 0; c < e.C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(e.cards[c].s)); }
         e.pos = s.pos;
         e.history.resize(s.pos);
         e.trim_spans(s.pos);
         e.h_lo = s.pos;   // the h ring holds nothing of this sequence's end
+        s.owners |= bit(e.cur);
         s.used = ++tick;
     }
 };
@@ -417,6 +430,7 @@ struct Server {
     int eos = -1, im_end = -1, eot = -1;
     std::vector<std::string> pieces;   // every token's bytes (a required tool call's name is spelled from them)
     std::unique_ptr<Snapshots> snaps;
+    int parallel = 1;              // --parallel: the chats answered at the same time
     std::deque<std::shared_ptr<Job>> q;
     mutable std::mutex qm;
     std::condition_variable qcv;
@@ -443,7 +457,7 @@ struct Server {
         ++met.errors;
     }
 
-    std::string prefill(const std::vector<int>& T, int a, int b, bool want) {
+    const char* prefill(const std::vector<int>& T, int a, int b, bool want) {
         std::vector<int> part(T.begin() + a, T.begin() + b);
         if (lp && e->pos == a && (int) part.size() >= 2) {
             if (eng::lp_run(lp, part, want)) return "layer-split";
@@ -486,172 +500,348 @@ struct Server {
         return o;
     }
 
-    void process(Job& j) {
+    // ---- the slots: the chats answered at the same time -------------------------------------------------------------
+    // Slot i's conversation is the engine's sequence i.  The engine thread (worker) gives waiting requests to idle
+    // slots, reads prompts a piece at a time, and between the pieces runs rounds in which every answering slot gets its
+    // next token(s) from one verify batch.  A single chat runs as it would alone: its prompt in one piece, its rounds
+    // by itself.
+    struct Slot {
+        int id = 0;
+        int phase = 0;                  // 0 idle, 1 its prompt is read, 2 it answers
+        std::shared_ptr<Job> job;
+        std::unique_ptr<eng::Generator> G;
+        int n = 0, start = 0, at = 0, n_max = 0;   // the prompt: its tokens, where the cache ended, how far it is read
+        size_t pic = 0;                 // the next picture to read
+        std::vector<float> logits;      // the prompt's logits when all of it was in the cache
+        bool snap_end = false;          // the prompt's end is saved once the first token is out
+        double snap_ms = 0, cu0 = 0;
+        long long pk0 = 0, cp0 = 0;
+        double ring[32] = {};           // when the last tokens came
+        int ring_n = 0;
+        Value lp_cur;
+        long long used = 0;
+    };
+    std::vector<std::unique_ptr<Slot>> slots;
+    long long slot_tick = 0;
+    // what /slots and /metrics show (under info_m)
+    struct Info { bool busy = false; int n_past = 0, n_prompt = 0, n_done = 0, n_gen = 0; std::string task; };
+    std::vector<Info> info;
+    mutable std::mutex info_m;
+    void show(const Slot& sl) {
+        std::lock_guard<std::mutex> lk(info_m);
+        Info& x = info[sl.id];
+        x.busy = sl.phase != 0;
+        x.n_past = e->pos_of(sl.id);
+        x.n_prompt = sl.phase ? sl.n : 0;
+        x.n_done = sl.phase ? sl.at : 0;
+        x.n_gen = sl.job ? sl.job->s.n_gen : 0;
+        x.task = sl.job ? sl.job->id : "";
+    }
+    Value slots_json() const {
+        Value a = Value::array();
+        std::lock_guard<std::mutex> lk(info_m);
+        for (int i = 0; i < parallel; ++i) {
+            const Info x = i < (int) info.size() ? info[i] : Info{};
+            Value o = Value::object();
+            o.set("id", i);
+            o.set("n_ctx", e ? e->ctx_max : 0);
+            o.set("is_processing", x.busy);
+            o.set("id_task", x.task);
+            o.set("n_past", x.n_past);
+            o.set("n_prompt_tokens", x.n_prompt);
+            o.set("n_prompt_tokens_processed", x.n_done);
+            o.set("n_decoded", x.n_gen);
+            a.push(o);
+        }
+        return a;
+    }
+
+    // how many of the prompt's first tokens sequence i has (its pictures the same ones)
+    int common(const Job& j, int i) const {
+        const std::vector<int>& hi = i == e->cur ? e->history : e->seqs[i].history;
+        const auto& sp = i == e->cur ? e->spans : e->seqs[i].spans;
+        const int lim = std::min({(int) hi.size(), e->pos_of(i), (int) j.prompt.size()});
+        size_t pi = 0, si = 0;   // the prompt's and the sequence's picture at or after k
+        int k = 0;
+        while (k < lim && hi[k] == j.prompt[k]) {
+            while (pi < j.pics.size() && j.pics[pi].p0 + j.pics[pi].n <= k) ++pi;
+            while (si < sp.size() && sp[si].p0 + sp[si].n <= k) ++si;
+            const uint64_t mine = pi < j.pics.size() && k >= j.pics[pi].p0 ? j.pics[pi].key : 0;
+            const uint64_t its = si < sp.size() && k >= sp[si].p0 ? sp[si].key : 0;
+            if (mine != its) break;
+            ++k;
+        }
+        return k;
+    }
+    // where a prompt would start in slot i: from its live end, a snapshot of its own, or one of another slot's chat
+    // that begins the same (its KV is copied then)
+    struct Start { int pos = 0, from = -1; Snapshots::Snap* sn = nullptr; };
+    Start start_in(const Job& j, int i, const std::vector<int>& k) const {
+        const int n = (int) j.prompt.size();
+        Start r;
+        r.from = i;
+        if (!j.cache_prompt) return r;
+        auto whole = [&](int p) {   // a picture is read whole or taken whole from the cache
+            for (const Pic& pc : j.pics) if (pc.p0 < p && pc.p0 + pc.n > p) return false;
+            return true;
+        };
+        const auto mode = [&](int s) { return s == e->cur ? e->lmode : e->seqs[s].lmode; };
+        const bool same = !e->loop || mode(i) == j.lmode;   // a sequence is computed in one mode (the Loop's passes or not)
+        if (same && e->pos_of(i) <= k[i] && e->pos_of(i) < n && whole(e->pos_of(i))) r.pos = e->pos_of(i);
+        for (int s = 0; s < e->NS; ++s) {
+            if (e->loop && mode(s) != j.lmode) continue;
+            Snapshots::Snap* b = snaps->best(s, k[s], n);
+            if (!b || !whole(b->pos)) continue;
+            if (s == i ? b->pos > r.pos : b->pos > r.pos + (r.from == i ? 256 : 0)) { r.pos = b->pos; r.sn = b; r.from = s; }
+        }
+        return r;
+    }
+
+    // the waiting requests to idle slots: a request that names its slot waits for that one, the others take the idle
+    // slot with the longest beginning in common (of those, the one that loses the least)
+    void admit() {
+        for (;;) {
+            std::shared_ptr<Job> j;
+            int to = -1;
+            Start st;
+            std::vector<std::shared_ptr<Job>> gone;
+            {
+                std::lock_guard<std::mutex> lk(qm);
+                for (size_t i = 0; i < q.size();) {
+                    if (q[i]->cancel) { gone.push_back(q[i]); q.erase(q.begin() + i); continue; }
+                    const int want = q[i]->id_slot;
+                    bool idle = false;
+                    for (auto& s : slots) idle |= s->phase == 0 && (want < 0 || want == s->id);
+                    if (idle) { j = q[i]; q.erase(q.begin() + i); break; }
+                    ++i;
+                }
+            }
+            for (auto& g : gone) fail(*g, 499, "cancelled");
+            if (!j) return;
+            std::vector<int> k(e->NS, 0);
+            if (j->cache_prompt) for (int i = 0; i < e->NS; ++i) k[i] = common(*j, i);
+            int lost = 0;
+            for (auto& s : slots) {
+                if (s->phase != 0 || (j->id_slot >= 0 && j->id_slot != s->id)) continue;
+                const Start c = start_in(*j, s->id, k);
+                const int l = std::max(0, e->pos_of(s->id) - (c.from == s->id ? c.pos : 0));
+                if (to < 0 || c.pos > st.pos || (c.pos == st.pos && (l < lost || (l == lost && s->used < slots[to]->used)))) { to = s->id; st = c; lost = l; }
+            }
+            take(*slots[to], j, st);
+        }
+    }
+
+    // a request into an idle slot: checked, and its sequence brought to where the prompt continues
+    void take(Slot& sl, const std::shared_ptr<Job>& jp, const Start& st) {
+        Job& j = *jp;
         Stats& s = j.s;
+        const int n = (int) j.prompt.size(), ctx = e->ctx_max, rows = std::max(1, e->MV);
+        if (n == 0) return fail(j, 400, "the prompt is empty");
+        for (int t : j.prompt) if (t < 0 || t >= e->h.vocab) return fail(j, 400, "a token id is out of range");
+        if (n + rows + 1 >= ctx)
+            return fail(j, 400, "the prompt is " + std::to_string(n) + " tokens; the context holds " + std::to_string(ctx) + " (the server's -c)");
         {
             std::lock_guard<std::mutex> lk(j.mu);
             j.started = true;
             s.t_start = now_ms();
+            s.slot = sl.id;
         }
         ++met.busy;
-        const int n = (int) j.prompt.size(), ctx = e->ctx_max, rows = std::max(1, e->MV);
-        const int V = e->h.vocab;
-        if (n == 0) { --met.busy; return fail(j, 400, "the prompt is empty"); }
-        for (int t : j.prompt) if (t < 0 || t >= V) { --met.busy; return fail(j, 400, "a token id is out of range"); }
-        if (n + rows + 1 >= ctx) {
-            --met.busy;
-            return fail(j, 400, "the prompt is " + std::to_string(n) + " tokens; the context holds " + std::to_string(ctx) +
-                                    " (the server's -c)");
-        }
+        j.parser.start();
         const int room = ctx - n - rows - 1;
-        const int n_max = j.max_tokens < 0 ? room : std::min(j.max_tokens, room);
-        // a sequence is computed in one mode (the Loop's passes or not): another mode starts afresh
-        if (e->loop && j.lmode != e->lmode) {
-            e->lmode = j.lmode;
-            e->reset();
-            snaps->clear();
-        }
-        s.passes = e->loop && e->lmode ? loop_T : 1;
-        // the cache: the longest prefix of the prompt the sequence has, then where to start from
-        int k = 0;
-        if (j.cache_prompt) {
-            const int lim = std::min({(int) e->history.size(), e->pos, n});
-            size_t pi = 0;   // the job's picture at or after k
-            while (k < lim && e->history[k] == j.prompt[k]) {
-                while (pi < j.pics.size() && j.pics[pi].p0 + j.pics[pi].n <= k) ++pi;
-                const uint64_t mine = pi < j.pics.size() && k >= j.pics[pi].p0 ? j.pics[pi].key : 0;
-                if (mine != e->img_key(k)) break;
-                ++k;
-            }
-        }
-        int start = 0;
-        Snapshots::Slot* sn = nullptr;
-        if (j.cache_prompt) {
-            if (e->pos <= k && e->pos < n) start = e->pos;   // the live sequence continues into the prompt
-            Snapshots::Slot* b = snaps->best(k, n);
-            if (b && b->pos > start) { sn = b; start = b->pos; }
-        }
-        // a picture is read whole or taken whole from the cache
-        for (const Pic& pc : j.pics)
-            if (pc.p0 < start && pc.p0 + pc.n > start) { start = 0; sn = nullptr; }
+        sl.job = jp;
+        sl.phase = 1;
+        sl.used = ++slot_tick;
+        sl.n = n;
+        sl.n_max = j.max_tokens < 0 ? room : std::min(j.max_tokens, room);
+        sl.start = sl.at = st.pos;
+        sl.logits.clear();
+        if (st.pos == n && st.sn) sl.logits = st.sn->logits;
+        sl.pic = 0;
+        sl.snap_ms = 0;
+        sl.ring_n = 0;
+        sl.snap_end = false;
         const double t0 = now_ms();
-        if (sn) snaps->restore(*sn);
-        else if (start == 0) { e->reset(); snaps->clear(); }
-        snaps->drop_above(start);
-        e->trim_spans(start);
-        s.restore_ms = now_ms() - t0;
-        // the pictures not in the cache: through the reader, their tokens' rows to the engine
-        {
-            const double tp = now_ms();
-            for (Pic& pc : j.pics) {
-                if (pc.p0 < start) continue;
-                int nx = 0, ny = 0;
-                std::string err;
-                if (!vision || !vision->encode_file(pc.bytes.data(), pc.bytes.size(), nx, ny, err)) {
-                    --met.busy;
-                    e->trim_spans(start);
-                    return fail(j, 400, "picture " + std::to_string(&pc - j.pics.data() + 1) + ": " + (vision ? err : "no picture reader"));
-                }
-                if (nx != pc.nx || ny != pc.ny) { --met.busy; e->trim_spans(start); return fail(j, 500, "picture reader: unexpected token grid"); }
-                pc.emb.assign(vision->out_h, vision->out_h + (size_t) pc.n * e->h.E);
-                e->spans.push_back({pc.p0, pc.n, nx, ny, pc.key, pc.emb.data()});
-                ++s.pictures;
-                s.picture_tokens += pc.n;
-            }
-            s.picture_ms = now_ms() - tp;
+        e->select(sl.id);
+        if (st.from != sl.id && st.sn) {   // another chat's beginning
+            snaps->drop_above(0);
+            e->copy_prefix(st.from, st.pos);
         }
-        s.cache_n = start;
-        s.prompt_n = n - start;
-        const double t1 = now_ms();
-        const double cb0 = e->cpu_b_ms;
-        const long long ci0 = e->cpu_b_experts;
-        double snap_ms = 0;
-        auto snapshot = [&](bool logits) { const double a = now_ms(); snaps->save(logits); snap_ms += now_ms() - a; };
-        bool snap_end = false;   // the prompt's end is saved once the first token is out
-        if (start == n) {
-            std::memcpy(e->logits_h, sn->logits.data(), (size_t) V * 4);
+        if (st.sn) snaps->restore(*st.sn);
+        else if (st.pos == 0) e->reset();
+        if (e->loop) e->lmode = j.lmode;
+        snaps->drop_above(st.pos);
+        e->trim_spans(st.pos);
+        s.passes = e->loop && e->lmode ? loop_T : 1;
+        s.restore_ms = now_ms() - t0;
+        s.cache_n = st.pos;
+        s.prompt_n = n - st.pos;
+        while (sl.pic < j.pics.size() && j.pics[sl.pic].p0 < st.pos) ++sl.pic;   // those are in the cache
+        show(sl);
+    }
+
+    // the next piece of a slot's prompt: a picture through the reader, or tokens (all that are left; when other chats
+    // are answering, few enough that they do not wait long); after the last one the first token
+    void piece(Slot& sl, bool others) {
+        Job& j = *sl.job;
+        Stats& s = j.s;
+        e->select(sl.id);
+        if (j.cancel || g_stop) { j.finish = "cancelled"; return finish(sl); }
+        const double t0 = now_ms();
+        if (sl.pic < j.pics.size()) {   // its tokens' rows to the engine
+            Pic& pc = j.pics[sl.pic];
+            int nx = 0, ny = 0;
+            std::string err;
+            if (!vision || !vision->encode_file(pc.bytes.data(), pc.bytes.size(), nx, ny, err)) return drop(sl, 400, "picture " + std::to_string(sl.pic + 1) + ": " + (vision ? err : "no picture reader"));
+            if (nx != pc.nx || ny != pc.ny) return drop(sl, 500, "picture reader: unexpected token grid");
+            pc.emb.assign(vision->out_h, vision->out_h + (size_t) pc.n * e->h.E);
+            e->spans.push_back({pc.p0, pc.n, nx, ny, pc.key, pc.emb.data()});
+            ++sl.pic;
+            std::lock_guard<std::mutex> lk(j.mu);
+            ++s.pictures;
+            s.picture_tokens += pc.n;
+            s.picture_ms += now_ms() - t0;
+            return;
+        }
+        if (sl.at == sl.n) {   // the whole prompt was in the cache, its logits with the snapshot
+            std::memcpy(e->logits_h, sl.logits.data(), (size_t) e->h.vocab * 4);
             s.path = "cache";
         } else {
-            const int sp = (int) j.static_tokens;
-            if (j.cache_prompt && sp >= start + 512 && sp < n && !snaps->has(sp)) {
-                s.path = prefill(j.prompt, start, sp, false);
-                snapshot(false);
-                s.path += "+" + prefill(j.prompt, sp, n, true);
-            } else s.path = prefill(j.prompt, start, n, true);
-            snap_end = true;
+            const double cb0 = e->cpu_b_ms;
+            const long long ci0 = e->cpu_b_experts;
+            const int a = sl.at, sp = (int) j.static_tokens;
+            int b = sl.n;
+            const bool to_static = j.cache_prompt && sp >= sl.start + 512 && sp < sl.n && a < sp && !snaps->has(sp);
+            if (to_static) b = sp;
+            if (others) {
+                const bool big = lp && e->lp_ok && b - a >= lp->min_tokens;
+                const int most = big ? std::max(8192, (8192 + a / 4) / 4096 * 4096) : 256;
+                if (b - a > most + (big ? lp->min_tokens : 0)) b = a + most;
+            }
+            const char* how = prefill(j.prompt, a, b, b == sl.n);
+            sl.at = b;
+            const double ms = now_ms() - t0;
+            {
+                std::lock_guard<std::mutex> lk(j.mu);
+                s.prefill_ms += ms;
+                s.cpu_prefill_ms += e->cpu_b_ms - cb0;
+                s.cpu_items += e->cpu_b_experts - ci0;
+                if (s.path.find(how) == std::string::npos) s.path += (s.path.empty() ? "" : "+") + std::string(how);
+            }
+            if (to_static && b == sp) snapshot(sl, false);
+            sl.snap_end = true;
         }
-        s.prefill_ms = now_ms() - t1 - snap_ms;
-        s.cpu_prefill_ms = e->cpu_b_ms - cb0;
-        s.cpu_items = e->cpu_b_experts - ci0;
-        const long long pk0 = e->picks, cp0 = e->cpu_picks;
-        s.snapshot_ms = snap_ms;
+        show(sl);
+        if (sl.at == sl.n) first_token(sl);
+    }
+    void snapshot(Slot& sl, bool logits) {
+        const double a = now_ms();
+        snaps->save(logits);
+        sl.snap_ms += now_ms() - a;
+    }
+
+    void first_token(Slot& sl) {
+        Job& j = *sl.job;
+        Stats& s = j.s;
+        s.snapshot_ms = sl.snap_ms;
         s.t_prompt = now_ms();
         met.prompt_tokens += s.prompt_n;
         met.cached_tokens += s.cache_n;
-        met.prompt_us += (long long) ((s.t_prompt - s.t_start) * 1000);
-
-        eng::Generator G(*e, mtp, j.smp);
+        met.prompt_us += (long long) (s.prefill_ms * 1000);
+        sl.pk0 = e->picks;
+        sl.cp0 = e->cpu_picks;
+        sl.G = std::make_unique<eng::Generator>(*e, mtp, j.smp);
+        eng::Generator& G = *sl.G;
+        G.slot = sl.id;
         G.draft = draft;
         G.min_p = draft_min_p;
         G.draft_s = draft_s;
         G.min_p_s = draft_min_p_s;
         G.ngram = ngram;
-        G.rb_every = rb_every;
-        G.rb_swaps = rb_swaps;
-        Value lp_cur;
-        if (j.logprobs >= 0) G.on_logits = [&](const float* row, int tk) { lp_cur = logprob_entry(row, tk, j.logprobs); };
-        auto end_snapshot = [&]() {
-            if (snap_end) { snapshot(true); snap_end = false; }
+        if (j.logprobs >= 0) G.on_logits = [this, &sl, &j](const float* row, int tk) { sl.lp_cur = logprob_entry(row, tk, j.logprobs); };
+        sl.cu0 = mtp ? mtp->ms_catchup : 0;
+        sl.phase = 2;
+        G.begin(sl.n_max, [this, &sl](int tk) { return token(sl, tk); });
+        if (sl.snap_end) {   // before the state moves on
+            snapshot(sl, true);
             std::lock_guard<std::mutex> lk(j.mu);
-            s.snapshot_ms = snap_ms;
-        };
-        G.after_first = end_snapshot;
-        const double cu0 = mtp ? mtp->ms_catchup : 0;
-        double ring[32];
-        int ring_n = 0;
-        j.parser.start();
-        G.generate(n_max, [&](int tk) -> bool {
-            const double t = now_ms();
-            const bool stop_tok = tk == eos || tk == im_end || tk == eot;
-            if (!stop_tok) j.parser.feed(tok.piece(tk));
-            chat::Delta d = j.parser.take();
-            ring[ring_n % 32] = t;
-            ++ring_n;
-            {
-                std::lock_guard<std::mutex> lk(j.mu);
-                if (s.n_gen == 0) { s.t_first = t; s.catchup_ms = mtp ? mtp->ms_catchup - cu0 : 0; }
-                ++s.n_gen;
-                s.t_last = t;
-                const int w = std::min(ring_n, 32);
-                const double t_old = ring[(ring_n - w) % 32];
-                s.recent_tps = w > 1 && t > t_old ? (w - 1) * 1000.0 / (t - t_old) : 0;
-                s.rounds = G.st.rounds; s.drafted = G.st.drafted; s.accepted = G.st.accepted; s.ngram_rounds = G.st.ngram_rounds;
-                j.pend.append(std::move(d));
-                j.pend_tok.push_back(tk);
-                j.tokens.push_back(tk);
-                if (j.logprobs >= 0 && !stop_tok) { j.pend_lp.push(lp_cur); j.logprob_list.push(lp_cur); }
-                if (stop_tok || j.parser.stopped) j.finish = "stop";
-                else if (j.cancel || g_stop) j.finish = "cancelled";
-            }
-            j.cv.notify_all();
-            return j.finish.empty();
-        });
-        end_snapshot();   // when no token came out
+            s.snapshot_ms = sl.snap_ms;
+        }
+        if (!G.go) return finish(sl);
+        G.warm();
+        std::lock_guard<std::mutex> lk(j.mu);
+        s.catchup_ms = mtp ? mtp->ms_catchup - sl.cu0 : 0;
+    }
+
+    // a token of a slot's answer: through the parser, to the request's stream; false: the answer ends with it
+    bool token(Slot& sl, int tk) {
+        Job& j = *sl.job;
+        Stats& s = j.s;
+        const eng::GenStats& gs = sl.G->st;
+        const double t = now_ms();
+        const bool stop_tok = tk == eos || tk == im_end || tk == eot;
+        if (!stop_tok) j.parser.feed(tok.piece(tk));
+        chat::Delta d = j.parser.take();
+        sl.ring[sl.ring_n % 32] = t;
+        ++sl.ring_n;
+        {
+            std::lock_guard<std::mutex> lk(j.mu);
+            if (s.n_gen == 0) s.t_first = t;
+            ++s.n_gen;
+            s.t_last = t;
+            const int w = std::min(sl.ring_n, 32);
+            const double t_old = sl.ring[(sl.ring_n - w) % 32];
+            s.recent_tps = w > 1 && t > t_old ? (w - 1) * 1000.0 / (t - t_old) : 0;
+            s.rounds = gs.rounds; s.drafted = gs.drafted; s.accepted = gs.accepted; s.ngram_rounds = gs.ngram_rounds;
+            j.pend.append(std::move(d));
+            j.pend_tok.push_back(tk);
+            j.tokens.push_back(tk);
+            if (j.logprobs >= 0 && !stop_tok) { j.pend_lp.push(sl.lp_cur); j.logprob_list.push(sl.lp_cur); }
+            if (stop_tok || j.parser.stopped) j.finish = "stop";
+            else if (j.cancel || g_stop) j.finish = "cancelled";
+        }
+        j.cv.notify_all();
+        return j.finish.empty();
+    }
+
+    // the slot free again, its conversation kept for the next request
+    void release(Slot& sl) {
+        e->select(sl.id);
         for (auto& sp : e->spans) sp.emb = nullptr;   // the rows were only needed for the prompt (and MTP's catch-up)
+        sl.phase = 0;
+        sl.G.reset();
+        sl.job.reset();
+        --met.busy;
+        show(sl);
+    }
+    void drop(Slot& sl, int status, const std::string& msg) {
+        const std::shared_ptr<Job> j = sl.job;
+        e->trim_spans(e->pos);
+        release(sl);
+        fail(*j, status, msg);
+    }
+    void finish(Slot& sl) {
+        const std::shared_ptr<Job> jp = sl.job;
+        Job& j = *jp;
+        Stats& s = j.s;
+        e->select(sl.id);
+        if (sl.phase == 1) e->trim_spans(e->pos);   // ended while its prompt was read
         j.parser.finish();
         chat::Delta d = j.parser.take();
         {
             std::lock_guard<std::mutex> lk(j.mu);
             j.pend.append(std::move(d));
-            if (j.finish.empty()) j.finish = s.n_gen >= n_max ? "length" : "stop";
+            if (j.finish.empty()) j.finish = s.n_gen >= sl.n_max ? "length" : "stop";
             if (!j.parser.calls.empty() && j.finish == "stop") j.finish = "tool_calls";
             j.reasoning = j.parser.full_reasoning;
             j.content = j.parser.full_content;
             j.calls = j.parser.calls;
-            s.rounds = G.st.rounds; s.drafted = G.st.drafted; s.accepted = G.st.accepted; s.ngram_rounds = G.st.ngram_rounds;
-            s.swaps = G.st.swaps;
+            if (sl.G) {
+                const eng::GenStats& gs = sl.G->st;
+                s.rounds = gs.rounds; s.drafted = gs.drafted; s.accepted = gs.accepted; s.ngram_rounds = gs.ngram_rounds;
+                s.cpu_share = e->picks > sl.pk0 ? (double) (e->cpu_picks - sl.cp0) / (double) (e->picks - sl.pk0) : 0;
+            }
             if (s.n_gen == 0) s.t_first = s.t_last = now_ms();
-            s.cpu_share = e->picks > pk0 ? (double) (e->cpu_picks - cp0) / (double) (e->picks - pk0) : 0;
             j.done = true;
         }
         j.cv.notify_all();
@@ -660,11 +850,11 @@ struct Server {
         met.drafted += s.drafted;
         met.accepted += s.accepted;
         met.gen_us += (long long) ((s.t_last - s.t_first) * 1000);
-        --met.busy;
         const double dec = s.n_gen > 1 && s.t_last > s.t_first ? (s.n_gen - 1) * 1000.0 / (s.t_last - s.t_first) : 0;
-        std::fprintf(stderr, "[%s] prompt %d tokens (%d cached, %d new in %.0f ms%s%s; CPU experts %lld items, %.0f ms), %d generated at %.1f tok/s "
+        const std::string who = parallel > 1 ? " slot " + std::to_string(sl.id) + "," : "";
+        std::fprintf(stderr, "[%s]%s prompt %d tokens (%d cached, %d new in %.0f ms%s%s; CPU experts %lld items, %.0f ms), %d generated at %.1f tok/s "
                      "(CPU %.1f%% of the picks), TTFT %.0f ms",
-                     j.id.c_str(), n, s.cache_n, s.prompt_n, s.prefill_ms, s.path.empty() ? "" : ", ", s.path.c_str(), s.cpu_items, s.cpu_prefill_ms,
+                     j.id.c_str(), who.c_str(), sl.n, s.cache_n, s.prompt_n, s.prefill_ms, s.path.empty() ? "" : ", ", s.path.c_str(), s.cpu_items, s.cpu_prefill_ms,
                      s.n_gen, dec, 100 * s.cpu_share, s.t_first - s.t_recv);
         if (s.pictures) std::fprintf(stderr, ", %d picture%s read (%d tokens) in %.0f ms", s.pictures, s.pictures > 1 ? "s" : "", s.picture_tokens, s.picture_ms);
         if (s.drafted) std::fprintf(stderr, ", drafts %lld/%lld kept (%.0f%%)", s.accepted, s.drafted, 100.0 * s.accepted / s.drafted);
@@ -672,36 +862,142 @@ struct Server {
         if (e->loop) std::fprintf(stderr, ", %d pass%s", s.passes, s.passes > 1 ? "es" : "");
         if (j.smp.wrapped) std::fprintf(stderr, ", thinking budget of %d reached", j.budget);
         std::fprintf(stderr, ", %s\n", j.finish.c_str());
+        release(sl);
+    }
+
+    // What a verify batch of n rows takes against one of another size: the shape measured on the 35B model, corrected by
+    // the rounds since.  How long all of them take follows the text (the share of the experts the CPU computes), so a
+    // time is compared with the going rate (vt_rate) and only what is left is put down to its size; a single slow round
+    // (the first of a graph) moves neither far, and a size that is not used returns to the measured shape.
+    double vt_rate = 1, vt_fix[MT_MAX + 1] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
+    double batch_ms(int n) const {
+        static const double shape[9] = {0, 14.1, 19.4, 22.0, 24.5, 31.3, 34.4, 44.1, 47.0};
+        return shape[std::min(n, 8)] * vt_fix[n];
+    }
+    void batch_took(int n, double ms) {
+        const double r = std::min(2.0, std::max(0.5, ms / (vt_rate * batch_ms(n))));
+        vt_rate *= std::pow(r, 0.1);
+        for (int i = 1; i <= MT_MAX; ++i) vt_fix[i] = i == n ? std::min(1.6, std::max(0.6, vt_fix[i] * std::pow(r, 0.02))) : vt_fix[i] + 0.002 * (1 - vt_fix[i]);
+    }
+
+    // One round of the answers in A (all in one Loop mode, at most MV of them) in one verify batch: a row each for the
+    // last tokens, then as many of the likeliest drafts as bring the most tokens a second.
+    void round_of(std::vector<Slot*>& A) {
+        const int L = (int) A.size(), MV = e->MV;
+        std::vector<int> take_n(L, 0), best_n(L, 0);
+        std::vector<float> cum(L, 1.f);
+        double expect = L, best = L / batch_ms(L);
+        int n = L;
+        for (int m = L + 1; m <= MV; ++m) {   // the drafts in the order of their chance to be kept; the best size of all
+            int bi = -1;
+            float bp = 0;
+            for (int i = 0; i < L; ++i) {
+                const auto& p = A[i]->G->dr_p;
+                if (take_n[i] < (int) p.size() && cum[i] * p[take_n[i]] > bp) { bi = i; bp = cum[i] * p[take_n[i]]; }
+            }
+            if (bi < 0) break;
+            cum[bi] = bp;
+            ++take_n[bi];
+            expect += bp;
+            if (expect / batch_ms(m) > best) { best = expect / batch_ms(m); best_n = take_n; n = m; }
+        }
+        take_n = best_n;
+        std::vector<eng::Engine::Run> runs(L);
+        for (int i = 0; i < L; ++i) {
+            A[i]->G->trim(take_n[i]);
+            const std::vector<int>& t = A[i]->G->rows();
+            runs[i].seq = A[i]->id; runs[i].toks = t.data(); runs[i].n = (int) t.size();
+        }
+        const int grows = e->n_grows;
+        const double t0 = now_ms();
+        e->verify(runs);
+        const double ms = now_ms() - t0;
+        if (e->n_grows == grows) batch_took(n, ms);
+        std::vector<int> keep(L);
+        for (int i = 0; i < L; ++i) keep[i] = A[i]->G->absorb(runs[i].r0);
+        e->accept(keep);
+        // each one's share of the next batch's rows for drafts
+        for (int i = 0; i < L; ++i) { A[i]->G->cap = (MV - 1) / L; A[i]->G->advance(runs[i].r0); }
+    }
+    long long rb_tokens = 0, rb_next = 16;   // tokens answered since the server started, and when to move experts next
+    void rounds(std::vector<Slot*>& A) {
+        long long before = 0, after = 0;
+        for (Slot* s : A) before += s->G->produced;
+        if (rb_every > 0 && rb_tokens >= rb_next) {   // between rounds (the engine idle)
+            rb_next = rb_tokens + rb_every;
+            const int moved = e->rebalance(rb_swaps, 40);
+            for (Slot* s : A) s->job->s.swaps += moved;
+        }
+        if (A.size() == 1) {
+            A[0]->G->cap = MT_MAX;
+            A[0]->G->round();
+        } else
+            for (int mode = 0; mode < 2; ++mode) {
+                std::vector<Slot*> B;
+                for (Slot* s : A) if (s->job->lmode == mode || (!e->loop && mode == 0)) B.push_back(s);
+                for (size_t i = 0; i < B.size(); i += e->MV) {
+                    std::vector<Slot*> part(B.begin() + i, B.begin() + std::min(B.size(), i + (size_t) e->MV));
+                    round_of(part);
+                }
+            }
+        for (Slot* s : A) {
+            after += s->G->produced;
+            show(*s);
+        }
+        rb_tokens += after - before;
+        for (Slot* s : A) if (!s->G->go) finish(*s);
     }
 
     void worker() {
+        double owed = 0;   // how long the answers still go on before the next piece of a prompt
+        std::vector<Slot*> P, A;
         while (!g_stop) {
-            std::shared_ptr<Job> j;
-            {
+            admit();
+            P.clear(); A.clear();
+            for (auto& s : slots) if (s->phase == 1) P.push_back(s.get()); else if (s->phase == 2) A.push_back(s.get());
+            if (P.empty() && A.empty()) {
+                rebalance_idle();
                 std::unique_lock<std::mutex> lk(qm);
                 qcv.wait_for(lk, std::chrono::milliseconds(200), [&] { return !q.empty() || g_stop; });
-                if (q.empty()) continue;
-                j = q.front();
-                q.pop_front();
+                continue;
             }
-            if (j->cancel) { fail(*j, 499, "cancelled"); continue; }
-            process(*j);
-            // between requests, while none waits: the experts the last ones picked from the CPU go to the cards
-            if (rb_idle) {
-                const double t0 = now_ms();
-                int moved = 0;
-                for (;;) {
-                    {
-                        std::lock_guard<std::mutex> lk(qm);
-                        if (!q.empty() || g_stop) break;
-                    }
-                    const int n = e->rebalance(32, 60);
-                    moved += n;
-                    if (n == 0 || now_ms() - t0 > 3000) break;
-                }
-                if (moved) std::fprintf(stderr, "moved %d experts to the cards in %.0f ms (%lld in all)\n", moved, now_ms() - t0, e->n_swaps);
+            if (A.empty()) owed = 0;
+            const double t0 = now_ms();
+            if (!P.empty() && owed <= 0) {   // the one that came first
+                Slot* f = P[0];
+                for (Slot* s : P) if (s->used < f->used) f = s;
+                piece(*f, !A.empty());
+                owed = A.empty() ? 0 : 0.3 * (now_ms() - t0);
+            } else {
+                rounds(A);
+                owed -= now_ms() - t0;
             }
         }
+        for (auto& s : slots) if (s->phase) { if (s->job->finish.empty()) s->job->finish = "cancelled"; finish(*s); }
+    }
+    // between requests, while none waits: the experts the last ones picked from the CPU go to the cards
+    long long rb_seen = 0;
+    void rebalance_idle() {
+        if (!rb_idle || rb_seen == met.requests) return;
+        rb_seen = met.requests;
+        const double t0 = now_ms();
+        int moved = 0;
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(qm);
+                if (!q.empty() || g_stop) break;
+            }
+            const int n = e->rebalance(32, 60);
+            moved += n;
+            if (n == 0 || now_ms() - t0 > 3000) break;
+        }
+        if (moved) std::fprintf(stderr, "moved %d experts to the cards in %.0f ms (%lld in all)\n", moved, now_ms() - t0, e->n_swaps);
+    }
+    // once the engine is loaded
+    void make_slots() {
+        for (int i = 0; i < parallel; ++i) { slots.push_back(std::make_unique<Slot>()); slots.back()->id = i; }
+        std::lock_guard<std::mutex> lk(info_m);
+        info.resize(parallel);
     }
 
     // ---- requests --------------------------------------------------------------------------------------------------
@@ -741,6 +1037,12 @@ struct Server {
         if (b["timings_per_token"].is_bool()) j.timings_per_token = b["timings_per_token"].b;
         j.return_tokens = b["return_tokens"].truthy();
         if (b["cache_prompt"].is_bool()) j.cache_prompt = b["cache_prompt"].b;
+        if (b["id_slot"].is_num()) {
+            j.id_slot = (int) std::max(-1LL, b["id_slot"].integer());
+            if (j.id_slot >= parallel)
+                throw chat::Error("id_slot " + std::to_string(j.id_slot) + ": the server has " + std::to_string(parallel) + " slot" + (parallel > 1 ? "s (0 to " + std::to_string(parallel - 1) + ")" : " (0)") +
+                                  "; start it with a larger --parallel");
+        }
         // the Loop: by the turn (thinking runs the passes), or the request's loop_passes (1: the model alone)
         j.lmode = loop_T > 1 && (thinking || !j.chat) ? 1 : 0;
         if (b["loop_passes"].is_num()) j.lmode = loop_T > 1 && b["loop_passes"].integer() >= 2 ? 1 : 0;
@@ -892,6 +1194,7 @@ struct Server {
                 t.set("image_tokens", s.picture_tokens);
                 t.set("image_ms", Value::fixed(s.picture_ms, 3));
             }
+            if (parallel > 1) t.set("id_slot", s.slot);
             t.set("queue_ms", Value::fixed(s.t_start - s.t_recv, 3));
             t.set("ttft_ms", Value::fixed(s.t_first - s.t_recv, 3));
         }
@@ -1131,7 +1434,8 @@ struct Server {
         o.set("model_path", m.paths.empty() ? "" : m.paths[0]);
         o.set("arch", m.arch);
         o.set("chat_format", fmt == chat::Fmt::Qwen4 ? "qwen4" : "qwen3.5/3.8");
-        o.set("n_ctx", e ? e->ctx_max : 0);
+        o.set("n_ctx", e ? e->ctx_max : 0);   // of each chat
+        o.set("total_slots", parallel);
         o.set("default_reasoning_effort", effort);
         Value sp = Value::object();
         sp.set("mtp", mtp_desc);
@@ -1216,7 +1520,13 @@ struct Server {
             line("requests_deferred", "requests waiting", "gauge", (double) q.size());
         }
         line("n_ctx", "context size", "gauge", e ? e->ctx_max : 0);
-        line("sequence_position", "tokens in the cached sequence", "gauge", e ? e->pos : 0);
+        long long held = 0;
+        {
+            std::lock_guard<std::mutex> lk(info_m);
+            for (const auto& x : info) held += x.n_past;
+        }
+        line("sequence_position", "tokens in the cached sequences", "gauge", (double) held);
+        line("slots", "chats answered at the same time", "gauge", parallel);
         return o;
     }
 
@@ -1256,11 +1566,12 @@ struct Server {
         if (!authorized(r)) return c.json(401, error_body(401, "Invalid API Key"), keep);
         if (r.method == "GET" && (p == "/v1/models" || p == "/models")) return c.json(200, models(), keep);
         if (r.method == "GET" && (p == "/props" || p == "/v1/props")) return c.json(200, props(), keep);
+        if (r.method == "GET" && p == "/slots") return c.json(200, slots_json(), keep);
         if (r.method == "GET" && p == "/metrics") return c.respond(200, "text/plain; version=0.0.4", metrics(), keep);
         if (r.method == "GET" && p == "/") {
             return c.respond(200, "text/plain; charset=utf-8",
                              "autumn-engine: an OpenAI-compatible API (no UI). POST /v1/chat/completions, /v1/completions; GET /v1/models, "
-                             "/health, /props, /metrics; POST /tokenize, /detokenize, /apply-template\n",
+                             "/health, /props, /slots, /metrics; POST /tokenize, /detokenize, /apply-template\n",
                              keep);
         }
         const bool chat_ep = p == "/v1/chat/completions" || p == "/chat/completions";

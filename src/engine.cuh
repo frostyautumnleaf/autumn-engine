@@ -297,11 +297,18 @@ struct Engine {
     Step* step_h = nullptr;
     float *emb_h = nullptr, *ple_h = nullptr, *logits_h = nullptr;
     int* ids_h = nullptr;
-    int ctx_max = 0, max_blocks = 0, local_cap = 0;
-    // the KV is allocated for kv_ctx positions and grows with the sequence up to ctx_max (grow_kv); kv_init: the
-    // positions to start with (0: the whole context)
+    int ctx_max = 0, max_blocks = 0, local_cap = 0;   // ctx_max: the positions one sequence may have; local_cap: a card's KV cells, all sequences'
+    // Several sequences (NS chats, set before load()) live in the engine at once: each has recurrent states of its own
+    // (state sq of every state allocation) and a part of every layer's KV (kv_ctx positions of it, from local cell kb
+    // on every card, its pooled keys from block pb).  The members below that describe a sequence are those of the
+    // current one (cur); select() makes another one current.  A verify batch may carry rows of several.
+    int NS = 1, cur = 0;
+    // the KV is allocated for kv_ctx positions of the sequence and grows with it up to ctx_max (grow_kv); kv_init: the
+    // positions to start with, shared out among the sequences (0: the whole context for each)
     int kv_ctx = 0, kv_init = 0;
-    int nblk = 0;   // the blocks of kpool positions the indexer's pooled keys and scores hold now: kv_ctx's, grown with it
+    int kb = 0, pb = 0;
+    int npb = 0;    // the blocks of kpool positions the indexer's pooled keys hold now, all sequences'
+    int nblk = 0;   // the most blocks one sequence has: the scores' rows
     bool can_grow = false, cpu_pinned = false;
     int n_grows = 0;
     double grow_ms = 0;
@@ -326,10 +333,33 @@ struct Engine {
     bool cpu_active = false;
     std::vector<int> history;   // the tokens of the sequence so far
     int pos = 0;
+    int mtp_lo = 0;             // the first position of the sequence whose row is in the MTP block's KV
     // pictures in the sequence: cells p0 .. p0 + n hold one each (nx x ny tokens, row by row), key identifies it; emb:
     // its tokens' input rows (host, n x E floats) while it is being read, else null
     struct ImgSpan { int p0, n, nx, ny; uint64_t key; const float* emb; };
     std::vector<ImgSpan> spans;
+    // the sequences that are not current: what select() swaps
+    struct Seq {
+        std::vector<int> history;
+        std::vector<ImgSpan> spans;
+        int pos = 0, mtp_lo = 0, h_lo = 0, th_scan = 0, th_pos = INT_MAX, lmode = 0, kv_ctx = 0, kb = 0, pb = 0;
+    };
+    std::vector<Seq> seqs{1};
+    void swap_seq(Seq& q) {
+        std::swap(q.history, history); std::swap(q.spans, spans);
+        std::swap(q.pos, pos); std::swap(q.mtp_lo, mtp_lo); std::swap(q.h_lo, h_lo);
+        std::swap(q.th_scan, th_scan); std::swap(q.th_pos, th_pos); std::swap(q.lmode, lmode);
+        std::swap(q.kv_ctx, kv_ctx); std::swap(q.kb, kb); std::swap(q.pb, pb);
+    }
+    void select(int i) {
+        if (i == cur) return;
+        swap_seq(seqs[cur]);
+        cur = i;
+        swap_seq(seqs[cur]);
+    }
+    // a sequence's position and KV without making it current
+    int pos_of(int i) const { return i == cur ? pos : seqs[i].pos; }
+    int kv_ctx_of(int i) const { return i == cur ? kv_ctx : seqs[i].kv_ctx; }
     // the rope position (t, h, w) of cell p: a picture's tokens sit at (t0, t0 + row, t0 + col) where t0 is the
     // position its first cell would have had; after it, positions go on from t0 + max(nx, ny)
     void rope_pos(int p, int* r) const {
@@ -387,7 +417,6 @@ struct Engine {
     int MV = 0;
     float* logits_v_h = nullptr;
     int* keep_h = nullptr;
-    int v_nb = 0;   // the tokens of the last verify batch (not yet accepted)
     int VB = 0;     // the rows of the verify graph being captured (launch sizes; the buffers are MV rows)
     int HR = 0;     // the h ring's rows (0: none); set before load() by the MTP
     int h_lo = 0;   // the first position whose final streams are in the h ring (the ring holds h_lo .. pos - 1)
@@ -421,6 +450,19 @@ struct Engine {
     }
     int max_steps() const { return loop ? (int) loop->schedule().size() : h.n_layer; }
     LayerC& lc(Card& k, int l, int pass) { return pass ? k.LP[pass - 1][l - loop->cs] : k.L[l]; }
+    // a layer's states as the current sequence has them: the layer with its state pointers moved to that sequence's
+    LayerC view(const LayerC& L) const {
+        LayerC v = L;
+        if (v.state) { v.state += (size_t) cur * L.nv_l * h.sd * h.sd; v.ring += (size_t) cur * (h.conv_k - 1) * L.ch; }
+        if (v.K) {
+            const size_t o = (size_t) kb * h.n_kv * h.hd;
+            v.K += o; v.V += o;
+            v.raw += (size_t) cur * h.kpool * h.idx_dim;
+            v.pooled += (size_t) pb * h.idx_dim;
+        }
+        if (v.pring) v.pring += (size_t) cur * (h.ple_k - 1) * h.ngram * h.HD;
+        return v;
+    }
     // the extra passes' copies take the layer's weights as they are now (the experts are placed after the copies are
     // made, and moved by a rebalance), keeping their own states
     void sync_lp(Card& k) {
@@ -548,7 +590,6 @@ struct Engine {
         if (const char* b = std::getenv("AE_BATCH")) MB = std::max(1, std::min(512, std::atoi(b)));
         max_blocks = (ctx + h.kpool - 1) / h.kpool + 1;
         kv_ctx = ctx;
-        local_cap = (int) kv_local(ctx);
         tok_embd = &m.get("token_embd.weight");
         ple_embd = m.find("per_layer_token_embd.weight");
     }
@@ -731,8 +772,8 @@ struct Engine {
                     L.snap = L.ext = L.pext = nullptr;
                     L.rsnap = nullptr;
                     if (!h.attn[l]) {
-                        L.ring = dalloc<float>((size_t) (h.conv_k - 1) * L.ch);
-                        L.state = dalloc<float>((size_t) L.nv_l * h.sd * h.sd);
+                        L.ring = dalloc<float>((size_t) NS * (h.conv_k - 1) * L.ch);
+                        L.state = dalloc<float>((size_t) NS * L.nv_l * h.sd * h.sd);
                     } else alloc_attn_state(L, c);
                     k.LP[p - 1].push_back(L);
                 }
@@ -744,7 +785,7 @@ struct Engine {
     // the prefill's buffers on a card: MB rows of each activation
     void alloc_batch(Card& k) {
         const size_t B = (size_t) MB, E = h.E, HD = h.HD;
-        if (HR > 0) k.hring = dalloc<float>((size_t) HR * HD);
+        if (HR > 0) k.hring = dalloc<float>((size_t) NS * HR * HD);
         k.bst = dalloc<uint8_t>(16 + B * sizeof(Step));
         k.b_nb = reinterpret_cast<int*>(k.bst);
         k.b_st = reinterpret_cast<Step*>(reinterpret_cast<uint8_t*>(k.bst) + 16);
@@ -795,13 +836,13 @@ struct Engine {
         const size_t V = (size_t) MV, D = 128;
         if (MV > MB) { std::fprintf(stderr, "a verify batch of %d is larger than the batch (%d)\n", MV, MB); std::exit(1); }
         k.logits_v = dalloc<float>(V * (size_t) k.out.rows);
-        k.vact = dalloc<int>(V * h.k); k.vnact = dalloc<int>(1); k.keep = dalloc<int>(1);
+        k.vact = dalloc<int>(V * h.k); k.vnact = dalloc<int>(1); k.keep = dalloc<int>(V);
         each_layer(k, [&](LayerC& L, int l) {
             if (!h.attn[l]) {
                 L.snap = dalloc<float>((V - 1) * L.nv_l * D * D);
-                L.ext = dalloc<float>((size_t) (h.conv_k - 1 + MV) * L.ch);
+                L.ext = dalloc<float>(V * h.conv_k * L.ch);
             } else {
-                L.rsnap = dalloc<__half>((size_t) (h.kpool + MV) * D);
+                L.rsnap = dalloc<__half>(V * (h.kpool + 1) * D);
             }
             if (l == h.ple_layer && &L == &k.L[l]) {
                 L.pext = dalloc<float>(V * h.HD);
@@ -853,8 +894,8 @@ struct Engine {
         std::vector<Cols> oc;
         for (int r = 0; r < ratio; ++r) oc.push_back({(j0 + (int64_t) r * nk) * sd, nkl * sd});
         L.ssm_out = upload_cols(m.get(bname(l, "ssm_out.weight")), oc, c, bname(l, "ssm_out(local)"));
-        L.ring = dalloc<float>((size_t) (K - 1) * L.ch);
-        L.state = dalloc<float>((size_t) L.nv_l * sd * sd);
+        L.ring = dalloc<float>((size_t) NS * (K - 1) * L.ch);
+        L.state = dalloc<float>((size_t) NS * L.nv_l * sd * sd);
     }
 
     void load_attn(LayerC& L, int l, int c) {
@@ -888,8 +929,8 @@ struct Engine {
             kc.kv_used += (kvn * 2 + 255) / 256 * 256;
             if (kc.kv_used > kc.kv_arena_bytes) { std::fprintf(stderr, "the KV allocation is too small\n"); std::exit(1); }
         }
-        L.raw = dalloc<__half>((size_t) h.kpool * h.idx_dim);
-        L.pooled = dalloc<__half>((size_t) nblk * h.idx_dim);
+        L.raw = dalloc<__half>((size_t) NS * h.kpool * h.idx_dim);
+        L.pooled = dalloc<__half>((size_t) npb * h.idx_dim);
         L.scores = dalloc<float>(nblk);
         L.slots = dalloc<int>((size_t) h.top_k + 2 * h.kpool);
         L.nslots = dalloc<int>(1);
@@ -908,7 +949,7 @@ struct Engine {
         if (cw.type != T_F16 && cw.type != T_F32) { std::fprintf(stderr, "ple_conv1d: type %s not read\n", traits(cw.type).name); std::exit(1); }
         CK(cudaMalloc(&L.pconv, cw.nbytes));
         CK(cudaMemcpy(L.pconv, cw.data, cw.nbytes, cudaMemcpyHostToDevice));
-        L.pring = dalloc<float>((size_t) (h.ple_k - 1) * h.ngram * h.HD);
+        L.pring = dalloc<float>((size_t) NS * (h.ple_k - 1) * h.ngram * h.HD);
     }
 
     void load_experts(int c) {
@@ -1244,12 +1285,32 @@ struct Engine {
     // card moves the experts it keeps down in its expert allocation (address space reserved at load, mapped in chunks:
     // the end is given back), the KV and the indexer's pooled keys move to larger allocations, the CPU's copy gets the
     // new experts appended, and every graph is captured again.  About 0.3 s a doubling.
+    // With several sequences each has its own kv_ctx, and only the one that needs more grows.
     size_t kv_local(int ctx) const {
         const int mb = (ctx + h.kpool - 1) / h.kpool + 1;
         return (size_t) ((mb + C - 1) / C + 1) * h.kpool;
     }
     int blocks_of(int ctx) const { return (ctx + h.kpool - 1) / h.kpool + 1; }
     void ensure_kv(int n) { if (n > kv_ctx) grow_kv(n); }
+    // every sequence's part of the KV, for the kv_ctx each has: its first local cell and pooled block, and the totals
+    struct KvPlan { std::vector<int> kb, pb; int cells = 0, blocks = 0, most = 0; };
+    KvPlan kv_plan(const std::vector<int>& ctx) const {
+        KvPlan p;
+        for (int c : ctx) {
+            p.kb.push_back(p.cells); p.pb.push_back(p.blocks);
+            p.cells += (int) kv_local(c);
+            p.blocks += blocks_of(c);
+            p.most = std::max(p.most, blocks_of(c));
+        }
+        return p;
+    }
+    void kv_apply(const std::vector<int>& ctx, const KvPlan& p) {
+        for (int i = 0; i < NS; ++i) {
+            if (i == cur) { kv_ctx = ctx[i]; kb = p.kb[i]; pb = p.pb[i]; }
+            else { seqs[i].kv_ctx = ctx[i]; seqs[i].kb = p.kb[i]; seqs[i].pb = p.pb[i]; }
+        }
+        local_cap = p.cells; npb = p.blocks; nblk = p.most;
+    }
     size_t expert_arena_bytes(int l, int cnt) const {
         if (cnt <= 0) return 0;
         size_t b = 0;
@@ -1418,14 +1479,18 @@ struct Engine {
         flush();
         if (settle) settle();
         for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaDeviceSynchronize()); }
-        const size_t lc_old = (size_t) local_cap, lc_new = kv_local(nc);
+        std::vector<int> ctx_old(NS), ctx_new(NS);
+        for (int i = 0; i < NS; ++i) ctx_old[i] = ctx_new[i] = kv_ctx_of(i);
+        ctx_new[cur] = nc;
+        const KvPlan po = kv_plan(ctx_old), pn = kv_plan(ctx_new);
+        const size_t lc_old = (size_t) po.cells, lc_new = (size_t) pn.cells;
         int na = 0;
         for (int l = 0; l < h.n_layer; ++l) na += h.attn[l] ? 1 : 0;
         if (loop) for (int l = loop->cs; l < loop->ce; ++l) na += h.attn[l] ? loop->T - 1 : 0;
         const size_t kv_new = (size_t) na * 2 * (lc_new * h.n_kv * h.hd * 2 + 256);
-        const int nb_old = nblk, nb_new = blocks_of(nc);
+        const int nb_new = pn.most;
         // the indexer's pooled keys and scores of every attention layer and the batch's scores, for the new blocks
-        const size_t idx_more = ((size_t) na * (h.idx_dim * 2 + 4) + (size_t) MB * 4) * (size_t) (nb_new - nb_old);
+        const size_t idx_more = (size_t) na * h.idx_dim * 2 * (size_t) (pn.blocks - po.blocks) + ((size_t) na * 4 + (size_t) MB * 4) * (size_t) (nb_new - nblk);
         const size_t margin = (size_t) (std::getenv("AE_VRAM_MARGIN_MIB") ? std::atoi(std::getenv("AE_VRAM_MARGIN_MIB")) : 600) << 20;
         // what each card may keep of its experts, then who goes
         std::vector<size_t> room(C, 0);
@@ -1478,8 +1543,14 @@ struct Engine {
                     size_t off = 0;
                     for (size_t i = 0; i < ptrs.size(); ++i) {
                         __half* np = reinterpret_cast<__half*>(nk + off);
-                        if (host.empty()) CK(cudaMemcpy(np, *ptrs[i], ob, cudaMemcpyDeviceToDevice));
-                        else CK(cudaMemcpy(np, host.data() + i * ob, ob, cudaMemcpyHostToDevice));
+                        // each sequence's cells to where its part begins now
+                        const size_t cb = (size_t) h.n_kv * h.hd * 2;
+                        for (int q = 0; q < NS; ++q) {
+                            const size_t n = kv_local(ctx_old[q]) * cb, from = (size_t) po.kb[q] * cb;
+                            uint8_t* to = reinterpret_cast<uint8_t*>(np) + (size_t) pn.kb[q] * cb;
+                            if (host.empty()) CK(cudaMemcpy(to, reinterpret_cast<const uint8_t*>(*ptrs[i]) + from, n, cudaMemcpyDeviceToDevice));
+                            else CK(cudaMemcpy(to, host.data() + i * ob + from, n, cudaMemcpyHostToDevice));
+                        }
                         *ptrs[i] = np;
                         off += (nbt + 255) / 256 * 256;
                     }
@@ -1490,8 +1561,10 @@ struct Engine {
                     // the pooled keys into their larger buffers, the scores (scratch) made again for the new blocks
                     each_layer(k, [&](LayerC& L, int l) {
                         if (!h.attn[l]) return;
-                        __half* np = dalloc<__half>((size_t) nb_new * h.idx_dim);
-                        CK(cudaMemcpy(np, L.pooled, (size_t) nb_old * h.idx_dim * 2, cudaMemcpyDeviceToDevice));
+                        __half* np = dalloc<__half>((size_t) pn.blocks * h.idx_dim);
+                        for (int q = 0; q < NS; ++q)
+                            CK(cudaMemcpy(np + (size_t) pn.pb[q] * h.idx_dim, L.pooled + (size_t) po.pb[q] * h.idx_dim, (size_t) blocks_of(ctx_old[q]) * h.idx_dim * 2,
+                                          cudaMemcpyDeviceToDevice));
                         CK(cudaFree(L.pooled));
                         L.pooled = np;
                         CK(cudaFree(L.scores));
@@ -1506,9 +1579,7 @@ struct Engine {
         cpu_append(was);
         for (int c = 0; c < C; ++c) sync_lp(cards[c]);
         const double t4 = now_ms();
-        kv_ctx = nc;
-        local_cap = (int) lc_new;
-        nblk = nb_new;
+        kv_apply(ctx_new, pn);
         capture_all();
         if (lp_hit) lp_ok = false;
         if (on_placement) on_placement();
@@ -1516,8 +1587,9 @@ struct Engine {
         grow_ms += now_ms() - t0;
         int on_cards = 0;
         for (auto& v : owner) for (int o : v) on_cards += o < 3;
-        std::fprintf(stderr, "the KV grew to %d positions in %.2f s (plan %.0f ms, the cards' experts moved down %.0f ms, KV %.0f ms, the CPU's new experts %.0f ms, "
-                     "graphs %.0f ms): %d experts to the CPU, %d on the cards%s\n", nc, (now_ms() - t0) / 1000.0, t1 - t0, t2 - t1, t3 - t2, t4 - t3,
+        const std::string who = NS > 1 ? " of chat " + std::to_string(cur) : "";
+        std::fprintf(stderr, "the KV%s grew to %d positions in %.2f s (plan %.0f ms, the cards' experts moved down %.0f ms, KV %.0f ms, the CPU's new experts %.0f ms, "
+                     "graphs %.0f ms): %d experts to the CPU, %d on the cards%s\n", who.c_str(), nc, (now_ms() - t0) / 1000.0, t1 - t0, t2 - t1, t3 - t2, t4 - t3,
                      now_ms() - t4, evicted, on_cards, lp_hit ? "; the layer-split prefill is off (its card's experts moved)" : "");
     }
 
@@ -1733,9 +1805,10 @@ struct Engine {
                 CK(cudaFree(nullptr));
                 if (!VArena::supported(c)) can_grow = false;
             }
-            kv_ctx = can_grow ? std::max(kv_init, 4096) : ctx_max;
-            local_cap = (int) kv_local(kv_ctx);
-            nblk = blocks_of(kv_ctx);
+            NS = std::max(1, NS);
+            seqs.resize(NS);
+            const std::vector<int> ctx(NS, can_grow ? std::min(ctx_max, std::max(kv_init / NS, 4096)) : ctx_max);
+            kv_apply(ctx, kv_plan(ctx));
         }
         CK(cudaHostAlloc(&sh, sizeof(ArShared), cudaHostAllocMapped | cudaHostAllocPortable));
         std::memset((void*) sh, 0, sizeof(ArShared));
@@ -1750,7 +1823,7 @@ struct Engine {
         scs[1] = sched(1);
         if (MV > 1) {
             CK(cudaHostAlloc(&logits_v_h, (size_t) MV * h.vocab * 4, cudaHostAllocPortable));
-            CK(cudaHostAlloc(&keep_h, 4, cudaHostAllocPortable));
+            CK(cudaHostAlloc(&keep_h, (size_t) MV * 4, cudaHostAllocPortable));
         }
         if (std::getenv("AE_DBG")) CK(cudaHostAlloc(&dbg, ((size_t) h.n_layer * dbg_w() + 28800) * 4, cudaHostAllocPortable));
         std::vector<std::thread> th;
@@ -1931,7 +2004,7 @@ struct Engine {
                 ul(k, L, LT_BA, k.mixed, E, k.bab, 0, 1, nullptr);
                 k_gdn_conv<<<(L.ch + 255) / 256, 256, 0, k.s>>>(k.loc, L.cw, L.ring, k.convout, L.ch, h.conv_k, k.st);
                 k_gdn_step<<<L.nv_l, 256, 0, k.s>>>(k.convout, k.loc + L.ch, k.bab, k.bab + L.nv_l, L.dt, L.A, L.ssm_norm, L.state, k.gdn_o,
-                                                    L.nk_l, L.nv_l, h.eps);
+                                                    L.nk_l, L.nv_l, h.eps, k.st);
                 if (dbg && c == 0 && l == dbg_layer && !pass) {   // AE_DBG: the DeltaNet's insides at one layer (card 0's heads)
                     float* o = dbg + (size_t) h.n_layer * dbg_w();
                     CK(cudaMemcpyAsync(o, k.loc, L.qkvz.rows * 4, cudaMemcpyDeviceToHost, k.s));
@@ -2130,7 +2203,7 @@ struct Engine {
                 k_gdn_conv_b<<<(L.ch + 255) / 256, 256, 0, k.s>>>(k.loc_b, lq, L.cw, L.ring, k.convout_b, L.ch, h.conv_k, st, nbp);
                 k_gdn_prep_b<<<dim3(L.nk_l, MB), 128, 0, k.s>>>(k.convout_b, L.ch, k.bab_b, k.bab_b + L.nv_l, lba, L.dt, L.A, k.qk_b, k.bd_b,
                                                                 L.nk_l, L.nv_l, h.eps, nbp);
-                k_gdn_rec_b<<<dim3(L.nv_l, 8), 256, 0, k.s>>>(k.qk_b, k.convout_b, L.ch, k.bd_b, L.state, k.os_b, L.nk_l, L.nv_l, nbp);
+                k_gdn_rec_b<<<dim3(L.nv_l, 8), 256, 0, k.s>>>(k.qk_b, k.convout_b, L.ch, k.bd_b, L.state, k.os_b, L.nk_l, L.nv_l, st, nbp);
                 k_gdn_out_b<<<dim3(L.nv_l, MB), 128, 0, k.s>>>(k.os_b, k.loc_b + L.ch, lq, L.ssm_norm, k.gdn_o_b, L.nv_l, h.eps, nbp);
                 gemm(L.ssm_out, k.gdn_o_b, lo, k.part_b, E, nbp, MB, k.s);
                 ul(k, L, LT_SSM_OUT, k.gdn_o_b, lo, k.part_b, E, MB, nbp);
@@ -2305,7 +2378,7 @@ struct Engine {
                 k_gdn_conv_b<<<(L.ch + 255) / 256, 256, 0, k.s>>>(k.loc_b, lq, L.cw, L.ring, k.convout_b, L.ch, h.conv_k, st, nbp, L.ext);
                 k_gdn_prep_b<<<dim3(L.nk_l, VB), 128, 0, k.s>>>(k.convout_b, L.ch, k.bab_b, k.bab_b + L.nv_l, lba, L.dt, L.A, k.qk_b, k.bd_b,
                                                                 L.nk_l, L.nv_l, h.eps, nbp);
-                k_gdn_rec_b<<<dim3(L.nv_l, 8), 256, 0, k.s>>>(k.qk_b, k.convout_b, L.ch, k.bd_b, L.state, k.os_b, L.nk_l, L.nv_l, nbp, L.snap);
+                k_gdn_rec_b<<<dim3(L.nv_l, 8), 256, 0, k.s>>>(k.qk_b, k.convout_b, L.ch, k.bd_b, L.state, k.os_b, L.nk_l, L.nv_l, st, nbp, L.snap);
                 k_gdn_out_b<<<dim3(L.nv_l, VB), 128, 0, k.s>>>(k.os_b, k.loc_b + L.ch, lq, L.ssm_norm, k.gdn_o_b, L.nv_l, h.eps, nbp);
                 gemv_mt_l(L.ssm_out, k.gdn_o_b, lo, k.part_b, E, nbp, VB, k.s);
                 ul(k, L, LT_SSM_OUT, k.gdn_o_b, lo, k.part_b, E, VB, nbp);
@@ -2410,13 +2483,13 @@ struct Engine {
         CK(cudaGraphDestroy(g));
     }
 
-    // the rollback: the keep count in, then every layer's state and rings put back to the batch's token keep - 1
+    // the rollback: the keep counts in, then every layer's states and rings put back to each run's token keep - 1
     void capture_roll(int c) {
         Card& k = cards[c];
         CK(cudaSetDevice(c));
         cudaGraph_t g;
         CK(cudaStreamBeginCapture(k.s, cudaStreamCaptureModeThreadLocal));
-        CK(cudaMemcpyAsync(k.keep, keep_h, 4, cudaMemcpyHostToDevice, k.s));
+        CK(cudaMemcpyAsync(k.keep, keep_h, (size_t) MV * 4, cudaMemcpyHostToDevice, k.s));
         each_layer(k, [&](LayerC& L, int l) {
             if (!cmode && &L != &k.L[l]) return;
             if (!h.attn[l]) k_roll_gdn<<<56, 256, 0, k.s>>>(L.state, L.snap, (size_t) L.nv_l * 128 * 128, L.ring, L.ext, L.ch, h.conv_k, k.b_st, k.b_nb, k.keep);
@@ -2429,28 +2502,45 @@ struct Engine {
         CK(cudaGraphDestroy(g));
     }
 
-    // tokens toks[0 .. n) at the next positions as one verify batch: every token's logits to logits_v_h + t * vocab.
-    // pos does not move until accept().
-    void verify(const int* toks, int n) {
+    // One verify batch: for each run tokens toks[0 .. n) at sequence seq's next positions (each sequence in one run at
+    // most, all in the same Loop mode); every token's logits to logits_v_h + (r0 + t) * vocab, r0 the run's first row
+    // (set here).  The positions do not move until accept().
+    struct Run { int seq = 0; const int* toks = nullptr; int n = 0; int r0 = 0; };
+    std::vector<Run> v_runs;   // the last verify batch's
+    void verify(std::vector<Run>& runs) {
         flush();
+        int n = 0;
+        for (auto& r : runs) {
+            if (r.n < 1) { std::fprintf(stderr, "verify: an empty run\n"); std::exit(1); }
+            r.r0 = n;
+            n += r.n;
+        }
         if (n < 1 || n > MV) { std::fprintf(stderr, "verify: %d tokens (at most %d)\n", n, MV); std::exit(1); }
-        if (pos + n > ctx_max) { std::fprintf(stderr, "context full (%d)\n", ctx_max); std::exit(1); }
-        ensure_kv(pos + n);
+        for (const auto& r : runs) {   // the KV first: when it grows every sequence's part moves
+            select(r.seq);
+            if (pos + r.n > ctx_max) { std::fprintf(stderr, "context full (%d)\n", ctx_max); std::exit(1); }
+            ensure_kv(pos + r.n);
+        }
         *reinterpret_cast<int*>(bst_h) = n;
         Step* sts = reinterpret_cast<Step*>(bst_h + 16);
-        history.resize(pos);
-        for (int t = 0; t < n; ++t) {
-            const int p = pos + t;
-            history.push_back(toks[t]);
-            sts[t] = make_step(p);
-            dequant_row(*tok_embd, toks[t], emb_b_h + (size_t) t * h.E);
-            if (h.ple_layer >= 0) ple_rows(toks[t], p, ple_b_h + (size_t) t * h.E);
+        for (const auto& r : runs) {
+            select(r.seq);
+            history.resize(pos);
+            for (int t = 0; t < r.n; ++t) {
+                const int p = pos + t, q = r.r0 + t;
+                history.push_back(r.toks[t]);
+                sts[q] = make_step(p);
+                sts[q].r0 = r.r0; sts[q].rn = r.n;
+                dequant_row(*tok_embd, r.toks[t], emb_b_h + (size_t) q * h.E);
+                if (h.ple_layer >= 0) ple_rows(r.toks[t], p, ple_b_h + (size_t) q * h.E);
+            }
         }
+        v_mode = lmode;
         const double tv = now_ms();
         for (int c = 0; c < C; ++c) {
             const double t0 = now_ms();
             CK(cudaSetDevice(c));
-            CK(cudaGraphLaunch(cards[c].gvn[lmode][n], cards[c].s));
+            CK(cudaGraphLaunch(cards[c].gvn[v_mode][n], cards[c].s));
             t_launch[c] += now_ms() - t0;
         }
         ++n_launch;
@@ -2459,33 +2549,49 @@ struct Engine {
         t_sync += now_ms() - t1;
         t_verify[n] += now_ms() - tv;
         ++n_verify[n];
-        v_nb = n;
+        v_runs = runs;
     }
-    // the first n_keep tokens of the last verify batch stay: pos moves on by n_keep, the states roll back when fewer
-    // than all stay (the rollback runs on the cards' streams; the next graph there follows it)
-    void accept(int n_keep) {
-        if (n_keep < 1 || n_keep > v_nb) { std::fprintf(stderr, "accept: %d of %d\n", n_keep, v_nb); std::exit(1); }
-        const auto& S = scs[lmode];
-        for (size_t si = 0; si < S.size(); ++si)
-            for (int t = 0, l = S[si].first; t < n_keep; ++t)
-                for (int j = 0; j < h.k; ++j) {
-                    const int e = ids_b_h[(si * MB + t) * h.k + j];
-                    if (e < 0 || e >= h.n_expert) continue;
-                    ++counts[l][e];
-                    recent[l][e] += 1.f;
-                    ++picks;
-                    cpu_picks += owner[l][e] == 3;
-                    ++own_picks[owner[l][e]];
-                }
-        if (n_keep < v_nb) {
-            *keep_h = n_keep;
-            for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaGraphLaunch(cards[c].groll[lmode], cards[c].s)); }
+    int v_mode = 0;   // the last verify batch's Loop mode
+    // the first n_keep[i] tokens of the last verify batch's run i stay: the sequences' positions move on by them, the
+    // states roll back where fewer than all stay (the rollback runs on the cards' streams; the next graph there follows it)
+    void accept(const std::vector<int>& n_keep) {
+        if (n_keep.size() != v_runs.size()) { std::fprintf(stderr, "accept: %zu runs of %zu\n", n_keep.size(), v_runs.size()); std::exit(1); }
+        const auto& S = scs[v_mode];
+        bool roll = false;
+        for (size_t i = 0; i < v_runs.size(); ++i) {
+            const Run& r = v_runs[i];
+            const int kp = n_keep[i];
+            if (kp < 1 || kp > r.n) { std::fprintf(stderr, "accept: %d of %d\n", kp, r.n); std::exit(1); }
+            for (size_t si = 0; si < S.size(); ++si)
+                for (int t = r.r0, l = S[si].first; t < r.r0 + kp; ++t)
+                    for (int j = 0; j < h.k; ++j) {
+                        const int e = ids_b_h[(si * MB + t) * h.k + j];
+                        if (e < 0 || e >= h.n_expert) continue;
+                        ++counts[l][e];
+                        recent[l][e] += 1.f;
+                        ++picks;
+                        cpu_picks += owner[l][e] == 3;
+                        ++own_picks[owner[l][e]];
+                    }
+            keep_h[r.r0] = kp;
+            roll |= kp < r.n;
         }
-        pos += n_keep;
-        recent_tokens += n_keep;
-        history.resize(pos);
-        v_nb = 0;
+        if (roll) for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaGraphLaunch(cards[c].groll[v_mode], cards[c].s)); }
+        for (size_t i = 0; i < v_runs.size(); ++i) {
+            select(v_runs[i].seq);
+            pos += n_keep[i];
+            recent_tokens += n_keep[i];
+            history.resize(pos);
+        }
+        v_runs.clear();
     }
+    // the same for the current sequence alone
+    void verify(const int* toks, int n) {
+        std::vector<Run> r(1);
+        r[0].seq = cur; r[0].toks = toks; r[0].n = n;
+        verify(r);
+    }
+    void accept(int n_keep) { accept(std::vector<int>(1, n_keep)); }
 
     // the prompt's tokens from the next position on, a batch of up to MB at a time; logits of the last token to
     // logits_h when want_logits
@@ -2506,6 +2612,7 @@ struct Engine {
                 history.resize(p);
                 history.push_back(tok);
                 sts[t] = make_step(p);
+                sts[t].rn = nb;
                 input_row(tok, p, emb_b_h + (size_t) t * h.E);
                 if (h.ple_layer >= 0) ple_rows(tok, p, ple_b_h + (size_t) t * h.E);
             }
@@ -2548,6 +2655,8 @@ struct Engine {
         rope_pos(p, s.rp);
         rope_pos((p / h.kpool) * h.kpool, s.bp);
         s.closed = closed_at(p);
+        s.sq = cur; s.kb = kb; s.pb = pb;
+        s.r0 = 0; s.rn = 1;
         return s;
     }
     // the n-gram hash rows of token `tok` at position p: the token and up to ngram-1 before it (from history); an EOS (or
@@ -2612,7 +2721,40 @@ struct Engine {
         recent_tokens += 1;
     }
 
-    // a new sequence: positions from 0, the recurrent states and conv histories cleared (the KV cache is overwritten)
+    // the current sequence takes sequence `from`'s first n positions: their KV, the indexer's keys of their blocks, the
+    // tokens and pictures.  The recurrent states are not copied: a snapshot of `from` at n goes in after this.
+    void copy_prefix(int from, int n) {
+        if (from == cur) return;
+        flush();
+        ensure_kv(n);
+        const Seq& q = seqs[from];
+        const int nb = (n + h.kpool - 1) / h.kpool;
+        const size_t rowB = (size_t) h.n_kv * h.hd;
+        for (int c = 0; c < C; ++c) {
+            Card& k = cards[c];
+            CK(cudaSetDevice(c));
+            const size_t cells = nb > c ? (size_t) ((nb - c + C - 1) / C) * h.kpool : 0;
+            each_layer(k, [&](LayerC& L, int l) {
+                if (!h.attn[l]) return;
+                if (cells)
+                    for (__half* p : {L.K, L.V})
+                        CK(cudaMemcpyAsync(p + (size_t) kb * rowB, p + (size_t) q.kb * rowB, cells * rowB * 2, cudaMemcpyDeviceToDevice, k.s));
+                CK(cudaMemcpyAsync(L.pooled + (size_t) pb * h.idx_dim, L.pooled + (size_t) q.pb * h.idx_dim, (size_t) (n / h.kpool) * h.idx_dim * 2,
+                                   cudaMemcpyDeviceToDevice, k.s));
+            });
+        }
+        for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(cards[c].s)); }
+        history.assign(q.history.begin(), q.history.begin() + n);
+        spans = q.spans;
+        for (auto& sp : spans) sp.emb = nullptr;
+        trim_spans(n);
+        th_scan = 0; th_pos = INT_MAX;
+        pos = n;
+        h_lo = n;
+        lmode = q.lmode;
+    }
+
+    // the current sequence anew: positions from 0, its recurrent states and conv histories cleared (the KV cache is overwritten)
     void reset() {
         flush();
         pos = 0;
@@ -2622,8 +2764,9 @@ struct Engine {
         for (int c = 0; c < C; ++c) {
             CK(cudaSetDevice(c));
             each_layer(cards[c], [&](LayerC& L, int) {
-                if (L.state) CK(cudaMemset(L.state, 0, (size_t) L.nv_l * h.sd * h.sd * 4));
-                if (L.ring) CK(cudaMemset(L.ring, 0, (size_t) (h.conv_k - 1) * L.ch * 4));
+                const LayerC v = view(L);
+                if (v.state) CK(cudaMemset(v.state, 0, (size_t) L.nv_l * h.sd * h.sd * 4));
+                if (v.ring) CK(cudaMemset(v.ring, 0, (size_t) (h.conv_k - 1) * L.ch * 4));
             });
         }
     }

@@ -1702,7 +1702,7 @@ struct Lp {
     // (its counts on the card)
     void layer(LpDev& d, int l, int pass, int sl, int s0, int n, int j) {
         LpLayer& Y = L[l];
-        LayerC& LC = pass ? e.cards[d.dev].LP[pass - 1][l - e.loop->cs] : e.cards[d.dev].L[l];
+        LayerC LC = dec(d.dev, l, pass);
         float* y_state = pass ? Y.xstate : Y.state;
         float* y_ring = pass ? Y.xring : Y.ring;
         __half* y_K = pass ? Y.xK : Y.K;
@@ -1763,7 +1763,7 @@ struct Lp {
             else if (rec_rw == 8) k_gdn_rec_lp<8><<<dim3(nv, 2), 256, 0, d.s>>>(qk, convout, Y.ch, bd, y_state, os, nk, nv, nb);
             else if (rec_rw == 4) k_gdn_rec_lp<4><<<dim3(nv, 4), 256, 0, d.s>>>(qk, convout, Y.ch, bd, y_state, os, nk, nv, nb);
             else if (rec_rw == 2) k_gdn_rec_lp<2><<<dim3(nv, 8), 256, 0, d.s>>>(qk, convout, Y.ch, bd, y_state, os, nk, nv, nb);
-            else k_gdn_rec_b<<<dim3(nv, 8), 256, 0, d.s>>>(qk, convout, Y.ch, bd, y_state, os, nk, nv, nb);
+            else k_gdn_rec_b<<<dim3(nv, 8), 256, 0, d.s>>>(qk, convout, Y.ch, bd, y_state, os, nk, nv, st, nb);
             k_gdn_out_b<<<dim3(nv, n), 128, 0, d.s>>>(os, loc + Y.ch, lq, LC.ssm_norm, go, nv, h.eps, nb);
             if (dbg_here && l == e.dbg_layer) {
                 float* o = e.dbg + (size_t) h.n_layer * e.dbg_w();
@@ -1923,6 +1923,7 @@ struct Lp {
         s.closed = e.closed_at(p);
         e.rope_pos(p, s.rp);
         e.rope_pos((p / h.kpool) * h.kpool, s.bp);
+        s.rn = 1 << 30;         // one sequence's rows, however the chunk is cut into batches
         return s;
     }
 
@@ -2100,8 +2101,9 @@ struct Lp {
     float* u_ring(int l, int p) { return p ? L[l].xring : L[l].ring; }
     __half* u_K(int l, int p) { return p ? L[l].xK : L[l].K; }
     __half* u_V(int l, int p) { return p ? L[l].xV : L[l].V; }
-    // the decode's layer of a state on card c
-    LayerC& dec(int c, int l, int p) { return p ? e.cards[c].LP[p - 1][l - e.loop->cs] : e.cards[c].L[l]; }
+    // the decode's layer of a state on card c, its states the engine's current sequence's (the steps here have sq, kb and
+    // pb 0: the pointers carry the offsets)
+    LayerC dec(int c, int l, int p) const { return e.view(p ? e.cards[c].LP[p - 1][l - e.loop->cs] : e.cards[c].L[l]); }
 
     // the prompt toks at positions B .. B + P (B = e.pos: a prompt that continues the sequence starts from the decode's
     // state of its first B positions, see takeover)
@@ -2142,6 +2144,7 @@ struct Lp {
             else { paired = false; N = full; S = std::min(S_cfg, N); }
         }
         if (!paired && !carve(T, nchunks, short_image, false)) return false;
+        if (kv_borrowed) others_kv(false);   // the other sequences' KV out of what the prompt borrows
         ms_carve = now_ms() - tc0;
         e.history.resize(B);
         e.history.insert(e.history.end(), toks.begin(), toks.end());
@@ -2403,10 +2406,11 @@ struct Lp {
             const int cs = (P - 1) / N * N, p0 = std::max(cs, P - e.HR);
             CK(cudaSetDevice(d.dev));
             Card& kd = e.cards[d.dev];
-            k_h_ring<<<dim3(h.HC, P - p0), 256, 0, d.s>>>(d.res, d.pblk, d.pinj, h.HC, h.E, h.HC, nullptr, nullptr, B + cs, p0 - cs, kd.hring, e.HR);
+            k_h_ring<<<dim3(h.HC, P - p0), 256, 0, d.s>>>(d.res, d.pblk, d.pinj, h.HC, h.E, h.HC, nullptr, nullptr, B + cs, p0 - cs, kd.hring + (size_t) e.cur * e.HR * HD, e.HR);
             CK(cudaStreamSynchronize(d.s));
+            const size_t ho = (size_t) e.cur * e.HR * HD;
             for (int c = 0; c < e.C; ++c)
-                if (c != d.dev) CK(cudaMemcpyPeer(e.cards[c].hring, c, kd.hring, d.dev, (size_t) e.HR * HD * 4));
+                if (c != d.dev) CK(cudaMemcpyPeer(e.cards[c].hring + ho, c, kd.hring + ho, d.dev, (size_t) e.HR * HD * 4));
             e.h_lo = B + p0;
         }
         // the last token's streams and pending block (before the hand-over: they may be in the decode's KV)
@@ -2419,6 +2423,7 @@ struct Lp {
             CK(cudaMemcpy(row_h + HD + E, d.pinj + (size_t) t * h.HC, (size_t) h.HC * 4, cudaMemcpyDeviceToHost));
         }
         handover(T);
+        if (kv_borrowed) others_kv(true);
         // the last token through the head on every card, each card's rows
         if (want_logits) {
             for (int c = 0; c < e.C; ++c) {
@@ -2491,6 +2496,47 @@ struct Lp {
         return true;
     }
 
+    // the KV of the sequences that are not the current one, out to RAM before a prompt writes over the decode's KV, and
+    // back after it: the cells their positions fill (each layer's K and V, the Loop's extra passes' too)
+    uint8_t* oth_h = nullptr;
+    size_t oth_bytes = 0;
+    void others_kv(bool back) {
+        if (e.NS < 2) return;
+        const int C = e.C, kp = h.kpool;
+        const size_t rowB = (size_t) h.n_kv * h.hd * 2;
+        struct Piece { int c; uint8_t* p; size_t n; };
+        std::vector<Piece> ps;
+        size_t need = 0;
+        for (int i = 0; i < e.NS; ++i) {
+            if (i == e.cur || e.pos_of(i) <= 0) continue;
+            const int nblk = (e.pos_of(i) + kp - 1) / kp;
+            for (int c = 0; c < C; ++c) {
+                const int cnt = nblk > c ? (nblk - c + C - 1) / C : 0;
+                if (!cnt) continue;
+                e.each_layer(e.cards[c], [&](LayerC& Lc, int l) {
+                    if (!h.attn[l]) return;
+                    for (__half* q : {Lc.K, Lc.V}) {
+                        ps.push_back({c, reinterpret_cast<uint8_t*>(q) + (size_t) e.seqs[i].kb * rowB, (size_t) cnt * kp * rowB});
+                        need += ps.back().n;
+                    }
+                });
+            }
+        }
+        if (need > oth_bytes) {
+            if (oth_h) CK(cudaFreeHost(oth_h));
+            oth_bytes = need + need / 4 + ((size_t) 64 << 20);
+            CK(cudaHostAlloc(&oth_h, oth_bytes, cudaHostAllocPortable));
+        }
+        size_t o = 0;
+        for (const auto& q : ps) {
+            CK(cudaSetDevice(q.c));
+            if (back) CK(cudaMemcpyAsync(q.p, oth_h + o, q.n, cudaMemcpyHostToDevice, e.cards[q.c].s));
+            else CK(cudaMemcpyAsync(oth_h + o, q.p, q.n, cudaMemcpyDeviceToHost, e.cards[q.c].s));
+            o += q.n;
+        }
+        for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(e.cards[c].s)); }
+    }
+
     // the reverse of handover, for a prompt that continues the sequence: the decode's state of positions 0 .. B into
     // RAM (KV blocks from every card into kvh, each layer's blocks by card; the DeltaNet heads and conv channels
     // gathered into each layer's full state in gdn_h), to go into the layers' buffers once they are carved. The
@@ -2533,7 +2579,7 @@ struct Lp {
                 float* sf = reinterpret_cast<float*>(gdn_h + pre_at[uidx(l, ps)]);
                 for (int c = 0; c < C; ++c) {
                     auto [j0, nkl] = split(h.nk, c, C);
-                    LayerC& LCc = dec(c, l, ps);
+                    const LayerC LCc = dec(c, l, ps);
                     CK(cudaSetDevice(c));
                     for (int r = 0; r < ratio; ++r)
                         CK(cudaMemcpyAsync(sf + (size_t) (r * h.nk + j0) * D_ * D_, LCc.state + (size_t) r * nkl * D_ * D_, (size_t) nkl * D_ * D_ * 4,
@@ -2648,7 +2694,7 @@ struct Lp {
                 const float* sf = reinterpret_cast<const float*>(stage);
                 for (int c = 0; c < C; ++c) {
                     auto [j0, nkl] = split(h.nk, c, C);
-                    LayerC& LCc = dec(c, l, ps);
+                    const LayerC LCc = dec(c, l, ps);
                     CK(cudaSetDevice(c));
                     for (int r = 0; r < ratio; ++r)
                         CK(cudaMemcpy(LCc.state + (size_t) r * nkl * D_ * D_, sf + (size_t) (r * h.nk + j0) * D_ * D_, (size_t) nkl * D_ * D_ * 4,
@@ -2667,11 +2713,11 @@ struct Lp {
             if (l == h.ple_layer && ps == 0) {
                 const size_t n = (size_t) (h.ple_k - 1) * h.ngram * h.HD * 4;
                 CK(cudaSetDevice(own));
-                CK(cudaMemcpy(stage, e.cards[own].L[l].pring, n, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(stage, dec(own, l, 0).pring, n, cudaMemcpyDeviceToHost));
                 for (int c = 0; c < C; ++c) {
                     if (c == own) continue;
                     CK(cudaSetDevice(c));
-                    CK(cudaMemcpy(e.cards[c].L[l].pring, stage, n, cudaMemcpyHostToDevice));
+                    CK(cudaMemcpy(dec(c, l, 0).pring, stage, n, cudaMemcpyHostToDevice));
                 }
             }
         }
