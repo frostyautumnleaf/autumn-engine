@@ -65,20 +65,48 @@ CHATS = {
               call("write_file", {"path": "a.py", "text": "if a < b:\n    print('é', \"<\\n>\")\n", "options": {"deep": [1, 2.5, None, True]}}, 2)]),
               T("rain & wind"), T("written", 2), A("Done."), U("Good")],
 }
+# system messages behind the first turns, as a chat program tells the model of a tool that was switched on or off
+LATE = {
+    "late system": [S("Be kind."), U("One?"), A("Two.", reasoning_content="They ask."), S(" The tool write_file is now off.\n"), U("Three?")],
+    "late system, none at the head": [U("One?"), A("Two."), S("The tool write_file is now off."), U("Three?"), A("Four."), S("It is on."), U("Five?")],
+    "late system behind a tool's result": [S("s"), U("Weather?"), A("", tool_calls=[call("get_weather", {"city": "Paris"})]), T("sunny"), S("Off."), U("And?")],
+    "late system of the role developer, with control words": [S("s"), U("One?"), A("Two."), {"role": "developer", "content": [part("a "), part(EVIL)]}, U("Three?")],
+}
 KW = [{}, {"reasoning_effort": "low"}, {"chat_template_kwargs": {"enable_thinking": False}}, {"chat_template_kwargs": {"enable_thinking": True, "preserve_thinking": False}}]
 
 own = gguf_string(model, "tokenizer.chat_template")
 f_own = os.path.join(tmp, "own.jinja")
 open(f_own, "w").write(own)
-cases = [(n, t, k, dict({"messages": m}, **({"tools": TOOLS} if t else {}), **k)) for n, m in CHATS.items() for t in (0, 1) for k in KW]
-with ThreadPoolExecutor(8) as ex:
-    a = list(ex.map(lambda c: ask(c[3], "--tokens"), cases))
-    b = list(ex.map(lambda c: ask(c[3], "--tokens", "--chat-template-file", f_own), cases))
-same = [x[:2] == y[:2] and x[0] == 0 for x, y in zip(a, b)]
-bad = [(c, x, y) for c, x, y, ok in zip(cases, a, b, same) if not ok]
-check("the model's own template as a file: %d of %d prompts the same, tokens and static part too" % (sum(same), len(same)), not bad)
-for c, x, y in bad[:3]:
-    print("  ", c[:3], "\n   written out:", repr(x)[-500:], "\n   template:   ", repr(y)[-500:])
+# Qwen3.8's template refuses a late system message; the written-out format takes it, as the template does with this one change
+REFUSES, WRITES = "raise_exception('System message must be at the beginning.')", "'<|im_start|>system\\n' + content + '<|im_end|>\\n'"
+f_late = os.path.join(tmp, "late.jinja")
+open(f_late, "w").write(own.replace(REFUSES, WRITES))
+
+
+def compare(name, chats, file):
+    cases = [(n, t, k, dict({"messages": m}, **({"tools": TOOLS} if t else {}), **k)) for n, m in chats.items() for t in (0, 1) for k in KW]
+    with ThreadPoolExecutor(8) as ex:
+        a = list(ex.map(lambda c: ask(c[3], "--tokens"), cases))
+        b = list(ex.map(lambda c: ask(c[3], "--tokens", "--chat-template-file", file), cases))
+    same = [x[:2] == y[:2] and x[0] == 0 for x, y in zip(a, b)]
+    bad = [(c, x, y) for c, x, y, ok in zip(cases, a, b, same) if not ok]
+    check("%s: %d of %d prompts the same, tokens and static part too" % (name, sum(same), len(same)), not bad)
+    for c, x, y in bad[:3]:
+        print("  ", c[:3], "\n   written out:", repr(x)[-500:], "\n   template:   ", repr(y)[-500:])
+    return cases
+
+
+cases = compare("the model's own template as a file", CHATS, f_own)
+cases += compare("system messages later in the chat", LATE, f_late)
+for n, m in LATE.items():   # what was read in front of one stays as it was, so the prompt cache goes on from there
+    at = next(i for i, x in enumerate(m) if i and x["role"] in ("system", "developer"))
+    x, y = (ask({"messages": q, "tools": TOOLS, "add_generation_prompt": False}) for q in (m[:at], m))
+    check(n + ": the prompt in front of it is the same", x[0] == y[0] == 0 and len(x[1]) > 100 and y[1].startswith(x[1]), repr((x, y))[:300])
+if REFUSES in own:
+    r = ask({"messages": LATE["late system"]}, "--chat-template-file", f_own)
+    check("the model's template as a file still refuses one", r[0] == 1 and "must be at the beginning" in r[2], repr(r)[:300])
+r = ask({"messages": [U("a"), A("b"), {"role": "system", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}, U("c")]})
+check("a picture in a late system message is refused", r[0] == 1, repr(r)[:300]) if REFUSES in own else None
 r = ask({"messages": CHATS["question"]}, "--chat-template", own)
 check("the same as text in the argument", r == ask({"messages": CHATS["question"]}, "--chat-template-file", f_own) and r[0] == 0, repr(r)[:300])
 

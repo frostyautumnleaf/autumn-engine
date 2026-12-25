@@ -413,10 +413,11 @@ inline void render_qwen38(Prompt& P, const js::Value& msgs, const js::Value& too
     for (size_t i = nsys; i < n; ++i) {
         const js::Value& m = msgs.a[i];
         const std::string role = role_of(m);
-        const std::string content = trim(content_text(m["content"], &P, false));
-        if (role == "system") throw Error("System message must be at the beginning.");
-        if (role == "user") {
-            P.t("<|im_start|>user\n");
+        const std::string content = trim(content_text(m["content"], role == "system" ? nullptr : &P, role == "system"));
+        // A system message behind the first turns: the model's template refuses it; here it is a turn of its own where it
+        // stands, so that what was read in front of it stays in the cache.
+        if (role == "user" || role == "system") {
+            P.t("<|im_start|>" + role + "\n");
             P.d(content);
             P.t("<|im_end|>\n");
         } else if (role == "assistant") {

@@ -256,6 +256,24 @@ if want("snapshot"):
     check("snapshot: restored = fresh", r2["choices"][0]["message"]["content"] == r3["choices"][0]["message"]["content"],
           repr(r2["choices"][0]["message"]["content"][:60]) + " vs " + repr(r3["choices"][0]["message"]["content"][:60]))
 
+if want("late"):
+    # a system message in the middle of a chat (a chat program's word that a tool was switched): answered, read, and what was read before it kept.
+    # The question has one certain answer, and only that message tells it: a near-tie would fall either way as experts move between the cards and the CPU.
+    m = [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "Name three rivers in Europe."}]
+    b = dict(tools=tools, temperature=0, max_tokens=120, reasoning_effort="off")
+    s, r1 = chat(m, **b)
+    m += [{"role": "assistant", "content": r1["choices"][0]["message"]["content"]},
+          {"role": "system", "content": "The tool get_weather was switched off by Marguerite."},
+          {"role": "user", "content": "Who switched the tool off? Answer with the first name only."}]
+    s, r2 = chat(m, **b)
+    check("late system message: answered", s == 200, str(r2)[:160])
+    if s == 200:
+        c0, t = r2["choices"][0], r2["timings"]
+        check("late system message: read", not c0["message"].get("tool_calls") and "Marguerite" in (c0["message"]["content"] or ""), json.dumps(c0)[:200])
+        check("late system message: the turns before it from the cache", t["cache_n"] >= r1["usage"]["prompt_tokens"] + r1["usage"]["completion_tokens"] - 2, "cache_n %d of %d" % (t["cache_n"], r2["usage"]["prompt_tokens"]))
+        s, r3 = chat(m, cache_prompt=False, **b)
+        check("late system message: cached = fresh", r3["choices"][0]["message"]["content"] == c0["message"]["content"], repr(r3["choices"][0]["message"]["content"])[:100])
+
 if want("long") and args.code:
     code = open(args.code, encoding="utf-8").read()
     s, r = chat([{"role": "user", "content": code}], temperature=0, max_tokens=300, reasoning_effort="off", cache_prompt=False)

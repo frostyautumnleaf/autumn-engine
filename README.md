@@ -302,6 +302,9 @@ the settings Hugging Face renders chat templates with (`trim_blocks`, `lstrip_bl
   template writes. A picture's part becomes the model's picture tokens, also with a template that knows only text.
 - What it writes the same way in front of every first question (the system message, the tools) is kept in the prompt
   cache, as with the model's own.
+- System messages in the middle of a chat: the engine's own form writes each as a turn where it stands, for Qwen4 as the
+  model's template does. Qwen3.8's template refuses them ("System message must be at the beginning."), so there the
+  engine's own form takes more than the template; that template given as a file still refuses them.
 
 `autumn-engine chat-template MODEL.gguf REQUEST.json [--tokens] [--chat-template-file FILE]` prints the prompt of a
 request without loading the weights. `tests/template_test.py` compares the model's own template, given as a file, with
