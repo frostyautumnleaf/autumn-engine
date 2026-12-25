@@ -8,7 +8,9 @@
 //                                                  does) against all three cards at once (tensor + expert parallel,
 //                                                  with the in-graph all-reduce), and attention over an fp16 KV cache
 #include "base.cuh"
+#include "dequant.h"
 #include "gguf.h"
+#include "q35.h"
 #include "kernels.cuh"
 #include <cuda.h>
 #include "tc.cuh"
@@ -161,43 +163,6 @@ static int n_attn_layers(const Arch& a) { int n = 0; for (int l = 0; l < a.n_lay
 static double kv_bytes_layer(const Arch& a, double ctx) {
     return ctx * ((double) a.n_kv * (a.head_k + a.head_v) + a.idx_k) * 2.0;
 }
-
-// ---- CPU reference --------------------------------------------------------------------------------------------------
-
-static float f16_to_f32(uint16_t h) {
-    uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, f = h & 1023, o;
-    if (e == 0) { if (f == 0) o = s << 31; else { e = 127 - 15 + 1; while (!(f & 1024)) { f <<= 1; --e; } f &= 1023; o = (s << 31) | (e << 23) | (f << 13); } }
-    else if (e == 31) o = (s << 31) | (0xff << 23) | (f << 13);
-    else o = (s << 31) | ((e - 15 + 127) << 23) | (f << 13);
-    float r; std::memcpy(&r, &o, 4); return r;
-}
-static void dequant_bytes(const Tensor& t, const uint8_t* p, float* out) {   // p: a row's bytes, wherever they are
-    const int64_t n = t.ne[0];
-    switch (t.type) {
-        case T_F32: std::memcpy(out, p, n * 4); break;
-        case T_F16: for (int64_t k = 0; k < n; ++k) { uint16_t h; std::memcpy(&h, p + 2 * k, 2); out[k] = f16_to_f32(h); } break;
-        case T_BF16: for (int64_t k = 0; k < n; ++k) { uint16_t h; std::memcpy(&h, p + 2 * k, 2); uint32_t u = (uint32_t) h << 16; std::memcpy(out + k, &u, 4); } break;
-        case T_Q8_0: for (int64_t b = 0; b < n / 32; ++b) { uint16_t h; std::memcpy(&h, p + 34 * b, 2); float d = f16_to_f32(h);
-                for (int k = 0; k < 32; ++k) out[32 * b + k] = d * (float) (int8_t) p[34 * b + 2 + k]; } break;
-        case T_Q6_K: for (int64_t b = 0; b < n / 256; ++b) {
-                const uint8_t* ql = p + 210 * b; const uint8_t* qh = ql + 128; const int8_t* sc = (const int8_t*) (ql + 192);
-                uint16_t hd; std::memcpy(&hd, ql + 208, 2); float d = f16_to_f32(hd); float* y = out + 256 * b;
-                for (int half = 0; half < 2; ++half) {
-                    for (int l = 0; l < 32; ++l) {
-                        int is = l / 16;
-                        int q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
-                        int q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
-                        int q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-                        int q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-                        y[l] = d * sc[is] * q1; y[l + 32] = d * sc[is + 2] * q2; y[l + 64] = d * sc[is + 4] * q3; y[l + 96] = d * sc[is + 6] * q4;
-                    }
-                    y += 128; ql += 64; qh += 32; sc += 8;
-                }
-            } break;
-        default: std::fprintf(stderr, "no CPU reference for %s\n", traits(t.type).name); std::exit(1);
-    }
-}
-static void dequant_row(const Tensor& t, int64_t row, float* out) { dequant_bytes(t, t.data + (size_t) row * t.row_bytes(), out); }
 
 // per card: scratch for the split-over-columns GEMV (partial sums and the finish counter), made before any capture
 static float* g_part[8] = {};
@@ -2975,10 +2940,13 @@ static int serve(const Model& m, int argc, char** argv) {
 
 // the picture reader alone: autumn-engine vision <mmproj.gguf> <picture>... [--cards 0,1,2] [--reps N] [--min-tokens N]
 // [--max-tokens N] [--dump FILE] (the tokens as float32 rows) [--dump-pixels FILE] (the resized picture, RGB bytes)
+// [--pairs] (every two pictures are a pair of a video's frames, one group of tokens) [--resident] (the blocks' weights
+// stay on the cards)
 static int vision_cmd(int argc, char** argv) {
     std::vector<std::string> pics;
     std::vector<int> cards;
     int reps = 3, mn = 1024, mx = 4096;
+    bool pairs = false, resident = false;
     std::string dump, dump_px;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2992,26 +2960,36 @@ static int vision_cmd(int argc, char** argv) {
         else if (a == "--max-tokens") mx = std::stoi(val());
         else if (a == "--dump") dump = val();
         else if (a == "--dump-pixels") dump_px = val();
+        else if (a == "--pairs") pairs = true;
+        else if (a == "--resident") resident = true;
         else pics.push_back(a);
     }
     if (cards.empty()) { int nd = 0; CK(cudaGetDeviceCount(&nd)); for (int c = 0; c < std::min(nd, 3); ++c) cards.push_back(c); }
     vis::Tower T;
+    T.resident = resident;
     T.load(argv[2], cards, mn, mx);
     std::vector<uint8_t> px;
-    for (const auto& p : pics) {
-        FILE* f = std::fopen(p.c_str(), "rb");
-        if (!f) { std::fprintf(stderr, "cannot open %s\n", p.c_str()); return 1; }
+    auto file = [](const std::string& p) {
         std::vector<uint8_t> bytes;
+        FILE* f = std::fopen(p.c_str(), "rb");
+        if (!f) { std::fprintf(stderr, "cannot open %s\n", p.c_str()); std::exit(1); }
         uint8_t buf[1 << 16];
         size_t r;
         while ((r = std::fread(buf, 1, sizeof buf, f)) > 0) bytes.insert(bytes.end(), buf, buf + r);
         std::fclose(f);
+        return bytes;
+    };
+    for (size_t at = 0; at < pics.size(); at += pairs ? 2 : 1) {
+        const std::string& p = pics[at];
+        const std::vector<uint8_t> bytes = file(p), second = pairs && at + 1 < pics.size() ? file(pics[at + 1]) : std::vector<uint8_t>();
         for (int k = 0; k < std::max(1, reps); ++k) {
             T.debug_px = (k == 0 && !dump_px.empty()) ? &px : nullptr;
             int nx = 0, ny = 0;
             std::string err;
             const auto t0 = std::chrono::steady_clock::now();
-            if (!T.encode_file(bytes.data(), bytes.size(), nx, ny, err)) { std::fprintf(stderr, "%s: %s\n", p.c_str(), err.c_str()); return 1; }
+            vis::Raw a = T.read(bytes.data(), bytes.size()), b;
+            if (!second.empty()) b = T.read(second.data(), second.size());
+            if (!T.see(a, second.empty() ? nullptr : &b, nx, ny, err)) { std::fprintf(stderr, "%s: %s\n", p.c_str(), err.c_str()); return 1; }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             std::printf("%s: %dx%d -> %d tokens (%dx%d) on %d card%s: read %.1f ms, resize and patches %.1f ms, tower %.1f ms, in all %.1f ms\n", p.c_str(),
                         T.last_w, T.last_h, nx * ny, nx, ny, T.last_parts, T.last_parts > 1 ? "s" : "", T.t_decode, T.t_prep, T.t_tower, ms);
@@ -3148,6 +3126,7 @@ int main(int argc, char** argv) {
     if (cmd == "cpubench") return cpu_bench(argc, argv);
     if (cmd == "vision") return vision_cmd(argc, argv);
     Model m(argv[2]);
+    if (m.arch == "qwen35" && cmd != "tokenize" && cmd != "inspect") return q35_main(cmd, m, argc, argv);
     if (cmd == "run") return run(m, argc, argv);
     if (cmd == "serve") return serve(m, argc, argv);
     if (cmd == "chat-template") return template_cmd<Server>(m, argc, argv);

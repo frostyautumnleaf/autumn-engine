@@ -50,6 +50,7 @@ struct Kit {
     static constexpr int BACK = 0, BACK_LIVE = 0;   // the recurrent state is of one position
     static constexpr const char* TURN_END = "<|im_end|>";
     static constexpr bool OWN_FORMAT = true;   // chat.h knows the models' chat formats
+    static constexpr bool BARE_TOOLS = false;
     static const char* const* picture() { static const char* const p[] = {"<|image_pad|>", "<|vision_start|>", "<|vision_end|>"}; return p; }
     static srv::Defaults defaults(bool thinking) { return thinking ? srv::Defaults{0.6f, 0.95f, 20} : srv::Defaults{0.7f, 0.8f, 20}; }
     // what a sequence keeps besides its KV, to and from its snapshots (queued on the cards' streams)
@@ -87,7 +88,7 @@ struct Kit {
     static bool fast(const Engine& e, const Prompt* p, int n) { return p && (p->lp ? e.lp_ok : p->st && e.cpu_active) && n >= p->min_tokens; }
     // the most tokens of a prompt read in one go at position a while other chats are being answered
     static int piece(const Prompt& p, int a) { return p.lp ? std::max(8192, (8192 + a / 4) / 4096 * 4096) : p.st->N; }
-    static bool see(Engine&, Tower& t, const std::vector<uint8_t>& file, int& nx, int& ny, std::string& err) { return t.encode_file(file.data(), file.size(), nx, ny, err); }
+    static bool see(Engine&, Tower& t, ae::vis::Raw& a, ae::vis::Raw* b, int& nx, int& ny, std::string& err) { return t.see(a, b, nx, ny, err); }
     // what /metrics says of the experts beside the cards
     template <class Line> static void metrics(const Engine& e, Line&& line) {
         double ms = 0;

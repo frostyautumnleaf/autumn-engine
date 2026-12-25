@@ -38,7 +38,7 @@ public:
         Out o;
         Prompt& P = o.p;
         js::Value v = vars(a);
-        v.set("messages", messages(*a.messages, P.image_urls));
+        v.set("messages", messages(*a.messages, P.pictures));
         jinja::Text x;
         try { x = t_.render(v); }
         catch (const jinja::Error& e) { throw Error(std::string("the chat template: ") + e.what()); }
@@ -63,9 +63,9 @@ public:
         for (const auto& r : P.tmpl)
             for (size_t p = P.text.find(PLACE, r.first); p != std::string::npos && p + sizeof PLACE - 1 <= r.second; p = P.text.find(PLACE, p + 1)) ++P.images;
         P.mark_pictures();
-        if (!pictures_) P.images = (int) P.image_urls.size();
-        if (P.images != (int) P.image_urls.size())
-            throw Error("the chat template wrote " + std::to_string(P.images) + " place" + (P.images == 1 ? "" : "s") + " for " + std::to_string(P.image_urls.size()) + " pictures");
+        if (!pictures_) P.images = (int) P.pictures.size();
+        if (P.images != (int) P.pictures.size())
+            throw Error("the chat template wrote " + std::to_string(P.images) + " place" + (P.images == 1 ? "" : "s") + " for " + std::to_string(P.pictures.size()) + " pictures");
         const size_t end = P.text.find_last_not_of(" \t\r\n") + 1;
         o.open = ends_own(P, end, "<think>");
         o.closed = ends_own(P, end, "</think>");
@@ -78,6 +78,7 @@ public:
     bool uses_tools() const { return t_.uses("tools"); }
     bool takes_pictures() const { return pictures_; }
     const std::string& source() const { return src_; }
+    bool bare_tools = false;   // the tools without the {"type": "function", "function": ...} around each
     std::string trouble;       // what a short conversation without anything special says, when it fails
 
 private:
@@ -119,10 +120,15 @@ private:
         try { return t_.render(v); } catch (const jinja::Error&) { return std::nullopt; }
     }
 
+    static js::Value bare(const js::Value& tools) {
+        js::Value out = js::Value::array();
+        for (const auto& t : tools.a) out.push(t["function"].is_obj() ? t["function"] : t);
+        return out;
+    }
     js::Value vars(const Ask& a) const {
         js::Value v = js::Value::object();
         v.set("messages", js::Value());
-        v.set("tools", a.tools.is_arr() && !a.tools.a.empty() ? a.tools : js::Value());
+        v.set("tools", a.tools.is_arr() && !a.tools.a.empty() ? (bare_tools ? bare(a.tools) : a.tools) : js::Value());
         v.set("documents", js::Value());
         v.set("add_generation_prompt", a.add_gen);
         v.set("bos_token", bos_);
@@ -148,12 +154,12 @@ private:
     }
 
     // the request's messages as Hugging Face's templates take them
-    js::Value messages(const js::Value& in, std::vector<std::string>& urls) const {
+    js::Value messages(const js::Value& in, std::vector<Prompt::Picture>& pics) const {
         js::Value out = js::Value::array();
         for (const auto& m : in.a) {
             js::Value r = js::Value::object();
             for (const auto& kv : m.o) {
-                if (kv.first == "content") r.set("content", content(kv.second, urls));
+                if (kv.first == "content") r.set("content", content(kv.second, pics));
                 else if (kv.first == "role") r.set("role", kv.second.s == "developer" && !developer_ ? js::Value("system") : kv.second);
                 else if (kv.first == "tool_calls") { if (kv.second.is_arr() && !kv.second.a.empty()) r.set("tool_calls", calls(kv.second)); }
                 else if ((kv.first == "reasoning_content" || kv.first == "reasoning") && !kv.second.is_null()) {
@@ -161,7 +167,7 @@ private:
                     r.set("reasoning_content", content_text(kv.second, nullptr, false));
                 } else r.set(kv.first, kv.second);
             }
-            if (!r.find("content")) r.set("content", content(js::Value(), urls));
+            if (!r.find("content")) r.set("content", content(js::Value(), pics));
             out.push(std::move(r));
         }
         return out;
@@ -172,7 +178,7 @@ private:
         p.set("text", s);
         return p;
     }
-    js::Value content(const js::Value& c, std::vector<std::string>& urls) const {
+    js::Value content(const js::Value& c, std::vector<Prompt::Picture>& pics) const {
         if (c.is_null()) return only_parts_ ? js::Value::array() : null_ok_ ? c : js::Value("");
         if (!c.is_arr()) {
             if (!only_parts_) return c;
@@ -182,17 +188,20 @@ private:
         }
         Prompt P;   // the text of the parts, pictures as marks in it (and the complaints about parts nobody can read)
         std::string flat = content_text(c, &P, false);
-        const bool keep = parts_ && (pictures_ || P.image_urls.empty());
+        const bool keep = parts_ && (pictures_ || P.pictures.empty());
         js::Value a = js::Value::array();
-        size_t n = 0;
+        size_t video = 0;
         if (keep)
             for (const auto& it : c.a) {
                 const std::string ty = it["type"].str();
                 if (it.is_str()) a.push(text_part(it.s));
                 else if (ty == "text" || ty == "input_text" || (ty.empty() && it.has("text"))) a.push(text_part(it["text"].str()));
-                else { a.push(picture_part(url_part_)); ++n; }
+                else if (ty == "video_frames") {
+                    for (const auto& w : P.videos[video]) { a.push(text_part(w)); a.push(picture_part(url_part_)); }
+                    ++video;
+                } else a.push(picture_part(url_part_));
             }
-        for (auto& u : P.image_urls) urls.push_back(std::move(u));
+        for (auto& p : P.pictures) pics.push_back(std::move(p));
         if (keep) return a;
         if (!only_parts_) return js::Value(std::move(flat));
         a.push(text_part(flat));

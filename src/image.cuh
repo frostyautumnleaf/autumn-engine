@@ -3,8 +3,10 @@
 // its default decoding (the accurate integer IDCT, the colour planes enlarged with its smoothing filter), so the pixels
 // are Pillow's, which the model's own processor reads pictures with; nvJPEG on the card (AE_JPEG=gpu) is 5-15 ms faster
 // on 1920x1080 but enlarges the colour planes by repeating their samples, which moves pixels at colour edges by up to
-// 91 levels. Base64 for data URIs.
+// 91 levels.
 #pragma once
+#include "base64.h"
+
 #include <cuda_runtime.h>
 #include <nvjpeg.h>
 #include <png.h>
@@ -20,38 +22,6 @@
 
 namespace ae {
 namespace img {
-
-// base64 (standard or URL alphabet; whitespace skipped; padding optional); false on a bad character
-inline bool b64decode(const char* s, size_t n, std::vector<uint8_t>& out) {
-    static int8_t tab[256];
-    static bool init = false;
-    if (!init) {
-        std::memset(tab, -1, sizeof tab);
-        const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for (int i = 0; i < 64; ++i) tab[(uint8_t) a[i]] = (int8_t) i;
-        tab[(uint8_t) '-'] = 62;
-        tab[(uint8_t) '_'] = 63;
-        init = true;
-    }
-    out.clear();
-    out.reserve(n / 4 * 3 + 3);
-    uint32_t acc = 0;
-    int bits = 0;
-    for (size_t i = 0; i < n; ++i) {
-        const uint8_t c = (uint8_t) s[i];
-        if (c == '=') break;
-        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
-        const int v = tab[c];
-        if (v < 0) return false;
-        acc = (acc << 6) | (uint32_t) v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back((uint8_t) (acc >> bits));
-        }
-    }
-    return true;
-}
 
 enum Fmt { F_UNKNOWN = 0, F_PNG, F_JPEG };
 inline Fmt sniff(const uint8_t* p, size_t n) {

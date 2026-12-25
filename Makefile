@@ -11,7 +11,7 @@ JPEG_LIB = $(if $(wildcard /usr/lib/x86_64-linux-gnu/libjpeg.so /usr/lib/libjpeg
 # the units are compiled side by side; their objects stay in build/, a folder for each ARCH
 MAKEFLAGS += -j5
 OBJ = build/$(ARCH)
-UNITS = main.cu gguf.cpp tokenizer.cpp
+UNITS = main.cu q35.cu gguf.cpp tokenizer.cpp
 OBJS = $(UNITS:%=$(OBJ)/%.o)
 
 $(OUT): $(OBJS)

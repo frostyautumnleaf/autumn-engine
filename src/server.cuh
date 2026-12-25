@@ -10,10 +10,12 @@
 #pragma once
 #include "base.cuh"
 #include "chat.h"
+#include "clip.h"
 #include "image.cuh"
 #include "rowfile.h"
 #include "sampler.h"
 #include "template.h"
+#include "vision.cuh"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -32,6 +34,7 @@
 #include <ctime>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -245,11 +248,12 @@ struct Progress {
     double image_part = 0;       // how much of that picture is done, 0 to 1
 };
 
-// a picture of a request: its file and where its tokens go in the prompt
+// a picture of a request: its file and where its tokens go in the prompt.  Two frames of a video are one, too
 struct Pic {
-    std::vector<uint8_t> bytes;
+    std::vector<uint8_t> bytes, next;   // next: the pair's second frame
     int p0 = 0, n = 0, nx = 0, ny = 0;
     uint64_t key = 0;
+    std::future<ae::vis::Raw> raw, raw_next;   // the files being read, ahead of their turn
     std::vector<float> emb;   // its tokens' input rows, once read
 };
 
@@ -290,6 +294,10 @@ struct Job {
     std::vector<int> prompt;
     std::vector<Pic> pics;    // the prompt's pictures, in order
     size_t static_tokens = 0;
+    // where the state is kept for later prompts while this one is read, in order: the end of the static part (when that is
+    // at least `least` tokens on), and the places a request asks for
+    struct Stop { int pos, least; };
+    std::vector<Stop> stops;
     bool cache_prompt = true;
     int max_tokens = -1;
     eng::Sampler smp;
@@ -773,6 +781,18 @@ struct Server {
         show(sl);
     }
 
+    // the next pictures' files read to pixels on threads of their own, while the reader works on the one in front
+    void look_ahead(Job& j, size_t from) {
+        int files = 0;
+        for (size_t i = from; vision && i < j.pics.size() && files < 12; ++i) {
+            Pic& pc = j.pics[i];
+            const auto start = [this](const std::vector<uint8_t>& f) { return std::async(std::launch::async, [t = vision, &f] { return t->read(f.data(), f.size()); }); };
+            if (!pc.raw.valid()) pc.raw = start(pc.bytes);
+            if (!pc.next.empty() && !pc.raw_next.valid()) pc.raw_next = start(pc.next);
+            files += pc.next.empty() ? 1 : 2;
+        }
+    }
+
     // the next piece of a slot's prompt: a picture through the reader, or tokens (all that are left; when other chats
     // are answering, few enough that they do not wait long); after the last one the first token
     void piece(Slot& sl, bool others) {
@@ -786,7 +806,11 @@ struct Server {
             int nx = 0, ny = 0;
             std::string err;
             reading(sl.job, sl.at, sl.at, (int) sl.pic + 1, (int) j.pics.size());
-            if (!vision || !K::see(*e, *vision, pc.bytes, nx, ny, err)) return drop(sl, 400, "picture " + std::to_string(sl.pic + 1) + ": " + (vision ? err : "no picture reader"));
+            look_ahead(j, sl.pic);
+            ae::vis::Raw a, b;
+            if (pc.raw.valid()) a = pc.raw.get();
+            if (pc.raw_next.valid()) b = pc.raw_next.get();
+            if (!vision || !K::see(*e, *vision, a, pc.next.empty() ? nullptr : &b, nx, ny, err)) return drop(sl, 400, "picture " + std::to_string(sl.pic + 1) + ": " + (vision ? err : "no picture reader"));
             if (nx != pc.nx || ny != pc.ny) return drop(sl, 500, "picture reader: unexpected token grid");
             pc.emb.assign(vision->out_h, vision->out_h + (size_t) pc.n * e->h.E);
             e->spans_of(sl.id).push_back({pc.p0, pc.n, nx, ny, pc.key, pc.emb.data()});
@@ -804,10 +828,11 @@ struct Server {
         } else {
             const double cb0 = e->cpu_b_ms;
             const long long ci0 = e->cpu_b_experts;
-            const int a = sl.at, sp = (int) j.static_tokens;
-            int b = sl.n;
-            const bool to_static = j.cache_prompt && sp >= sl.start + 512 && sp < sl.n && a < sp && !snaps->has(sp);
-            if (to_static) b = sp;
+            const int a = sl.at;
+            int b = sl.n, stop = -1;
+            if (j.cache_prompt)
+                for (const Job::Stop& p : j.stops)
+                    if (p.pos > a && p.pos < sl.n && p.pos >= sl.start + p.least && !snaps->has(p.pos)) { b = stop = p.pos; break; }
             if (others) {
                 const bool big = K::fast(*e, lp, b - a);
                 const int most = big ? K::piece(*lp, a) : 256;
@@ -825,7 +850,7 @@ struct Server {
                 if (s.path.find(how) == std::string::npos) s.path += (s.path.empty() ? "" : "+") + std::string(how);
             }
             read_done(sl.job, b, 0, (int) j.pics.size());
-            if (to_static && b == sp) snapshot(sl, false);
+            if (b == stop) snapshot(sl, false);
             sl.snap_end = true;
         }
         show(sl);
@@ -954,10 +979,14 @@ struct Server {
         met.gen_us += (long long) ((s.t_last - s.t_first) * 1000);
         const double dec = s.n_gen > 1 && s.t_last > s.t_first ? (s.n_gen - 1) * 1000.0 / (s.t_last - s.t_first) : 0;
         const std::string who = parallel > 1 ? " slot " + std::to_string(sl.id) + "," : "";
-        std::fprintf(stderr, "[%s]%s prompt %d tokens (%d cached, %d new in %.0f ms%s%s; CPU experts %lld items, %.0f ms), %d generated at %.1f tok/s "
-                     "(CPU %.1f%% of the picks), TTFT %.0f ms",
-                     j.id.c_str(), who.c_str(), sl.n, s.cache_n, s.prompt_n, s.prefill_ms, s.path.empty() ? "" : ", ", s.path.c_str(), s.cpu_items, s.cpu_prefill_ms,
-                     s.n_gen, dec, 100 * s.cpu_share, s.t_first - s.t_recv);
+        char cpu[2][64] = {"", ""};   // (a model without experts has nothing on the CPU)
+        if (e->picks > 0) {
+            std::snprintf(cpu[0], sizeof cpu[0], "; CPU experts %lld items, %.0f ms", s.cpu_items, s.cpu_prefill_ms);
+            std::snprintf(cpu[1], sizeof cpu[1], " (CPU %.1f%% of the picks)", 100 * s.cpu_share);
+        }
+        std::fprintf(stderr, "[%s]%s prompt %d tokens (%d cached, %d new in %.0f ms%s%s%s), %d generated at %.1f tok/s%s, TTFT %.0f ms",
+                     j.id.c_str(), who.c_str(), sl.n, s.cache_n, s.prompt_n, s.prefill_ms, s.path.empty() ? "" : ", ", s.path.c_str(), cpu[0],
+                     s.n_gen, dec, cpu[1], s.t_first - s.t_recv);
         if (s.pictures) std::fprintf(stderr, ", %d picture%s read (%d tokens) in %.0f ms", s.pictures, s.pictures > 1 ? "s" : "", s.picture_tokens, s.picture_ms);
         if (s.drafted) std::fprintf(stderr, ", drafts %lld/%lld kept (%.0f%%)", s.accepted, s.drafted, 100.0 * s.accepted / s.drafted);
         if (s.swaps) std::fprintf(stderr, ", %d experts moved to the cards", s.swaps);
@@ -1167,7 +1196,7 @@ struct Server {
 
     // the request's pictures: read their files (data: URIs, or a local path when --allow-files), put n image tokens in
     // the prompt for each placeholder (n from the picture's size, as the reader will make them)
-    void add_pictures(const chat::Prompt& P, Job& j) {
+    void add_pictures(chat::Prompt& P, Job& j) {
         if (!vision) throw chat::Error("image input is not supported: start the server with --mmproj (the model's picture reader)");
         // a picture's place: one token between its marks, or alone
         const char* const* pt = K::picture();
@@ -1175,16 +1204,19 @@ struct Server {
         if (pad < 0 || (pt[1] && vs < 0) || (pt[2] && ve < 0)) throw chat::Error("the model's tokenizer has no vision tokens");
         const int img_id = e && e->h.img_tok >= 0 ? e->h.img_tok : pad;
         std::vector<int> out;
-        out.reserve(j.prompt.size() + 4096 * P.image_urls.size());
+        out.reserve(j.prompt.size() + 4096 * P.pictures.size());
         size_t pi = 0;
         for (size_t i = 0; i < j.prompt.size(); ++i) {
             out.push_back(j.prompt[i]);
             if (j.prompt[i] != pad || (pt[1] && !(i > 0 && j.prompt[i - 1] == vs)) || (pt[2] && !(i + 1 < j.prompt.size() && j.prompt[i + 1] == ve))) continue;
-            if (pi >= P.image_urls.size()) throw chat::Error("an image placeholder in the text has no picture");
+            if (pi >= P.pictures.size()) throw chat::Error("an image placeholder in the text has no picture");
             out.pop_back();
             Pic pc;
-            const std::string& url = P.image_urls[pi];
-            if (url.compare(0, 5, "data:") == 0) {
+            const std::string& url = P.pictures[pi].url;
+            if (!P.pictures[pi].file.empty()) {   // of a video
+                pc.bytes = std::move(P.pictures[pi].file);
+                pc.next = std::move(P.pictures[pi].next);
+            } else if (url.compare(0, 5, "data:") == 0) {
                 const size_t comma = url.find(',');
                 if (comma == std::string::npos || url.find(";base64") > comma) throw chat::Error("image " + std::to_string(pi + 1) + ": only base64 data URIs are supported");
                 if (!ae::img::b64decode(url.data() + comma + 1, url.size() - comma - 1, pc.bytes)) throw chat::Error("image " + std::to_string(pi + 1) + ": bad base64");
@@ -1197,17 +1229,51 @@ struct Server {
             int w = 0, h = 0;
             if (!pic_size(pc.bytes.data(), pc.bytes.size(), w, h)) throw chat::Error("image " + std::to_string(pi + 1) + ": not a PNG or JPEG file");
             if (w > 16384 || h > 16384) throw chat::Error("image " + std::to_string(pi + 1) + ": larger than 16384 pixels");
-            pc.n = vision->tokens(w, h, pc.nx, pc.ny);
+            pc.n = vision->tokens(w, h, pc.nx, pc.ny, !pc.next.empty());
             pc.p0 = (int) out.size();
             pc.key = pic_hash(pc.bytes);
+            if (!pc.next.empty()) {
+                int w2 = 0, h2 = 0;
+                if (!vision->video) throw chat::Error("this model's picture reader takes no video");
+                if (!pic_size(pc.next.data(), pc.next.size(), w2, h2) || w2 > 16384 || h2 > 16384) throw chat::Error("image " + std::to_string(pi + 1) + ": its second frame is not a PNG or JPEG file, or too large");
+                pc.key = (pc.key * 1099511628211ULL ^ pic_hash(pc.next)) | 1;
+            }
             out.insert(out.end(), pc.n, img_id);
             j.pics.push_back(std::move(pc));
             ++pi;
         }
-        if (pi != P.image_urls.size()) throw chat::Error("the prompt lost an image placeholder");
+        if (pi != P.pictures.size()) throw chat::Error("the prompt lost an image placeholder");
         j.prompt.swap(out);
         // the static part (the cache's snapshot point) is in front of the first picture
         if (!j.pics.empty() && j.static_tokens > (size_t) j.pics[0].p0) j.static_tokens = 0;
+    }
+
+    // "strata_anchors": where the next prompts will go on from, for a client that writes its last message anew every time
+    // (Autumn Air's holds the screen).  "system": where the first message ends; "last_message": where the last one
+    // begins; a number: a token's place
+    // Without it: where the answer's turn begins, for a model whose state is of one position only and whose template
+    // writes an answer again without its (empty) reasoning in the next prompt
+    void anchors(const Value& v, Job& j, bool add_gen) const {
+        if (v.is_null()) {
+            if (K::BACK_LIVE > 0 || K::OWN_FORMAT || !add_gen) return;
+            const auto it = std::find(j.prompt.rbegin(), j.prompt.rend(), tok.id_of("<|im_start|>"));
+            if (it != j.prompt.rend() && it + 1 != j.prompt.rend()) j.stops.push_back({(int) (j.prompt.rend() - it) - 1, 0});
+            return;
+        }
+        const auto bad = [] { return chat::Error("strata_anchors: a list of \"system\", \"last_message\" or token positions"); };
+        if (!v.is_arr()) throw bad();
+        const int im = tok.id_of("<|im_start|>"), n = (int) j.prompt.size();
+        std::vector<int> turns;
+        for (int i = 0; i < n; ++i) if (im >= 0 && j.prompt[i] == im) turns.push_back(i);
+        for (const auto& a : v.a) {
+            int p = 0;
+            if (a.is_num()) p = (int) std::max(0LL, std::min<long long>(n, a.integer()));
+            else if (a.str() == "system") p = turns.size() >= 2 ? turns[1] : 0;
+            else if (a.str() == "last_message") p = turns.size() >= 3 ? turns[turns.size() - 2] : 0;   // (the last turn is the answer's)
+            else throw bad();
+            for (const Pic& pc : j.pics) if (pc.p0 < p && p < pc.p0 + pc.n) p = 0;
+            if (p > 0 && p < n) j.stops.push_back({p, 0});
+        }
     }
 
     // a chat request's prompt and settings (throws chat::Error); returns the rendered prompt text
@@ -1224,13 +1290,18 @@ struct Server {
         int et = -1;
         for (const Value* v : {&b["enable_thinking"], &kw["enable_thinking"], &b["think"]}) if (opt_bool(*v) >= 0) { et = opt_bool(*v); break; }
         const bool add_gen = !(b["add_generation_prompt"].is_bool() && !b["add_generation_prompt"].b);
+        Value made;                    // the messages with the frames of the video files in them
+        bool clips = false;
+        try { clips = clip::expand(b["messages"], b.has("video") ? b["video"] : b["strata_video"], allow_files, made); }
+        catch (const clip::Error& ex) { throw chat::Error(ex.what()); }
+        const Value& msgs = clips ? made : b["messages"];
         chat::Prompt P;
         bool thinking;                 // the answer begins with reasoning
         std::string head, tail;        // a call that tool_choice asks for: in front of the function's name, and behind it
         j.parser.reasoning = false;
         if (custom) {
             chat::Custom::Ask a;
-            a.messages = &b["messages"];
+            a.messages = &msgs;
             a.tools = tools;
             a.kwargs = &kw;
             a.effort = er.empty() && et < 0 && effort_given ? effort : er;
@@ -1247,7 +1318,7 @@ struct Server {
         } else {
             const bool preserve = kw["preserve_thinking"].is_bool() ? kw["preserve_thinking"].b : true;
             const std::string eff = chat::resolve_effort(fmt, er, et, effort);
-            P = chat::render(fmt, b["messages"], tools, eff, preserve, add_gen);
+            P = chat::render(fmt, msgs, tools, eff, preserve, add_gen);
             j.parser.reasoning = thinking = eff != "off";
             // the template's own text: Qwen4 writes a call right after </think>, Qwen3.8 after "</think>\n\n"
             head = (fmt == chat::Fmt::Qwen38 && thinking ? "\n\n" : "") + std::string("<tool_call>\n<function=");
@@ -1255,6 +1326,9 @@ struct Server {
         }
         j.prompt = P.tokens(tok, &j.static_tokens);
         if (P.images > 0) add_pictures(P, j);
+        if (j.static_tokens > 0) j.stops.push_back({(int) j.static_tokens, 512});
+        anchors(b["strata_anchors"], j, add_gen);
+        std::sort(j.stops.begin(), j.stops.end(), [](const Job::Stop& x, const Job::Stop& y) { return x.pos != y.pos ? x.pos < y.pos : x.least < y.least; });
         j.tools = tools;
         j.parser.schema = &j.tools;
         j.parser.tools = tools.is_arr() && !tools.a.empty();
@@ -1307,6 +1381,8 @@ struct Server {
         const int bos = (int) m.i("tokenizer.ggml.bos_token_id", -1);
         try { custom = std::make_unique<chat::Custom>(text, tok, bos >= 0 ? tok.piece(bos) : "", tok.eos >= 0 ? tok.piece(tok.eos) : ""); }
         catch (const jinja::Error& e) { throw chat::Error(from + ": " + e.what()); }
+        // (the model's own template, also when it is given as a file)
+        custom->bare_tools = K::BARE_TOOLS && text == m.s("tokenizer.chat_template");
     }
 
     // the model's own template, for the models whose format is not built in; false (said on stderr) when it cannot be used

@@ -2,7 +2,9 @@
 
 A custom C++/CUDA inference engine for the Qwen4 family (`qwen4exp` GGUF models), built for one PC only: three
 RTX 3060 12 GB cards (sm_86, 360 GB/s each, no P2P between GeForce cards), 2 x 16-core Xeon E5-2697A v4, 184 GB RAM.
-It runs Swift-Qwen4-35B-A3B Q8 and Qwen3.8-Flash-Next Q6 end to end: tokenizer, every layer, sampling.
+It runs Swift-Qwen4-35B-A3B Q8 and Qwen3.8-Flash-Next Q6 end to end: tokenizer, every layer, sampling. The small dense
+Qwen3.5 models (`qwen35`: 0.8B, 2B, 4B) run on one card of any kind, with pictures and video
+([below](#qwen35-the-small-dense-models)).
 
 ## Status
 
@@ -129,6 +131,61 @@ eight chats at the same time that, a copy of the inputs for each thread and the 
 for a tenth of a second, then longer, up to three (at most 11 of 20 threads at a time; `AE_CPU_ASIDE` is how many may, 0:
 none): with seven busy programs on the cores of the first socket, a round of small pieces took 121 instead of 210 us
 (`tests/crew_test.cpp`).
+
+## Qwen3.5: the small dense models
+
+    ./autumn-engine serve Qwen3.5-2B-BF16.gguf --port 8080 -c 32768     # its mmproj*.gguf is found next to it
+    ./autumn-engine run Qwen3.5-2B-BF16.gguf -p "Why is the sky blue?"
+
+GGUF architecture `qwen35`: gated DeltaNet layers with a full-attention layer after every third, SwiGLU, interleaved
+M-RoPE. A model runs on one card (`--card N`, the first by default) and nothing of it is on the CPU. BF16, F16 and F32
+weights are computed as fp16; quantized ones are unpacked to it at load. The server is the one of the Qwen4 models
+(`src/server.cuh` is a template over a kit: `src/kit_q35.cuh` here, `src/kit_qwen.cuh` there), so its endpoints and
+options are the same, but for what is about experts, MTP and adapters. The template in the model's file is used as it is.
+
+Files: `src/q35_layer.cuh` (the kernels, with the formulas), `src/q35.cuh` (the engine), `src/q35.cu` (the commands),
+`src/dequant.h` (the weight formats).
+
+**The prompt cache.** The DeltaNet state is of one position and cannot be taken back, so a prompt goes on only from a
+place where the state was saved (19 MiB each for the 2B, `--snapshots 4` of them a chat). It is saved where the
+prompt's last message begins to be answered, and where a client says: `"strata_anchors": ["system", "last_message"]` in a
+request (or token positions) names the places the next prompts will go on from, the same field as Strata's. A client that
+sends new pictures each step and keeps the text before them pays only for what is new.
+
+**Pictures** go as `image_url` parts like above. **Video** goes in two ways, both read by the model as video (two frames
+make one time step, with its time written before it), not as a row of pictures:
+
+- `{"type": "video_frames", "fps": 2, "frames": ["data:image/jpeg;base64,...", ...]}`: the frames themselves, Strata's
+  form, for a client that records a screen;
+- `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}` (also `input_video` and `video`): a video file,
+  read with the `ffmpeg` and `ffprobe` of the system. 2 frames a second, 4 to 768 frames, at most 12,288 tokens for the
+  clip (its frames get smaller to fit); `fps`, `max_frames` and `max_tokens` in the part, or in `video` beside `messages`,
+  change that. Files of the server's machine only with `--allow-files`; nothing is fetched from the web.
+
+`--image-min-tokens` is 64 and `--image-max-tokens` 16,384 for these models: a screen is read at its own size up to
+5120x2880, and never enlarged. The reader keeps its weights on the card and sums in fp16 (`AE_VIS_ACC=32`: fp32).
+
+**Measured** on an RTX 5070 Ti (`ARCH=sm_120`), Qwen3.5-2B as BF16, 2026-12-25:
+
+| | this engine | Strata |
+|---|---|---|
+| one agent step of Autumn Air: six new frame pairs of 1920x1080 (12,240 picture tokens), 64 tokens written | **1.55 s** | 2.51 s |
+| one 1920x1088 frame pair (2,040 tokens) read | **0.11 s** | 0.18 s |
+
+Strata computes these models with 8-bit weights, this engine with the file's own. Plain writing is 6.6 ms a token (about
+150 tokens a second), which is the card reading 3.8 GB of weights; `--ngram` drafts raise it where the text repeats.
+
+**Checked** against numpy references written from the formulas:
+
+    python3 tests/q35_ref.py MODEL PROMPT.ids "ID ID ..." --engine LOGITS.f32     # `run --logits` against the reference
+    python3 tests/vit_ref.py MMPROJ PICTURE --second PICTURE2 ...                 # the reader, a frame pair
+    python3 tests/q35_video_test.py MODEL MMPROJ http://127.0.0.1:8080            # a video and a picture question, the whole way
+
+In a chat with a frame pair and a picture the probabilities differ from the reference's by at most 0.019, and the
+likeliest token is the same at 16 of 16 positions; for text alone they differ by at most 0.0006 (0.8B) and 0.0022 (4B,
+whose file is Q8). Over 853 steps of Autumn Air tasks that a click model of the 2B was not trained on, it gets 485
+right here and 485 with Strata. `tests/server_test.py` has one check these models do not pass: it wants an earlier
+*answer* from the cache, and their template writes earlier answers without the empty think block they were given with.
 
 ## Speculative decoding with the MTP block
 
@@ -445,7 +502,10 @@ one single-pass request. The full regression suite and matched speed comparison 
 - **Kernels**: tensor-core matrix products with fp32 sums, the rope applied to the products' float results, flash
   attention in one kernel with the softmax in float. `AE_VIS_ACC=16` sums in fp16 within each tile instead: 43 ms
   faster on 1920x1080 (216 against 259 ms), the tokens' error 2.0e-3 instead of 1.2e-3, the answers the same on the 12
-  test requests; not the default.
+  test requests; not the default here (it is for the Qwen3.5 models).
+- **Two frames of a video** are one picture of two time steps to the reader: each patch takes the sum of both frames'
+  projections (`vision --pairs`: the pictures two by two). `src/vision.cuh` also takes the smaller readers of the Qwen3.5
+  models (1024 wide, 64 a head).
 
 1920x1080 (2,040 tokens), `autumn-engine vision`, three cards:
 
@@ -821,13 +881,15 @@ The SSD (a SATA drive, 87% full) reads about 470 MB/s; while something else writ
 
     make                                   # nvcc from /usr/local/cuda-13.5, for sm_86
     make NVCC=/opt/cuda/bin/nvcc ARCH=sm_120 OUT=/elsewhere/autumn-engine   # another toolkit, card or place
+                                           # (needs the headers of libpng; ffmpeg only for video files)
     ./autumn-engine run <model.gguf> -p "Why is the sky blue?"           # chat format of the model, greedy
     ./autumn-engine run <model.gguf> -f prompt.txt -n 500 -c 262144 --effort high --temp 0.7 --top-k 40 --top-p 0.95
     ./autumn-engine run <model.gguf> -p "..." --mtp model --draft 3 --draft-min-p 0.3   # MTP drafting (or --mtp mtp-file.gguf)
     ./autumn-engine tokenize <model.gguf> "some text"                   # or -f FILE
 
 The kernels are tuned for the 3060 only; `ARCH` builds them for another card as they are. Autumn Natter builds the
-engine this way from a clone you name when it is started with `--autumnengine` (see its README).
+engine this way from a clone you name when it is started with `--autumnengine` (see its README). Autumn Air clones and
+builds it by itself: `autumn-air --server --autumnengine`.
 
 `run` options: `-p TEXT` / `-f FILE` the user turn; `--raw` the text as it is, no chat format; `-n N` tokens to
 generate; `-c N` context to allocate; `--effort off|low|medium|high` (Swift: the system turn's reasoning effort, `off`
@@ -869,7 +931,7 @@ decode's empty KV), `AE_LP_ATTN=old` and `AE_LP_IDX=old` (the CUDA-core attentio
 `AE_LP_CHECK=1` (the decode's experts checksummed before and after a prompt), `AE_LP_ATTN_CHECK=1` with `AE_DBG` (the
 attention and indexer kernels against double precision on the host).
 
-The picture reader: `AE_VIS_ACC=16` (fp16 sums, above), `AE_VIS_SPLIT=a,b,c` (each card's share of the rows, by
+The picture reader: `AE_VIS_ACC=16` or `32` (fp16 or fp32 sums, above), `AE_VIS_SPLIT=a,b,c` (each card's share of the rows, by
 hand), `AE_VIS_PIECES` (the pieces each card's keys and values go out in, default 2), `AE_VIS_MIN_SPLIT` (patches
 below which the first card works alone, default 1,536), `AE_JPEG=gpu` (nvJPEG). `vision` options: `--cards 0,1,2`,
 `--reps N`, `--min-tokens N`, `--max-tokens N`, `--dump FILE` (the tokens as float32), `--dump-pixels FILE` (the

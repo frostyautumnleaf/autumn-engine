@@ -1,79 +1,27 @@
 #!/usr/bin/env python3
 # A float32 (float64 where it is cheap) numpy reference of the Qwen3-VL picture reader (mmproj, qwen3vl_merger), written
 # from llama.cpp's mtmd graph (models/qwen3vl.cpp), to check the engine's tokens:
-#   python3 vit_ref.py MMPROJ PICTURE [--engine EMB.f32] [--pixels PX.rgb] [--out REF.f32] [--min-tokens N] [--max-tokens N]
+#   python3 vit_ref.py MMPROJ PICTURE [--second PICTURE] [--engine EMB.f32] [--pixels PX.rgb] [--out REF.f32] [--min-tokens N] [--max-tokens N]
 # The picture is resized with Pillow (bicubic, which llama.cpp's resize copies), --pixels compares the engine's resized
-# picture byte for byte, --engine compares its tokens (cosine per token, relative error).
-import argparse, math, struct, sys, time
+# picture byte for byte, --engine compares its tokens (cosine per token, relative error).  --second: the two pictures
+# are a pair of a video's frames, one group of tokens.
+import argparse, math, os, sys, time
 import numpy as np
 from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gguf_np import read_gguf
 
 ap = argparse.ArgumentParser()
 ap.add_argument("mmproj")
 ap.add_argument("picture")
+ap.add_argument("--second", default="")
 ap.add_argument("--engine", default="")
 ap.add_argument("--pixels", default="")
 ap.add_argument("--out", default="")
 ap.add_argument("--min-tokens", type=int, default=1024)
 ap.add_argument("--max-tokens", type=int, default=4096)
 args = ap.parse_args()
-
-# ---- GGUF -------------------------------------------------------------------------------------------------------
-def read_gguf(path):
-    f = open(path, "rb")
-    data = memoryview(open(path, "rb").read()) if False else None
-    import mmap
-    mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-    off = 0
-    def rd(fmt):
-        nonlocal off
-        v = struct.unpack_from("<" + fmt, mm, off)
-        off += struct.calcsize("<" + fmt)
-        return v[0] if len(v) == 1 else v
-    def rstr():
-        nonlocal off
-        n = rd("Q")
-        s = bytes(mm[off:off + n]).decode("utf-8", "replace")
-        off += n
-        return s
-    def rval(t):
-        if t == 0: return rd("B")
-        if t == 1: return rd("b")
-        if t == 2: return rd("H")
-        if t == 3: return rd("h")
-        if t == 4: return rd("I")
-        if t == 5: return rd("i")
-        if t == 6: return rd("f")
-        if t == 7: return rd("B") != 0
-        if t == 8: return rstr()
-        if t == 9:
-            et = rd("I"); n = rd("Q")
-            return [rval(et) for _ in range(n)]
-        if t == 10: return rd("Q")
-        if t == 11: return rd("q")
-        if t == 12: return rd("d")
-        raise ValueError(t)
-    assert bytes(mm[0:4]) == b"GGUF"
-    off = 4
-    ver = rd("I"); nt = rd("Q"); nkv = rd("Q")
-    kv = {}
-    for _ in range(nkv):
-        k = rstr(); t = rd("I"); kv[k] = rval(t)
-    infos = []
-    for _ in range(nt):
-        name = rstr(); nd = rd("I"); ne = [rd("Q") for _ in range(nd)]; t = rd("I"); o = rd("Q")
-        infos.append((name, ne, t, o))
-    align = kv.get("general.alignment", 32)
-    base = (off + align - 1) // align * align
-    tensors = {}
-    for name, ne, t, o in infos:
-        n = int(np.prod(ne))
-        if t == 0: a = np.frombuffer(mm, dtype=np.float32, count=n, offset=base + o)
-        elif t == 1: a = np.frombuffer(mm, dtype=np.float16, count=n, offset=base + o).astype(np.float32)
-        elif t == 30: a = (np.frombuffer(mm, dtype=np.uint16, count=n, offset=base + o).astype(np.uint32) << 16).view(np.float32)
-        else: raise ValueError("type %d" % t)
-        tensors[name] = a.reshape(list(reversed(ne)))
-    return kv, tensors
 
 t0 = time.time()
 kv, T = read_gguf(args.mmproj)
@@ -92,17 +40,17 @@ if h_bar * w_bar > mx:
 elif h_bar * w_bar < mn:
     beta = math.sqrt(mn / (h * w)); h_bar = math.ceil(h * beta / f) * f; w_bar = math.ceil(w * beta / f) * f
 tw, th = max(f, w_bar), max(f, h_bar)
-rim = im.resize((tw, th), Image.BICUBIC) if (tw, th) != (w, h) else im
-px = np.asarray(rim, dtype=np.uint8)
+frames = [np.asarray(i.resize((tw, th), Image.BICUBIC) if i.size != (tw, th) else i, dtype=np.uint8)
+          for i in [im] + ([Image.open(args.second).convert("RGB")] if args.second else [])]
 if args.pixels:
-    e = np.fromfile(args.pixels, dtype=np.uint8).reshape(th, tw, 3)
-    d = np.abs(e.astype(int) - px.astype(int))
+    e = np.fromfile(args.pixels, dtype=np.uint8).reshape(len(frames), th, tw, 3)
+    d = np.abs(e.astype(int) - np.stack(frames).astype(int))
     print("resized pixels: %dx%d, %d of %d bytes differ, largest difference %d" % (tw, th, int((d > 0).sum()), d.size, int(d.max())))
 npx, npy = tw // PS, th // PS
 M = npx * npy
-x = (px.astype(np.float32) / 255.0 - mean) / std            # th x tw x 3
-# patches in raster order (py, px), values (c, ky, kx)
-pat = x.reshape(npy, PS, npx, PS, 3).transpose(0, 2, 4, 1, 3).reshape(npy * npx, 3 * PS * PS)
+def patches(px):                                              # raster order (py, px), values (c, ky, kx)
+    x = (px.astype(np.float32) / 255.0 - mean) / std           # th x tw x 3
+    return x.reshape(npy, PS, npx, PS, 3).transpose(0, 2, 4, 1, 3).reshape(npy * npx, 3 * PS * PS)
 # merger order: for ty, tx, dy, dx
 order = []
 for ty in range(npy // 2):
@@ -113,7 +61,7 @@ for ty in range(npy // 2):
 order = np.array(order)
 W0 = T["v.patch_embd.weight"].reshape(E, -1)
 W1 = T["v.patch_embd.weight.1"].reshape(E, -1) if "v.patch_embd.weight.1" in T else 0
-emb = pat @ W0.T + (pat @ W1.T if "v.patch_embd.weight.1" in T else 0) + T["v.patch_embd.bias"]
+emb = patches(frames[0]) @ W0.T + (patches(frames[-1]) @ W1.T if "v.patch_embd.weight.1" in T else 0) + T["v.patch_embd.bias"]
 # position embedding: 48x48 grid, bilinear with aligned corners (ggml_interpolate), in float32 as ggml does
 pe = T["v.position_embd.weight"]                              # (side*side, E): row = y*side + x
 side = int(round(math.sqrt(pe.shape[0])))

@@ -2,11 +2,14 @@
 // and the model's output back to OpenAI fields: reasoning_content, content, tool_calls, stop strings, UTF-8-safe
 // streaming.
 #pragma once
+#include "base64.h"
 #include "json.h"
 #include "tokenizer.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -45,7 +48,10 @@ struct Prompt {
     size_t static_end = 0;
     int images = 0;
     bool every_control = false;   // a template of the user's own: any control token of the tokenizer counts in its words
-    std::vector<std::string> image_urls;   // the pictures' URLs, in the order of their placeholders
+    // the pictures, in the order of their placeholders: a URL, or the files of a video's two frames that are read as one
+    struct Picture { std::string url; std::vector<uint8_t> file, next; };
+    std::vector<Picture> pictures;
+    std::vector<std::vector<std::string>> videos;   // of each video, the words in front of each of its pictures
     // a picture's place while the messages are written (message text is data; this is made template text after)
     static constexpr const char* PIC = "\x1b\x1b<|ae-picture|>\x1b\x1b";
     // each PIC in the text becomes the vision placeholder, as template text (its control tokens count)
@@ -159,6 +165,42 @@ private:
 
 // ---- reading the request -------------------------------------------------------------------------------------------
 
+// a video's frames, {"type": "video_frames", "frames": [{"t": seconds, "jpeg": base64}, ...]} ("data" or "url" for "jpeg"
+// too, a data: URI as well): the model reads them in pairs, each pair one picture's worth of tokens with the middle of
+// its two times in front ("<1.5 seconds>").  A frame left alone at the end is read as a still picture
+inline void video_frames(const js::Value& part, Prompt& P) {
+    const js::Value& fr = part["frames"];
+    if (!fr.is_arr() || fr.a.empty()) throw Error("video_frames: \"frames\" must be a list of {\"t\": seconds, \"jpeg\": base64}, not empty");
+    if (fr.a.size() > 1536) throw Error("video_frames: at most 1536 frames in one part");
+    std::vector<double> t;
+    std::vector<std::vector<uint8_t>> file(fr.a.size());
+    for (size_t i = 0; i < fr.a.size(); ++i) {
+        const js::Value& f = fr.a[i];
+        const std::string at = "video_frames: frame " + std::to_string(i + 1);
+        if (!f.is_obj()) throw Error(at + " is not an object");
+        const js::Value* s = f.find("t");
+        if (s && !s->is_null() && (!s->is_num() || !std::isfinite(s->num()))) throw Error(at + ": \"t\" is not a time in seconds");
+        t.push_back(s && s->is_num() ? s->num() : i * 0.5);
+        if (i && t[i] < t[i - 1]) throw Error(at + " is earlier than the one before it");
+        const js::Value* b = nullptr;
+        for (const char* k : {"jpeg", "data", "url"}) if (!b && f[k].is_str() && !f[k].s.empty()) b = &f[k];
+        if (!b) throw Error(at + " has no picture");
+        const size_t from = b->s.compare(0, 5, "data:") == 0 ? b->s.find(',') + 1 : 0;
+        if (!ae::img::b64decode(b->s.data() + from, b->s.size() - from, file[i])) throw Error(at + " is not base64");
+        if (file[i].size() < 16) throw Error(at + " is empty");
+    }
+    std::vector<std::string> words;
+    for (size_t i = 0; i < file.size(); i += 2) {
+        const bool two = i + 1 < file.size();
+        char w[64];
+        std::snprintf(w, sizeof w, "<%.1f seconds>", two ? (t[i] + t[i + 1]) / 2 : t[i]);
+        words.push_back(w);
+        P.pictures.push_back({"", std::move(file[i]), two ? std::move(file[i + 1]) : std::vector<uint8_t>()});
+        ++P.images;
+    }
+    P.videos.push_back(std::move(words));
+}
+
 // a content value (a string, a list of parts, null) as text; images counted and written as the vision placeholder
 inline std::string content_text(const js::Value& c, Prompt* P, bool system) {
     if (c.is_null()) return "";
@@ -178,11 +220,15 @@ inline std::string content_text(const js::Value& c, Prompt* P, bool system) {
                     if (url.empty()) url = it["image"].str();
                     if (url.empty()) url = it["url"].str();
                     if (url.empty()) throw Error("an image part has no url");
-                    P->image_urls.push_back(std::move(url));
+                    P->pictures.push_back({std::move(url), {}, {}});
                     o += Prompt::PIC;
                 } else o += "<|vision_start|><|image_pad|><|vision_end|>";
-            } else if (ty == "video" || ty == "video_url") {
-                throw Error("video input is not supported");
+            } else if (ty == "video_frames") {
+                if (system || !P) throw Error("a video cannot stand here (only in a user's or a tool's message)");
+                video_frames(it, *P);
+                for (const auto& w : P->videos.back()) o += w + Prompt::PIC;
+            } else if (ty == "video" || ty == "video_url" || ty == "input_video") {   // (the server makes frames of them, clip.h)
+                throw Error("video input is not supported here");
             } else if (ty == "input_audio" || ty == "audio" || ty == "audio_url") {
                 throw Error("audio input is not supported");
             } else throw Error("Unexpected content part type '" + ty + "'.");
