@@ -482,6 +482,42 @@ answers part at near-ties (" with" -1.28 against " featuring" -1.47), except one
 "This" in the engine and "A" in llama.cpp. That first word is a knife-edge for the model: in the engine, re-saving
 the picture as a quality-95 JPEG makes it "A" (-0.07), and changing one pixel moves "A" from -3.60 to -1.31.
 
+## A Loop adapter for Qwen3.8-Flash-Next
+
+    ./autumn-engine serve Qwen3.8-Flash-Next-UD-Q6_K_XL-00001-of-00006.gguf --offload-ngram-table \
+        --loop-adapter adapters/Qwen3.8-Flash-Next-Loop.safetensors
+
+Layers 20-27 of the model's 48 run a second time while it thinks, as with Swift's adapter (`adapters/`, 28 MB, the
+same file format). It is made to think less for the same or a better answer. 144 questions the training never saw,
+each answered once by the plain model and once with the adapter (temperature 1, top-p 0.95, top-k 20, at most 6,000
+tokens an answer; the code answers were run against their tests):
+
+| questions | right: plain | with the adapter | thinking tokens: plain | with | all tokens: plain | with |
+|---|---|---|---|---|---|---|
+| Python functions, HumanEval (41) | 82.9% | 90.2% | 1,033 | 877 | 1,195 | 1,064 |
+| Python functions, MBPP (25) | 76.0% | 92.0% | 1,764 | 1,049 | 1,817 | 1,109 |
+| competition maths (30) | 76.7% | 76.7% | 1,414 | 984 | 1,561 | 1,158 |
+| school maths, GSM8K (16) | 93.8% | 93.8% | 486 | 172 | 571 | 264 |
+| programming contests, LiveCodeBench (32) | 34.4% | 43.8% | 3,628 | 3,913 | 3,675 | 3,975 |
+| **all (144)** | **70.8%** | **77.8%** | **1,755** | **1,526** | **1,861** | **1,650** |
+
+16 questions were right only with the adapter, 6 only without it: +6.9 points (95% interval +0.7 to +13.2), with 0.89
+times the tokens (0.77 to 1.01). On all but the contest problems it needs 0.73 times the tokens; on those, the
+hardest, it thinks no less than the plain model (18 of 32 answers reached the 6,000-token limit, 14 without it), and
+solves three more. One of the 144 differs from a training question only in the kind of bracket it asks about.
+
+The second pass takes 8 more layers of 48: with eight chats at once a step took 170-185 ms with it and about 145 ms
+without. RAM: as without the adapter (28 MB more on each card), 83 GiB for the experts beside the cards at `-c 8192
+--parallel 8`; the 50.7 GiB n-gram table stays on the SSD with `--offload-ngram-table`.
+
+How it was made: the model itself answered 389 other questions (school maths, competition maths, Python functions)
+with a system prompt that asks for efficient thinking; the 330 right answers with at most 1,900 tokens became the
+training texts, *without* that prompt, so the adapter has to bring the short thinking along by itself. 130 steps of
+about 5,000 tokens (learning rate 2e-4 falling to 0, rank 32) on this PC's three cards, with the n-gram table left on
+the SSD in every run. The trainer and this engine give the finished adapter the same loss on the same texts (0.1842
+and 0.1839). It was not measured how much of the gain comes from the second pass and how much from the trained weights
+alone; it was trained on questions in English with one answer, not on long chats or tool use.
+
 ## LoRA adapters
 
     ./autumn-engine serve <model.gguf> --lora my-adapter.gguf          # several: --lora again; --lora-scaled FILE SCALE
