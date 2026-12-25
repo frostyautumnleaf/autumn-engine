@@ -3,9 +3,6 @@
 // Pre-split: the qwen35 / qwen4 pattern of llama.cpp (from the model's tokenizer.json), matched by hand:
 //   '(s|t|re|ve|m|ll|d)  |  [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+  |  \p{N}  |  ' '?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
 //   |  \s*[\r\n]+  |  \s+(?!\S)  |  \s+
-// or, for DeepSeek's models (deepseek-v3, joyai-llm), numbers of up to three digits, then runs of Chinese and Japanese, then
-//   [ascii punctuation][A-Za-z]+  |  [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+  |  ' '?[\p{P}\p{S}]+[\r\n]*  |  \s*[\r\n]+
-//   |  \s+(?!\S)  |  \s+
 // then each piece's bytes go through GPT-2's byte-to-unicode map and the merges, lowest rank first.
 #include "tokenizer.h"
 
@@ -33,7 +30,6 @@ bool in_table(const uint32_t (*t)[2], size_t n, uint32_t cp) {
 bool is_L(uint32_t c) { return in_table(UNI_L, sizeof(UNI_L) / sizeof(UNI_L[0]), c); }
 bool is_M(uint32_t c) { return in_table(UNI_M, sizeof(UNI_M) / sizeof(UNI_M[0]), c); }
 bool is_N(uint32_t c) { return in_table(UNI_N, sizeof(UNI_N) / sizeof(UNI_N[0]), c); }
-bool is_PS(uint32_t c) { return in_table(UNI_PS, sizeof(UNI_PS) / sizeof(UNI_PS[0]), c); }
 // llama.cpp's whitespace set
 bool is_ws(uint32_t c) {
     return (c >= 0x09 && c <= 0x0D) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
@@ -137,55 +133,6 @@ std::vector<std::pair<size_t, size_t>> presplit(const std::vector<uint32_t>& c) 
     return out;
 }
 
-// the same for DeepSeek's pattern: three splits, each inside the pieces of the one before
-std::vector<std::pair<size_t, size_t>> presplit_deepseek(const std::vector<uint32_t>& c) {
-    std::vector<std::pair<size_t, size_t>> out;
-    const size_t n = c.size();
-    auto cj = [&](size_t i) { return (c[i] >= 0x4E00 && c[i] <= 0x9FA5) || (c[i] >= 0x3040 && c[i] <= 0x30FF); };
-    auto az = [](uint32_t x) { return (x >= 'A' && x <= 'Z') || (x >= 'a' && x <= 'z'); };
-    // what is neither a number nor one of those runs
-    auto rest = [&](size_t p, const size_t n) {
-        auto LM = [&](size_t i) { return i < n && (is_L(c[i]) || is_M(c[i])); };
-        size_t gap = p;   // characters no part of the pattern takes: together as one piece
-        auto put = [&](size_t e) { if (gap < p) out.push_back({gap, p}); out.push_back({p, e}); p = gap = e; };
-        while (p < n) {
-            const uint32_t ch = c[p];
-            size_t e = p + 1;
-            if (ch > 0x20 && ch < 0x7F && !az(ch) && !is_N(ch) && e < n && az(c[e])) {
-                while (e < n && az(c[e])) ++e;
-                put(e); continue;
-            }
-            if (LM(p) || (!is_nl(ch) && !is_PS(ch) && LM(e))) {
-                while (LM(e)) ++e;
-                put(e); continue;
-            }
-            const size_t s = ch == ' ' ? p + 1 : p;
-            if (s < n && is_PS(c[s])) {
-                for (e = s; e < n && is_PS(c[e]);) ++e;
-                while (e < n && is_nl(c[e])) ++e;
-                put(e); continue;
-            }
-            if (is_ws(ch)) {
-                while (e < n && is_ws(c[e])) ++e;
-                size_t nl = SIZE_MAX;
-                for (size_t i = p; i < e; ++i) if (is_nl(c[i])) nl = i;
-                put(nl != SIZE_MAX ? nl + 1 : e == n || e - p == 1 ? e : e - 1);
-                continue;
-            }
-            ++p;
-        }
-        if (gap < p) out.push_back({gap, p});
-    };
-    for (size_t p = 0; p < n;) {
-        size_t e = p;
-        if (is_N(c[p])) { while (e < n && e - p < 3 && is_N(c[e])) ++e; out.push_back({p, e}); }
-        else if (cj(p)) { while (e < n && cj(e) && !is_N(c[e])) ++e; out.push_back({p, e}); }
-        else { while (e < n && !is_N(c[e]) && !cj(e)) ++e; rest(p, e); }
-        p = e;
-    }
-    return out;
-}
-
 }  // namespace
 
 Tokenizer::Tokenizer(const Model& m) {
@@ -202,8 +149,6 @@ Tokenizer::Tokenizer(const Model& m) {
     ranks_.reserve(mg->second.arr.size() * 2);
     for (size_t i = 0; i < mg->second.arr.size(); ++i) ranks_.emplace(mg->second.arr[i].s, (int) i);
     eos = (int) m.i("tokenizer.ggml.eos_token_id", -1);
-    const std::string pre = m.s("tokenizer.ggml.pre");
-    deepseek_ = pre == "joyai-llm" || pre.compare(0, 11, "deepseek-v3") == 0;
     for (size_t i = 0; i < tokens_.size(); ++i)
         if (types_[i] == 3 || types_[i] == 4) specials_.push_back({tokens_[i], (int) i});
     std::sort(specials_.begin(), specials_.end(), [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
@@ -230,7 +175,7 @@ void Tokenizer::bpe(const std::string& word, std::vector<int>& out) const {
     std::string whole;
     for (unsigned char b : word) { sym.push_back(byte_to_utf8_[b]); whole += byte_to_utf8_[b]; }
     // a word that is itself a token is taken whole (llama.cpp's ignore_merges, set for the qwen35/qwen4 pre-tokenizer)
-    if (auto it = ids_.find(whole); !deepseek_ && it != ids_.end()) { out.push_back(it->second); return; }
+    if (auto it = ids_.find(whole); it != ids_.end()) { out.push_back(it->second); return; }
     while (sym.size() > 1) {
         int best = INT_MAX;
         size_t at = 0;
@@ -261,7 +206,7 @@ std::vector<int> Tokenizer::encode(const std::string& text) const {
     auto plain = [&](const std::string& part) {
         if (part.empty()) return;
         Cps cs = decode(part);
-        for (auto [b, e] : deepseek_ ? presplit_deepseek(cs.cp) : presplit(cs.cp)) bpe(part.substr(cs.off[b], cs.off[e] - cs.off[b]), out);
+        for (auto [b, e] : presplit(cs.cp)) bpe(part.substr(cs.off[b], cs.off[e] - cs.off[b]), out);
     };
     while (pos < text.size()) {
         // the earliest control token from here (the longest one at that place)
@@ -285,7 +230,7 @@ void Tokenizer::encode_plain(const std::string& text, std::vector<int>& out) con
     auto plain = [&](const std::string& part) {
         if (part.empty()) return;
         Cps cs = decode(part);
-        for (auto [b, e] : deepseek_ ? presplit_deepseek(cs.cp) : presplit(cs.cp)) bpe(part.substr(cs.off[b], cs.off[e] - cs.off[b]), out);
+        for (auto [b, e] : presplit(cs.cp)) bpe(part.substr(cs.off[b], cs.off[e] - cs.off[b]), out);
     };
     while (pos < text.size()) {
         size_t best_at = std::string::npos;

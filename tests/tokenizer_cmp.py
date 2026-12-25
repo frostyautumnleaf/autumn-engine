@@ -4,7 +4,7 @@
 import json, random, subprocess, sys, urllib.request
 binary, model, port, files = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 bits = ["Hello", " world", "don't", " I'm", "1", "12", "1234567", " 42", "3.14", "日本語", "中文字符", "ひらがなカタカナ", "한국어", "é", "über", "Ελλάδα", "नमस्ते", "العربية", "😀", "👩‍👩‍👧", " ", "  ", "   ", "\t", "\n",
-        "\n\n", "\r\n", " \n", "\n  ", "!", "...", " -", "->", "==", "(", ")", "{", "}", ".foo", "_bar", "$x", "#include", "<think>", "</think>", "<|EOT|>", "｜DSML｜", "`", "~", "«", "»", "—", "€", "²", "½",
+        "\n\n", "\r\n", " \n", "\n  ", "!", "...", " -", "->", "==", "(", ")", "{", "}", ".foo", "_bar", "$x", "#include", "<think>", "</think>", "<|EOT|>", "`", "~", "«", "»", "—", "€", "²", "½",
         "Ⅷ", "\u200b", "\u00a0", "\u3000", "\x07", "\x7f", "́", "a\u0301", "𝒳", "١٢٣", "ß", "ＡＢＣ", "、", "。", "「", "\ufffd", "ｶﾅ", "゛", "ー", "々", "〇", "鿿", "㐀"]
 rng = random.Random(5)
 texts = ["".join(rng.choice(bits) for _ in range(rng.randint(1, 24))) for _ in range(3000)]

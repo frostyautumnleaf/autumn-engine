@@ -1241,8 +1241,7 @@ struct Server {
             j.parser.reasoning = o.open;
             j.parser.may_think = !o.open && !o.closed;
             thinking = o.open || (j.parser.may_think && et != 0);
-            if (must && !custom->call.known) throw chat::Error("tool_choice: the chat template shows no tool call in tags that the server could begin");
-            j.parser.tag = custom->tags;
+            if (must && !custom->call.known) throw chat::Error("tool_choice: the chat template shows no tool call in <tool_call> tags that the server could begin");
             head = (o.open ? custom->call.between : "") + custom->call.before;
             tail = custom->call.after;
         } else {

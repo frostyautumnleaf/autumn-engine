@@ -564,32 +564,14 @@ struct JsonText {
     }
 };
 
-// How a model writes its calls: the block around them, and the tags inside.
-struct CallTags {
-    std::string open = "<tool_call>", close = "</tool_call>";
-    std::string fn = "<function=", fn_end = "</function>", par = "<parameter=", par_end = "</parameter>";
-    bool dsml = false;   // names in quotes, and each value says whether it is a string or JSON
-};
-// DeepSeek V4.1's: <｜DSML｜ calls>, <｜DSML｜ invoke name="NAME">, <｜DSML｜ parameter name="KEY" string="true|false">
-inline CallTags dsml_tags() {
-    const std::string d = "｜DSML｜ ";
-    CallTags t;
-    t.open = "<" + d + "calls>"; t.close = "</" + d + "calls>";
-    t.fn = "<" + d + "invoke name=\""; t.fn_end = "</" + d + "invoke>";
-    t.par = "<" + d + "parameter name=\""; t.par_end = "</" + d + "parameter>";
-    t.dsml = true;
-    return t;
-}
-
 // The inside of a <tool_call> block, read as it is written: <function=NAME>, then <parameter=KEY>VALUE</parameter> for
-// each argument (or DeepSeek's tags for the same).  The name goes out as soon as it is whole, a string argument as its text comes (all but an end that
+// each argument.  The name goes out as soon as it is whole, a string argument as its text comes (all but an end that
 // could be the start of a closing tag), an array or object as its JSON text comes; numbers, booleans and values of no
 // known type that look like JSON when they are whole.
 struct CallReader {
     const js::Value* schema = nullptr;
     std::vector<ToolCall>* calls = nullptr;   // the calls so far; the one being written is the last
     Delta* out = nullptr;
-    CallTags tag;
 
     bool begun() const { return n_ > 0; }     // a call of this block has gone out
     void start() { st_ = 0; n_ = 0; buf_.clear(); }
@@ -609,7 +591,6 @@ private:
     int st_ = 0;            // 0 before a call's name, 1 between its arguments, 2 inside a value
     int n_ = 0, args_ = 0;
     std::string buf_, key_, type_;
-    int text_ = -1;
     int kind_ = 0;          // the value: 0 not known yet, 1 a string that goes out as it comes, 2 JSON text likewise, 3 whole at its end
     bool head_ = true;      // the line break after the opening tag is still to come
     JsonText json_;
@@ -638,14 +619,11 @@ private:
     }
     void close_call() { put("}"); st_ = 0; }
     static std::string quoted(const std::string& t) { const std::string q = js::dump(js::Value(t)); return q.substr(1, q.size() - 2); }
-    // text: 1 the tag says that the value is a string, 0 that it is JSON, -1 nothing
-    void open_value(const std::string& key, int text) {
+    void open_value(const std::string& key) {
         key_ = key;
         type_ = schema ? param_type(*schema, calls->back().name, key) : "";
-        text_ = text;
-        if (text == 1 && type_.empty()) type_ = "string";
-        kind_ = type_ == "string" && text != 0 ? 1 : type_ == "array" || type_ == "object" || (type_.empty() && text < 0) ? 0 : 3;
-        head_ = !tag.dsml;
+        kind_ = type_ == "string" ? 1 : type_ == "array" || type_ == "object" || type_.empty() ? 0 : 3;
+        head_ = true;
         json_ = JsonText{};
         put((args_++ ? "," : "") + js::dump(js::Value(key)) + ":" + (kind_ == 1 ? "\"" : ""));
         st_ = 2;
@@ -658,27 +636,19 @@ private:
     }
     void close_value(std::string rest) {
         if (head_ && !rest.empty() && rest[0] == '\n') rest.erase(0, 1);
-        if (!tag.dsml && !rest.empty() && rest.back() == '\n') rest.pop_back();
-        js::Value x;
+        if (!rest.empty() && rest.back() == '\n') rest.pop_back();
         if (kind_ == 1) { value(rest); put("\""); }
         else if (kind_ == 2) { value(rest); put(json_.end()); }
-        else if (text_ == 0 && js::parse(trim(rest), x)) put(js::dump(x));
         else put(js::dump(param_value(rest, type_)));
         st_ = 1;
     }
-    // a name as its tag has it
-    std::string named(const std::string& head) const {
-        if (!tag.dsml) return trim(head);
-        const size_t q = head.find('"');
-        return head.substr(0, q);
-    }
     bool step(bool last) {
         if (st_ == 0) {
-            const size_t f = buf_.find(tag.fn);
+            const size_t f = buf_.find("<function=");
             if (f == std::string::npos) return false;
             const size_t g = buf_.find('>', f);
             if (g == std::string::npos) return false;
-            const std::string name = named(buf_.substr(f + tag.fn.size(), g - f - tag.fn.size()));
+            const std::string name = trim(buf_.substr(f + 10, g - f - 10));
             buf_.erase(0, g + 1);
             if (name.empty()) return true;
             open_call(name);
@@ -686,18 +656,18 @@ private:
             return true;
         }
         if (st_ == 1) {
-            const size_t a = buf_.find(tag.par), b = buf_.find(tag.fn_end);
+            const size_t a = buf_.find("<parameter="), b = buf_.find("</function>");
             if (b != std::string::npos && (a == std::string::npos || b < a)) {
-                buf_.erase(0, b + tag.fn_end.size());
+                buf_.erase(0, b + 11);
                 close_call();
                 return true;
             }
             if (a == std::string::npos) return false;
             const size_t q = buf_.find('>', a);
             if (q == std::string::npos) return false;
-            const std::string head = buf_.substr(a + tag.par.size(), q - a - tag.par.size());
+            const std::string key = trim(buf_.substr(a + 11, q - a - 11));
             buf_.erase(0, q + 1);
-            open_value(named(head), !tag.dsml ? -1 : head.find("string=\"false\"") != std::string::npos ? 0 : head.find("string=\"true\"") != std::string::npos ? 1 : -1);
+            open_value(key);
             return true;
         }
         // inside a value: up to its closing tag, or the next one's opening, or the end of the call
@@ -715,18 +685,18 @@ private:
                 if (kind_ == 2) buf_.erase(0, i);
             }
         }
-        const size_t e = buf_.find(tag.par_end), nx = buf_.find(tag.par);
-        size_t fe = buf_.find(tag.fn_end);
+        const size_t e = buf_.find("</parameter>"), nx = buf_.find("<parameter=");
+        size_t fe = buf_.find("</function>");
         while (fe != std::string::npos) {   // the end of the call only when nothing but the block's end follows
-            size_t i = fe + tag.fn_end.size();
+            size_t i = fe + 11;
             while (i < buf_.size() && is_ws((unsigned char) buf_[i])) ++i;
             if (i == buf_.size()) break;
-            fe = buf_.find(tag.fn_end, fe + tag.fn_end.size());
+            fe = buf_.find("</function>", fe + 11);
         }
         const size_t at = std::min(e, nx);
         if (at != std::string::npos) {
             const std::string v = buf_.substr(0, at);
-            buf_.erase(0, at == e ? at + tag.par_end.size() : at);
+            buf_.erase(0, at == e ? at + 12 : at);
             close_value(v);
             return true;
         }
@@ -742,24 +712,22 @@ private:
     }
     void release(size_t n) {
         if (kind_ != 1 && kind_ != 2) return;
-        const std::vector<std::string> marks = tag.dsml ? std::vector<std::string>{tag.par_end, tag.par, tag.fn_end}
-                                                        : std::vector<std::string>{tag.par_end, "\n" + tag.par_end, tag.par, "\n" + tag.par, tag.fn_end, "\n" + tag.fn_end};
+        static const std::vector<std::string> marks = {"</parameter>", "\n</parameter>", "<parameter=", "\n<parameter=", "</function>", "\n</function>"};
         std::string t = buf_.substr(0, n);
         t.resize(t.size() - partial_end(t, marks));
-        if (!tag.dsml && n < buf_.size() && !t.empty() && t.back() == '\n') t.pop_back();
+        if (n < buf_.size() && !t.empty() && t.back() == '\n') t.pop_back();
         value(t);
         buf_.erase(0, t.size());
     }
 };
 
 // token pieces in, OpenAI fields out.  Text is released as soon as it cannot be part of a marker ("</think>",
-// the tag before a call, a stop string) and ends on a whole UTF-8 character; reasoning and content are trimmed as the chat
+// "<tool_call>", a stop string) and ends on a whole UTF-8 character; reasoning and content are trimmed as the chat
 // template trims them when the turn comes back.
 struct OutParser {
     bool reasoning = false;    // the prompt ended inside <think>
     bool may_think = false;    // the model may open <think> itself, as the first thing it writes
-    bool tools = false;        // parse the blocks with calls
-    CallTags tag;
+    bool tools = false;        // parse <tool_call> blocks
     bool trim_text = true;     // chat: trim reasoning and content; completions: the text as it is
     const js::Value* schema = nullptr;
     std::vector<std::string> stops;
@@ -792,7 +760,7 @@ struct OutParser {
         buf_.clear();
     }
     Delta take() { Delta d = std::move(out); out = Delta{}; return d; }
-    void start() { mode_ = reasoning ? 0 : 1; call_.schema = schema; call_.calls = &calls; call_.out = &out; call_.tag = tag; }
+    void start() { mode_ = reasoning ? 0 : 1; call_.schema = schema; call_.calls = &calls; call_.out = &out; }
 
 private:
     std::string pend_, buf_, hold_r_, hold_c_;
@@ -848,18 +816,18 @@ private:
         // forgotten, or no call at all
         std::vector<ToolCall> got(1);
         const js::Value sch = schema ? *schema : js::Value();
-        if (tag.dsml || !parse_call(buf_, sch, got[0])) {
-            const std::string& open = tag.open;
+        if (!parse_call(buf_, sch, got[0])) {
+            static const std::string open = "<tool_call>";
             got.clear();
             for (size_t a = 0; a <= buf_.size();) {
                 const size_t b = std::min(buf_.find(open, a), buf_.size());
                 got.emplace_back();
-                if (tag.dsml || (b == buf_.size() && a == 0)) { got.clear(); break; }
+                if (b == buf_.size() && a == 0) { got.clear(); break; }
                 if (!parse_call(buf_.substr(a, b - a), sch, got.back())) { got.clear(); break; }
                 a = b == buf_.size() ? b + 1 : b + open.size();
             }
         }
-        if (got.empty()) { put_content(tag.open + buf_ + (cut ? "" : tag.close), cut); return; }
+        if (got.empty()) { put_content("<tool_call>" + buf_ + (cut ? "" : "</tool_call>"), cut); return; }
         for (ToolCall& tc : got) {
             CallPart p;
             p.index = (int) calls.size();
@@ -906,7 +874,7 @@ private:
                     const size_t f = buf_.find(s);
                     if (f != std::string::npos && f < sf) sf = f;
                 }
-                const size_t tf = tools ? buf_.find(tag.open) : std::string::npos;
+                const size_t tf = tools ? buf_.find("<tool_call>") : std::string::npos;
                 if (sf != std::string::npos && (tf == std::string::npos || sf < tf)) {
                     put_content(buf_.substr(0, sf), true);
                     buf_.clear();
@@ -916,7 +884,7 @@ private:
                 if (tf != std::string::npos) {
                     put_content(buf_.substr(0, tf), false);
                     hold_c_.clear();   // whitespace before a call is the template's
-                    text = buf_.substr(tf + tag.open.size());
+                    text = buf_.substr(tf + 11);
                     buf_.clear();
                     mode_ = 2;
                     call_.start();
@@ -924,16 +892,16 @@ private:
                     continue;
                 }
                 std::vector<std::string> marks = stops;
-                if (tools) marks.push_back(tag.open);
+                if (tools) marks.push_back("<tool_call>");
                 const size_t h = marks.empty() ? 0 : partial_end(buf_, marks);
                 put_content(buf_.substr(0, buf_.size() - h), false);
                 buf_.erase(0, buf_.size() - h);
             } else {
-                const size_t cl = tag.close.size(), f = buf_.find(tag.close, fed_ > cl - 1 ? fed_ - (cl - 1) : 0);
-                const size_t n = f != std::string::npos ? f : buf_.size() - partial_end(buf_, {tag.close});
+                const size_t f = buf_.find("</tool_call>", fed_ > 11 ? fed_ - 11 : 0);
+                const size_t n = f != std::string::npos ? f : buf_.size() - partial_end(buf_, {"</tool_call>"});
                 if (n > fed_) { call_.feed(buf_.substr(fed_, n - fed_)); fed_ = n; }
                 if (f == std::string::npos) return;
-                text = buf_.substr(f + cl);
+                text = buf_.substr(f + 12);
                 buf_.resize(f);
                 end_call(false);
                 buf_.clear();

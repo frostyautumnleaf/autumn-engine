@@ -10,10 +10,9 @@ static int fails = 0;
 static void check(bool ok, const std::string& what) { if (!ok) { ++fails; std::printf("FAIL %s\n", what.c_str()); } }
 
 struct Got { std::string content, reasoning; std::vector<chat::ToolCall> calls; int parts = 0; std::string longest; };
-static Got run(const std::string& text, const Value& tools, std::mt19937& rng, int most, bool cut, bool dsml = false) {
+static Got run(const std::string& text, const Value& tools, std::mt19937& rng, int most, bool cut) {
     chat::OutParser p;
     p.tools = true;
-    if (dsml) p.tag = chat::dsml_tags();
     p.schema = &tools;
     p.start();
     Got g;
@@ -125,55 +124,6 @@ int main() {
         check(g.calls.empty() && g.content == "<tool_call>\nnothing\n</tool_call> after", "no call: " + g.content);
         g = run("<tool_call>\n<function=noargs>\n</function>\n</tool_call>", tools, rng, 7, false);
         check(g.calls.size() == 1 && g.calls[0].args == "{}", "no arguments");
-    }
-    // DeepSeek's tags: the values stand as they are, a flag says which are strings
-    {
-        const std::string D = "｜DSML｜ ";
-        for (int trial = 0; trial < 20000; ++trial) {
-            std::string text = "Some words.\n\n<" + D + "calls>";
-            std::vector<std::string> want;
-            const int nc = 1 + rng() % 3;
-            for (int c = 0; c < nc; ++c) {
-                std::vector<std::string> keys = {"path", "text", "mode", "ratio", "force", "edits", "meta", "free", "unknown"};
-                std::shuffle(keys.begin(), keys.end(), rng);
-                Value args = Value::object();
-                text += "\n<" + D + "invoke name=\"write_file\">\n";
-                for (int i = 0, nk = rng() % 6; i < nk; ++i) {
-                    std::string v;
-                    bool txt = false;
-                    if (keys[i] == "mode") v = "42";
-                    else if (keys[i] == "ratio") v = "0.25";
-                    else if (keys[i] == "force") v = rng() % 2 ? "true" : "false";
-                    else if (keys[i] == "edits") v = arr[rng() % arr.size()];
-                    else if (keys[i] == "meta") v = obj[rng() % obj.size()];
-                    else if (keys[i] == "unknown" && rng() % 2) v = rng() % 2 ? "[1, {\"a\": null}]" : "7";
-                    else { txt = true; for (int k = rng() % 8; k > 0; --k) v += str[rng() % str.size()]; }
-                    Value x;
-                    if (!txt) js::parse(v, x);
-                    args.set(keys[i], txt ? Value(v) : x);
-                    text += "<" + D + "parameter name=\"" + keys[i] + "\" string=\"" + (txt ? "true" : "false") + "\">" + v + "</" + D + "parameter>\n";
-                }
-                text += "</" + D + "invoke>";
-                want.push_back(js::dump(args));
-            }
-            text += "\n</" + D + "calls>";
-            const Got g = run(text, tools, rng, 1 + rng() % 12, false, true);
-            check(g.content == "Some words.", "DSML: the words before it: " + g.content);
-            check(g.calls.size() == want.size(), "DSML: as many calls");
-            for (size_t c = 0; c < std::min(want.size(), g.calls.size()); ++c) {
-                Value a;
-                check(g.calls[c].name == "write_file" && js::parse(g.calls[c].args, a) && js::dump(a) == want[c], "DSML: the same arguments:\n  " + g.calls[c].args + "\n  " + want[c]);
-            }
-            ++n;
-        }
-        Got g = run("<" + D + "calls>\n<" + D + "invoke name=\"write_file\">\n<" + D + "parameter name=\"text\" string=\"true\">" + std::string(400, 'z'), tools, rng, 5, true, true);
-        check(g.calls.size() == 1 && g.parts > 50 && g.calls[0].args == "{\"text\":\"" + std::string(400, 'z'), "DSML: cut off: " + std::to_string(g.parts) + " parts");
-        g = run("<" + D + "calls>\nnothing\n</" + D + "calls> after", tools, rng, 7, false, true);
-        check(g.calls.empty() && g.content == "<" + D + "calls>\nnothing\n</" + D + "calls> after", "DSML: no call: " + g.content);
-        g = run("<" + D + "calls>\n<" + D + "invoke name=\"noargs\">\n</" + D + "invoke>\n</" + D + "calls>", tools, rng, 7, false, true);
-        check(g.calls.size() == 1 && g.calls[0].name == "noargs" && g.calls[0].args == "{}", "DSML: no arguments");
-        g = run("<" + D + "calls>\n<" + D + "invoke name=\"write_file\">\n<" + D + "parameter name=\"mode\" string=\"true\">7</" + D + "parameter>\n</" + D + "invoke>\n</" + D + "calls>", tools, rng, 7, false, true);
-        check(g.calls.size() == 1 && g.calls[0].args == "{\"mode\":7}", "DSML: a number marked as a string: " + (g.calls.empty() ? "" : g.calls[0].args));
     }
     std::printf("%d random calls, %s\n", n, fails ? (std::to_string(fails) + " FAILED").c_str() : "all ok");
     return fails != 0;
