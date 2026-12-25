@@ -246,13 +246,15 @@ if want("cancel"):
 
 if want("snapshot"):
     # a long system prompt shared by two conversations: the second starts from the snapshot at the system part's end
+    # (its question has one certain answer, and only the system part tells it: a near-tie would fall either way as experts move)
     rules = " ".join("Rule %d: answer politely, cite sources when you can, and keep each answer under %d words." % (i, 50 + i) for i in range(40))
     sys_m = {"role": "system", "content": "You are a support assistant. " + rules}
     s, r1 = chat([sys_m, {"role": "user", "content": "What is rule 7?"}], temperature=0, max_tokens=40, reasoning_effort="off")
-    s, r2 = chat([sys_m, {"role": "user", "content": "How many rules are there?"}], temperature=0, max_tokens=40, reasoning_effort="off")
-    s, r3 = chat([sys_m, {"role": "user", "content": "How many rules are there?"}], temperature=0, max_tokens=40, reasoning_effort="off", cache_prompt=False)
+    s, r2 = chat([sys_m, {"role": "user", "content": "What is the word limit of rule 12? Answer with the number only."}], temperature=0, max_tokens=40, reasoning_effort="off")
+    s, r3 = chat([sys_m, {"role": "user", "content": "What is the word limit of rule 12? Answer with the number only."}], temperature=0, max_tokens=40, reasoning_effort="off", cache_prompt=False)
     t2 = r2["timings"]
     check("snapshot: second conversation from the system part", t2["cache_n"] > 500 and t2["prompt_n"] < 40, "cache_n %d prompt_n %d restore %.1f ms" % (t2["cache_n"], t2["prompt_n"], t2["restore_ms"]))
+    check("snapshot: read", "62" in r2["choices"][0]["message"]["content"], repr(r2["choices"][0]["message"]["content"][:60]))
     check("snapshot: restored = fresh", r2["choices"][0]["message"]["content"] == r3["choices"][0]["message"]["content"],
           repr(r2["choices"][0]["message"]["content"][:60]) + " vs " + repr(r3["choices"][0]["message"]["content"][:60]))
 
