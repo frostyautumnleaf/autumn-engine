@@ -1,4 +1,4 @@
-// autumn-engine: the Qwen byte-level BPE tokenizer, read from the GGUF (tokenizer.ggml.*).
+// autumn-engine: the byte-level BPE tokenizer of the Qwen and DeepSeek models, read from the GGUF (tokenizer.ggml.*).
 #pragma once
 #include <cstdint>
 #include <string>
@@ -38,6 +38,7 @@ private:
     std::vector<int> special_by_[256];                    // their places in specials_ by the first byte, longest first
     std::string byte_to_utf8_[256];
     std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
+    bool deepseek_ = false;                               // DeepSeek's pre-split
     void bpe(const std::string& word, std::vector<int>& out) const;
 };
 

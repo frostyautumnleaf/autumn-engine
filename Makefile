@@ -8,8 +8,18 @@ FLAGS = -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xcompiler -O3,-march=native,-mav
 JPEG_INC = $(if $(wildcard /usr/include/jpeglib.h),,-Ithird_party/libjpeg)
 JPEG_LIB = $(if $(wildcard /usr/lib/x86_64-linux-gnu/libjpeg.so /usr/lib/libjpeg.so),-ljpeg,-l:libjpeg.so.8)
 
-$(OUT): $(wildcard src/*.cu src/*.cuh src/*.h src/*.cpp)
-	$(NVCC) $(FLAGS) $(JPEG_INC) -o $@ src/main.cu src/gguf.cpp src/tokenizer.cpp -lpng -lnvjpeg -lcuda $(JPEG_LIB)
+# the units are compiled side by side; their objects stay in build/, a folder for each ARCH
+MAKEFLAGS += -j5
+OBJ = build/$(ARCH)
+UNITS = main.cu gguf.cpp tokenizer.cpp
+OBJS = $(UNITS:%=$(OBJ)/%.o)
+
+$(OUT): $(OBJS)
+	$(NVCC) $(FLAGS) -o $@ $(OBJS) -lpng -lnvjpeg -lcuda $(JPEG_LIB) -lpthread
+
+$(OBJ)/%.o: src/% $(wildcard src/*.cuh src/*.h) Makefile
+	@mkdir -p $(OBJ)
+	$(NVCC) $(FLAGS) $(JPEG_INC) -c -o $@ $<
 
 clean:
 	rm -f $(OUT)

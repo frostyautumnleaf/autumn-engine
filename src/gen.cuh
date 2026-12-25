@@ -2,48 +2,11 @@
 // prompt-lookup (n-gram) drafts.  Shared by `run` and the HTTP server.
 #pragma once
 #include "mtp.cuh"
+#include "ngram.h"
 
 #include <functional>
-#include <unordered_map>
 
 namespace eng {
-
-// prompt lookup: the latest earlier occurrence of the sequence's last three tokens, and what followed it
-struct Ngram {
-    std::unordered_map<uint64_t, int> last;   // a trigram -> the position of its last token (the latest one indexed)
-    int indexed = 0;                          // trigrams ending before this position are indexed
-    static uint64_t key(int a, int b, int c) { return ((uint64_t) (uint32_t) a * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) (uint32_t) b << 21) ^ (uint64_t) (uint32_t) c; }
-    void clear() { last.clear(); indexed = 0; }
-    // index every trigram ending at positions < s.size() - 1 (the last one is the query, so a match is an earlier one)
-    void sync(const std::vector<int>& s) {
-        const int n = (int) s.size();
-        if (indexed > n) clear();
-        for (int j = std::max(indexed, 2); j < n - 1; ++j) last[key(s[j - 2], s[j - 1], s[j])] = j;
-        indexed = std::max(indexed, n - 1);
-    }
-    // up to k tokens that followed the latest earlier occurrence of the last three; min_len: the match's length at least
-    int find(const std::vector<int>& s, int k, int min_len, std::vector<int>& out) const {
-        out.clear();
-        const int n = (int) s.size();
-        if (n < 4 || k <= 0) return 0;
-        auto it = last.find(key(s[n - 3], s[n - 2], s[n - 1]));
-        if (it == last.end()) return 0;
-        const int j = it->second;
-        if (s[j] != s[n - 1] || s[j - 1] != s[n - 2] || s[j - 2] != s[n - 3]) return 0;   // a hash collision
-        int len = 3;
-        while (len < 64 && j - len >= 0 && s[j - len] == s[n - 1 - len]) ++len;
-        if (len < min_len) return 0;
-        for (int i = j + 1; i < n && (int) out.size() < k; ++i) out.push_back(s[i]);
-        return len;
-    }
-};
-
-struct GenStats {
-    long long rounds = 0, drafted = 0, accepted = 0, ngram_rounds = 0, ngram_drafted = 0, ngram_accepted = 0;
-    long long by_drafts[MT_MAX + 1] = {};
-    int swaps = 0;    // experts moved to the cards during the answer
-    int caught = 0;   // prompt positions the MTP block caught up on
-};
 
 // Generation from the engine's state after a prefill (its logits in e.logits_h): every token is handed to on_token,
 // which returns false to stop.  With an MTP block, rounds of verified drafts.  After a stop the engine's history and KV
@@ -73,10 +36,7 @@ struct Generator {
     int sample_drafts = -1, gate = 0;
     std::function<void(const float*, int)> on_logits;   // each token's row of logits, before the token is handed out
     std::function<void()> after_first;                  // once the first token is out, before the engine moves on
-    int rb_every = 0;         // every this many tokens (0: never) move experts the answer picks from the CPU to the cards
-    int rb_first = 16;        // the first time after this many
-    int rb_swaps = 24;        // at most this many a time
-    double rb_ms = 40;        // and for at most this long
+    int rb_every = 0;         // above 0: the experts the answer picks move to the cards (follow.cuh)
     GenStats st;
     Ngram ng;
 
@@ -150,10 +110,21 @@ struct Generator {
     // a round of this answer alone
     bool round() {
         if (!go) return false;
+        const double t0 = now_ms();
+        const int had = produced, rows = (int) dr.size() + 1;
+        ms_verify = 0;
+        const bool more = round_();
+        e.cost.round(rows, ms_verify, now_ms() - t0, produced - had);
+        return more;
+    }
+    double ms_verify = 0;
+    bool round_() {
         e.select(slot);
+        const double t0 = now_ms();
         if (dr.empty()) {   // nothing to verify: the token path's own step
             ++st.by_drafts[0];
             e.step(t, true);
+            ms_verify = now_ms() - t0;
             ++st.rounds;
             smp.at = produced;
             const int nx = smp(e.logits_h, e.h.vocab);
@@ -166,6 +137,7 @@ struct Generator {
         }
         rows();
         e.verify(toks.data(), (int) toks.size());
+        ms_verify = now_ms() - t0;
         const int keep = absorb(0);
         e.accept(keep);
         return advance(0);
@@ -213,12 +185,8 @@ struct Generator {
         // the first token out first: what follows (the snapshot, the MTP's catch-up) waits on the cards
         if (after_first) after_first();
         warm();
-        int rb_next = std::min(rb_first, rb_every);
         while (go) {
-            if (rb_every > 0 && produced >= rb_next) {   // between rounds (the engine idle)
-                rb_next = produced + rb_every;
-                st.swaps += e.rebalance(rb_swaps, rb_ms);
-            }
+            if (rb_every > 0) st.swaps += e.follow();   // between rounds
             round();
         }
     }
@@ -270,6 +238,10 @@ private:
             e.ple_soon([&](int q) { return q < p0 ? e.history[q] : q < p0 + n ? rows[q - p0] : dr[q - p0 - n]; }, end - 1);
         };
         soon();
+        // what chance a draft must have to pay for its row, and more for the drafting (round_cost.h)
+        static const bool weigh = !std::getenv("AE_DRAFT_WORTH") || std::atoi(std::getenv("AE_DRAFT_WORTH"));
+        const bool known = weigh && cap >= MT_MAX && e.cost.known();   // (several answers at once: the server weighs them together)
+        const double row = known ? e.cost.row() * e.cost.rate() : 0, one = known ? e.cost.draft * e.cost.rate() : 0;
         float pr = 1.f;
         const int d = mtp->run(rows, n, p0, from, &pr, r0);
         if (ngram > 0 && left > 0) {
@@ -281,6 +253,9 @@ private:
             ng.sync(seq);
             if (ng.find(seq, std::min({ngram, left, cap}), ngram_min, cont) && !cont.empty() && cont[0] == d) {
                 dr = cont;
+                double all = 0.8;
+                for (size_t i = 0; i < dr.size(); ++i, all *= 0.8) if (all < row) { dr.resize(i); break; }
+                if (dr.empty()) return;
                 dr_p.assign(dr.size(), 0.8f);
                 dr_ngram = true;
                 ++st.ngram_rounds;
@@ -289,14 +264,19 @@ private:
         }
         if (nd <= 0) return;
         const int d0 = pick(d, pr, 0);
-        if (pr < gate_p) return;
+        double all = sampled ? keep_rate : pr;   // the chance that all of them are kept
+        if (pr < gate_p || all < row) return;
         dr.push_back(d0);
         soon();
         dr_p.push_back(sampled ? keep_rate : pr);
         for (int i = 1; i < nd; ++i) {
+            if (all * keep_rate < row + one) break;
+            const double t1 = now_ms();
             const int d2 = mtp->run(&dr.back(), 1, p0 + n - 1 + i, 1, &pr);
+            e.cost.drafted(now_ms() - t1);
             const int d2s = pick(d2, pr, i);
-            if (pr < gate_p) break;
+            all *= sampled ? keep_rate : pr;
+            if (pr < gate_p || all < row) break;
             dr.push_back(d2s);
             soon();
             dr_p.push_back(sampled ? keep_rate : pr);

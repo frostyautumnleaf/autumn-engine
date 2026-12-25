@@ -7,10 +7,12 @@
 //   autumn-engine bench   <model.gguf> [ctx]       one token's weight traffic: one card at a time (what a layer split
 //                                                  does) against all three cards at once (tensor + expert parallel,
 //                                                  with the in-graph all-reduce), and attention over an fp16 KV cache
+#include "base.cuh"
 #include "gguf.h"
 #include "kernels.cuh"
 #include <cuda.h>
 #include "tc.cuh"
+#include "cpu_dot.h"
 
 #include <algorithm>
 #include <chrono>
@@ -22,6 +24,8 @@
 #include <map>
 #include <random>
 #include <regex>
+#include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <memory>
@@ -35,15 +39,6 @@
 #include <vector>
 
 using namespace ae;
-
-#define CK(x)                                                                                                 \
-    do {                                                                                                      \
-        cudaError_t e_ = (x);                                                                                 \
-        if (e_ != cudaSuccess) {                                                                              \
-            std::fprintf(stderr, "CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__);      \
-            std::exit(1);                                                                                     \
-        }                                                                                                     \
-    } while (0)
 
 // pin the calling thread to one CPU core
 static void pin_core(int core) {
@@ -94,20 +89,20 @@ static std::vector<int> parse_cores(const char* s) {
     return v;
 }
 
-// the CPU experts' pools: socket 0's and socket 1's cores (AE_CORES0, AE_CORES1). Socket 0's default leaves out 8-15,
-// which another service on the remote PC is confined to (sharing a core with it stalls a whole pool's phase), and core
-// 0 (the cards' launches); socket 1's leaves core 16 to the CPU member.
+// the CPU experts' threads: socket 0's and socket 1's cores (AE_CORES0, AE_CORES1). Socket 0's default leaves out 8-15,
+// which another service on the remote PC is confined to, and core 0 (the cards' launches); socket 1's leaves core 16 to the
+// CPU member.  Of cores 1-7 it takes the second hardware threads (33-39) first: other programs here are started on 0-7.
 static std::vector<int> pool_cores(int socket, int threads) {
     std::vector<int> v = parse_cores(std::getenv(socket == 0 ? "AE_CORES0" : "AE_CORES1"));
     if (!v.empty()) return v;
-    if (socket == 0) for (int i = 0; i < std::min(threads, 7); ++i) v.push_back(1 + i);
-    else for (int i = 0; i < std::min(threads, 15); ++i) v.push_back(17 + i);
+    const bool twice = std::thread::hardware_concurrency() == 64;
+    if (socket == 0) {
+        if (twice) for (int i = 0; i < std::min(threads, 7); ++i) v.push_back(33 + i);
+        for (int i = 0; i < std::min(threads - (twice ? 7 : 0), 7); ++i) v.push_back(1 + i);
+    } else for (int i = 0; i < std::min(threads, 15); ++i) v.push_back(17 + i);
     return v;
 }
 
-static double now_ms() {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 static double gib(double b) { return b / (1024.0 * 1024.0 * 1024.0); }
 
 // ---- what a weight is ---------------------------------------------------------------------------------------------
@@ -1740,6 +1735,7 @@ static float dot_q8_row_ref(const uint8_t* p, const float* x, int64_t cols) {
 }
 
 static float dot_q6k_row(const uint8_t* p, const float* x, int64_t cols);
+static int dot16_check();
 
 // one row against n vectors: Q8_0 four at a time, other types one by one
 static void dot_rows(int type, const uint8_t* p, const float* const* xs, int n, int64_t cols, float* out) {
@@ -1788,7 +1784,7 @@ static int dot_check() {
     const double t_four = time([&] { float o[4]; for (int r = 0; r < rows; ++r) { dot_rows(T_Q8_0, w.data() + (size_t) r * cols / 32 * 34, xs, 4, cols, o); sink = sink + o[0]; } });
     std::printf("dot_q8: %ld results differ from the reference (of %d); 768x2048 rows x 4 vectors, one core: reference %.2f ms, "
                 "unrolled %.2f ms, four at once %.2f ms\n", bad, rows * (T * (T + 1) / 2 + 1), t_ref, t_one, t_four);
-    return bad ? 1 : 0;
+    return dot16_check() || bad ? 1 : 0;
 }
 
 // One Q6_K row . x with AVX2, in ggml's layout (a 256-value block: 128 bytes of low 4 bits, 64 of high 2 bits, 16 int8
@@ -1843,6 +1839,43 @@ static float dot_q6k_row(const uint8_t* p, const float* x, int64_t cols) {
 }
 static float dot_row(int type, const uint8_t* p, const float* x, int64_t cols) {
     return type == T_Q6_K ? dot_q6k_row(p, x, cols) : dot_q8_row(p, x, cols);
+}
+// the integer products of the engine's CPU experts (cpu_dot.h) against the float ones, and the speeds
+static int dot16_check() {
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    int bad = 0;
+    for (int q6 = 1; q6 >= 0; --q6) {
+        const int cols = 2560, rows = 640, N = 7, rb = q6 ? 2100 : 2720, bb = q6 ? 210 : 34, ho = q6 ? 208 : 0;
+        std::vector<uint8_t> w((size_t) rows * rb + 8192);
+        for (auto& v : w) v = (uint8_t) rng();
+        for (size_t i = 0; i < (size_t) rows * rb / bb; ++i) { const uint16_t h = _cvtss_sh(0.001f * (float) (1 + i % 7), 0); std::memcpy(&w[i * bb + ho], &h, 2); }
+        std::vector<float> x((size_t) N * cols);
+        for (auto& v : x) { v = nd(rng); v *= v * v; }
+        Act16 A;
+        A.size(N, cols, q6);
+        for (int i = 0; i < N; ++i) A.set(i, &x[(size_t) i * cols]);
+        double err = 0, all = 0;
+        for (int n = 1; n <= N; ++n)
+            for (int r = 0; r < rows; ++r) {
+                const int id[N] = {3, 1, 0, 6, 5, 2, 4};
+                float o[N];
+                dot_rows16(q6, &w[(size_t) r * rb], A, id, n, o);
+                for (int t = 0; t < n; ++t) {
+                    const double a = dot_row(q6 ? T_Q6_K : T_Q8_0, &w[(size_t) r * rb], &x[(size_t) id[t] * cols], cols);
+                    err += (a - o[t]) * (a - o[t]); all += a * a;
+                }
+            }
+        volatile float sink = 0;
+        auto time = [&](auto f) { const double t0 = now_ms(); for (int it = 0; it < 20; ++it) for (int r = 0; r < rows; ++r) sink = sink + f(&w[(size_t) r * rb]); return (double) rows * rb * 20 / (now_ms() - t0) / 1e6; };
+        const double rel = std::sqrt(err / all), f1 = time([&](const uint8_t* p) { return dot_row(q6 ? T_Q6_K : T_Q8_0, p, x.data(), cols); });
+        double v[4];
+        for (int n = 1; n <= 4; ++n) v[n - 1] = time([&](const uint8_t* p) { const int id[4] = {0, 1, 2, 3}; float o[4]; dot_rows16(q6, p, A, id, n, o); return o[0]; });
+        std::printf("%s in integers: %.1e off the float product; one core %.1f GB/s for one input (float: %.1f), %.1f for two, %.1f for four\n",
+                    q6 ? "Q6_K" : "Q8_0", rel, v[0], f1, v[1], v[3]);
+        bad += rel > 3e-4;
+    }
+    return bad;
 }
 
 // Threads that stay up and spin between jobs, so a layer's experts cost a wake-up of a few microseconds, not a spawn.
@@ -2235,44 +2268,15 @@ static void prof(const Model& m) {
 
 #include "vision.cuh"
 #include "engine.cuh"
+#include "follow.cuh"
 #include "lp.cuh"
-#include "gen.cuh"
-#include "server.cuh"
+#include "kit_qwen.cuh"
+#include "args.h"
+
+using Server = srv::Server<eng::Kit>;
+
 
 // ---- text generation ----------------------------------------------------------------------------------------------
-
-static std::string read_file(const std::string& p) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) { std::fprintf(stderr, "cannot read %s\n", p.c_str()); std::exit(1); }
-    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-}
-
-// a chat template of the user's own: --chat-template TEXT, --chat-template-file FILE (the last one given counts)
-struct TemplateArg {
-    std::string text, from;
-    template <class Next> bool read(const std::string& a, Next&& next) {
-        if (a != "--chat-template" && a != "--chat-template-file") return false;
-        const std::string v = next();
-        from = a;
-        if (a == "--chat-template") { text = v; return true; }
-        from += " " + v;
-        std::ifstream f(v, std::ios::binary);
-        struct stat st;
-        if (!f || stat(v.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) { std::fprintf(stderr, "%s: there is no such file, or it cannot be read\n", from.c_str()); std::exit(2); }
-        text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-        return true;
-    }
-    // false (and the reason on stderr) when it is no template that can be read
-    bool apply(srv::Server& S) const {
-        if (from.empty()) return true;
-        try { S.set_template(text, from); }
-        catch (const chat::Error& ex) { std::fprintf(stderr, "%s\n", ex.what()); return false; }
-        const chat::Custom& c = *S.custom;
-        if (!c.trouble.empty()) std::fprintf(stderr, "%s: warning: it does not write a simple question into a prompt: %s\n", from.c_str(), c.trouble.c_str());
-        else if (!c.uses_tools()) std::fprintf(stderr, "%s: it has no tools: the model will not hear of a request's\n", from.c_str());
-        return true;
-    }
-};
 
 // `run`: generate from a prompt (chat-wrapped unless --raw).  Options:
 //   -p TEXT | -f FILE   the prompt          --raw            use it as is (no chat template)
@@ -2284,29 +2288,6 @@ struct TemplateArg {
 //   --dump FILE         the top 8 tokens and probabilities of each step, as JSON lines
 //   --chat-template TEXT | --chat-template-file FILE   a Jinja chat template in place of the model's own
 //   --offload-ngram-table   the n-gram table stays on the SSD, its rows read as they are needed, and takes no RAM
-// "0,1,2" -> {0, 1, 2}
-static std::vector<int> parse_cards(const std::string& s) {
-    std::vector<int> v;
-    size_t p = 0;
-    while (p < s.size()) {
-        const size_t c = s.find(',', p);
-        v.push_back(std::atoi(s.substr(p, c == std::string::npos ? std::string::npos : c - p).c_str()));
-        if (c == std::string::npos) break;
-        p = c + 1;
-    }
-    return v;
-}
-
-static std::vector<int> parse_ids(const std::string& s) {
-    std::vector<int> v;
-    for (const char* p = s.c_str(); *p;) {
-        while (*p && !(*p >= '0' && *p <= '9')) ++p;
-        if (!*p) break;
-        v.push_back((int) std::strtol(p, const_cast<char**>(&p), 10));
-    }
-    return v;
-}
-
 // AE_STAMP: the exchanges' timestamps (kernels.cuh stamp) in mapped host memory, and a report of who the exchanges
 // waited for
 static unsigned long long* g_stamp_h = nullptr;
@@ -2370,19 +2351,169 @@ static void stamp_report(int C, const char* what) {
     }
 }
 
-// --seed N: a whole number; a negative one is the same as none (a random seed)
-static eng::Sampler::Seed seed_arg(const std::string& t) {
-    const eng::Sampler::Seed s = eng::Sampler::read_seed(t);
-    if (!s.ok) { std::fprintf(stderr, "--seed: expected a whole number (-1: a random one), got \"%s\"\n", t.c_str()); std::exit(2); }
-    return s;
+// run --compare 500,2000,1000+3000: the prompt's first tokens (its first A, then B more) by the batched path and by the quick
+// one, and a few tokens after them: how far the logits are apart, the share of the experts picked that differ, and the speed
+// of both.  "-": the same, line by line from the standard input (a large model is loaded once for many questions).  How far
+// two right paths are apart: ":500" has the second one go token by token, "~500" has it be the batched path with the inputs
+// of the CPU's experts rounded to fp16 (the rounding every tensor-core path has).  500@20000: from token 20000 on.
+static void compare_paths(eng::Engine& e, eng::Prompts& quick, const std::vector<int>& all, const std::string& what);
+
+// -log p of token t in a row of logits
+static double nats(const float* l, int vocab, int t) {
+    double mx = -1e30, sum = 0;
+    for (int i = 0; i < vocab; ++i) mx = std::max(mx, (double) l[i]);
+    for (int i = 0; i < vocab; ++i) sum += std::exp((double) l[i] - mx);
+    return std::log(sum) - ((double) l[t] - mx);
+}
+
+// run --score FILE: texts one after the other, how likely each one's end is after its beginning.  FILE: for each text two lines of
+// token ids, the beginning and the end.  (A trainer's loss on the same texts and adapter should be the same number.)
+static int score_file(eng::Engine& e, eng::Prompts& quick, const std::string& path, std::vector<int> (*parse)(const std::string&)) {
+    std::ifstream f(path);
+    if (!f) { std::fprintf(stderr, "%s cannot be opened\n", path.c_str()); return 2; }
+    std::string a, b;
+    double all = 0;
+    long n_all = 0;
+    for (int i = 0; std::getline(f, a) && std::getline(f, b); ++i) {
+        const std::vector<int> p = parse(a), c = parse(b);
+        if (p.empty() || c.empty()) continue;
+        e.reset();
+        const double t0 = now_ms();
+        if (!quick.run(p, true)) e.prefill(p, true);
+        double sum = 0;
+        for (size_t k = 0; k < c.size(); ++k) {
+            e.flush();
+            sum += nats(e.logits_h, e.h.vocab, c[k]);
+            if (k + 1 < c.size()) e.step(c[k], true);
+        }
+        all += sum; n_all += (long) c.size();
+        std::printf("text %d: %zu + %zu tokens, %.4f nats a token (%.1f s)\n", i, p.size(), c.size(), sum / c.size(), (now_ms() - t0) / 1000);
+        std::fflush(stdout);
+    }
+    std::printf("all: %.4f nats a token over %ld tokens\n", all / std::max(1l, n_all), n_all);
+    return 0;
+}
+
+// run --rows-check: are a token's logits the same bits however many tokens are verified with it?  The prompt, then the --force
+// tokens: one at a time, by verify batches of 1 to 4 of which one row stays, and by batches of 4 that stay whole.  (Else a drafted
+// answer is not the plain one word for word, and not the same twice.)  Prints the first places that differ.
+static int rows_check(eng::Engine& e, const std::vector<int>& ids, const std::vector<int>& f) {
+    const size_t V = (size_t) e.h.vocab;
+    std::vector<std::vector<float>> base;
+    int bad = 0;
+    const auto start = [&] { e.reset(); e.prefill(ids, true); e.flush(); };
+    const auto cmp = [&](const char* what, int at, const float* row, int& n, double& far, int& first) {
+        double d = 0;
+        for (size_t i = 0; i < V; ++i) d = std::max(d, (double) std::fabs(row[i] - base[at][i]));
+        if (std::memcmp(row, base[at].data(), V * 4)) { ++n; far = std::max(far, d); if (first < 0) first = at; }
+        (void) what;
+    };
+    const int N = (int) f.size() - 4;
+    start();
+    for (int i = 0; i < N; ++i) { e.verify(f.data() + i, 1); base.emplace_back(e.logits_v_h, e.logits_v_h + V); e.accept(1); }
+    for (const int way : {1, 2, 3, 4, 5, 6, 0, 1}) {   // 0: single steps; 1 .. 4: so many rows, one stays; 5: four that stay; 6: two of four stay
+        start();
+        int n = 0, first = -1;
+        double far = 0;
+        if (way == 0) for (int i = 0; i < N; ++i) { e.step(f[i], true); e.flush(); cmp("", i, e.logits_h, n, far, first); }
+        else {
+            const int rows = way <= 4 ? way : 4, keep = way <= 4 ? 1 : way == 5 ? 4 : 2;
+            for (int i = 0; i < N; i += keep) {
+                e.verify(f.data() + i, rows);
+                for (int k = 0; k < keep && i + k < N; ++k) cmp("", i + k, e.logits_v_h + (size_t) k * V, n, far, first);
+                e.accept(keep);
+            }
+        }
+        std::printf("%s: %d of %d tokens' logits differ%s", way == 0 ? "single steps" : way <= 4 ? (std::to_string(way) + " rows, 1 kept").c_str() : way == 5 ? "4 rows, 4 kept" : "4 rows, 2 kept", n, N, n ? "" : "\n");
+        if (n) std::printf(" (the first at %d), by %.2g at most\n", first, far);
+        std::fflush(stdout);
+        bad += n > 0;
+    }
+    return bad;
+}
+
+static void compare_paths(eng::Engine& e, eng::Prompts& quick, const std::vector<int>& all, const std::string& what) {
+    const size_t V = (size_t) e.h.vocab;
+    constexpr int AFTER = 12;
+    if (what == "-") {
+        for (std::string line; std::getline(std::cin, line);) if (!line.empty()) compare_paths(e, quick, all, line);
+        return;
+    }
+    std::stringstream ss(what);
+    std::string one;
+    while (std::getline(ss, one, ',')) {
+        const char kind = one[0] == ':' || one[0] == '~' ? one[0] : 0;
+        const char* num = one.c_str() + (kind != 0);
+        const size_t at = one.find('@'), plus = one.find('+');
+        const std::vector<int> ids(all.begin() + (at == std::string::npos ? 0 : std::min<size_t>(all.size(), std::atoi(one.c_str() + at + 1))), all.end());
+        int a = std::atoi(num), b = plus != std::string::npos ? std::atoi(one.c_str() + plus + 1) : 0;
+        a = std::min(a, (int) ids.size()); b = std::min(b, (int) ids.size() - a);
+        if (a < 1) continue;
+        std::vector<std::vector<int>> part = {{ids.begin(), ids.begin() + a}};
+        if (b) part.push_back({ids.begin() + a, ids.begin() + a + b});
+        std::vector<float> ref;
+        std::vector<int> next;
+        std::vector<std::vector<uint32_t>> was, first;
+        double ms[2] = {}, worst = 0, sum = 0;
+        int same = 0;
+        std::string how, each, by_layer;
+        double differ = 0, picks = 0;
+        for (int w = 0; w < 2; ++w) {
+            e.reset();
+            was = e.counts;
+            for (size_t i = 0; i < part.size(); ++i) {
+                const double t = now_ms();
+                const bool last = i + 1 == part.size();
+                const char* q = w && !kind ? quick.run(part[i], last) : nullptr;
+                if (w && kind == ':') { q = "token by token"; for (size_t k = 0; k < part[i].size(); ++k) e.step(part[i][k], last && k + 1 == part[i].size()); }
+                e.cpu_round16 = w && kind == '~';
+                if (!q) e.prefill(part[i], last);
+                if (w) how += std::string(i ? "+" : "") + (q ? q : e.cpu_round16 ? "rounded" : "batched");
+                e.cpu_round16 = false;
+                ms[w] = now_ms() - t;   // (the last part's)
+            }
+            e.flush();
+            for (size_t l = 0; l < was.size(); ++l) {
+                double d = 0, n = 0;
+                for (size_t x = 0; x < was[l].size(); ++x) {
+                    was[l][x] = e.counts[l][x] - was[l][x];
+                    if (w) { d += std::abs((double) was[l][x] - first[l][x]) / 2; n += was[l][x]; }
+                }
+                differ += d; picks += n;
+                if (n > 0) { char s[32]; std::snprintf(s, sizeof s, " %.2f", 100 * d / n); by_layer += s; }
+            }
+            if (!w) first = was;
+            for (int k = 0; k <= AFTER; ++k) {
+                e.flush();
+                const float* l = e.logits_h;
+                const int top = (int) (std::max_element(l, l + V) - l);
+                if (!w) { ref.insert(ref.end(), l, l + V); next.push_back(top); }
+                else {
+                    const float* r = ref.data() + (size_t) k * V;
+                    double d = 0, n = 0, m = 0;
+                    for (size_t i = 0; i < V; ++i) m += r[i];
+                    m /= (double) V;
+                    for (size_t i = 0; i < V; ++i) { d += ((double) l[i] - r[i]) * ((double) l[i] - r[i]); n += (r[i] - m) * (r[i] - m); }
+                    const double rel = std::sqrt(d / n);
+                    worst = std::max(worst, rel); sum += rel; same += top == next[k];
+                    char s[32]; std::snprintf(s, sizeof s, " %.0e", rel); each += s;
+                }
+                if (k < AFTER) e.step(next[k], true);
+            }
+        }
+        const int n = (int) part.back().size();
+        std::fprintf(stderr, "compare %s: batched %.0f ms (%.0f tok/s), %s %.0f ms (%.0f tok/s, %.1fx); the logits after it and %d tokens on: %.2e apart (worst %.2e), the same token on top %d of %d times; %.3f%% of the experts picked differ\n",
+                     one.c_str(), ms[0], n * 1000.0 / ms[0], how.c_str(), ms[1], n * 1000.0 / ms[1], ms[0] / ms[1], AFTER, sum / (AFTER + 1), worst, same, AFTER + 1, 100 * differ / std::max(1.0, picks));
+        if (std::getenv("AE_COMPARE_VERBOSE")) std::fprintf(stderr, "  one by one:%s\n  picks that differ, %% a layer:%s\n", each.c_str(), by_layer.c_str());
+    }
 }
 
 static int run(const Model& m, int argc, char** argv) {
+    std::string compare, score;
     std::string prompt, effort = "off", strata_profile, dump_path;
     eng::Sampler::Seed seed;
-    int rb_every = 0;   // --rebalance N: move experts to the cards every N tokens of the answer (the first time after --rb-first)
-    int rb_swaps = 24, rb_first = 16;
-    bool rb_prompt = false;   // --rb-prompt: and all it can right after the prompt
+    bool check_rows = false;
+    int rb_every = 0;   // --rebalance 1: the experts that the answer picks move to the cards
     bool raw = false;
     bool no_batch = std::getenv("AE_NO_BATCH") != nullptr;
     if (const char* v = std::getenv("AE_GG_NT")) g_gg_nt = std::atoi(v);
@@ -2396,6 +2527,7 @@ static int run(const Model& m, int argc, char** argv) {
     std::vector<eng::Lora::Spec> lora_specs;
     TemplateArg own_template;
     bool offload_table = false;
+    LoadArg load_arg;
     double oracle_err = 0.0;
     std::vector<int> given_ids, forced, oracle;
     eng::Sampler smp;
@@ -2411,6 +2543,9 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "--effort") effort = next();
         else if (own_template.read(a, next)) {}
         else if (a == "--offload-ngram-table") offload_table = true;
+        else if (load_arg.read(a, next)) {}
+        else if (a == "--compare") compare = next();
+        else if (a == "--score") score = next();
         else if (a == "--temp") smp.temp = (float) std::atof(next().c_str());
         else if (a == "--top-k") smp.top_k = std::atoi(next().c_str());
         else if (a == "--top-p") smp.top_p = (float) std::atof(next().c_str());
@@ -2421,9 +2556,7 @@ static int run(const Model& m, int argc, char** argv) {
         else if (a == "--force") forced = parse_ids(next());
         else if (a == "--dump") dump_path = next();
         else if (a == "--rebalance") rb_every = std::atoi(next().c_str());
-        else if (a == "--rb-swaps") rb_swaps = std::atoi(next().c_str());
-        else if (a == "--rb-first") rb_first = std::atoi(next().c_str());
-        else if (a == "--rb-prompt") rb_prompt = true;
+        else if (a == "--rows-check") check_rows = true;
         else if (a == "--spec") spec = std::max(0, std::min(MT_MAX - 1, std::atoi(next().c_str())));
         else if (a == "--mtp") mtp_path = next();
         else if (a == "--draft") draft = std::max(1, std::min(MT_MAX - 1, std::atoi(next().c_str())));
@@ -2453,7 +2586,7 @@ static int run(const Model& m, int argc, char** argv) {
         text = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n" + (effort == "off" ? "<think>\n\n</think>\n\n" : "<think>\n");
     std::vector<int> ids = given_ids;
     if (ids.empty() && !raw && !own_template.from.empty()) {
-        srv::Server S(m, tok);
+        Server S(m, tok);
         if (!own_template.apply(S)) return 2;
         js::Value b = js::Value::object(), u = js::Value::object(), l = js::Value::array();
         u.set("role", "user");
@@ -2469,10 +2602,15 @@ static int run(const Model& m, int argc, char** argv) {
     if (!forced.empty()) n_gen = (int) forced.size();
     FILE* dump = dump_path.empty() ? nullptr : std::fopen(dump_path.c_str(), "w");
     if (ids.empty()) { std::fprintf(stderr, "empty prompt\n"); return 2; }
+    for (const auto* v : {&ids, &forced, &oracle})
+        for (int t : *v) if (t < 0 || t >= tok.n_vocab()) { std::fprintf(stderr, "token %d: this model has tokens 0 to %d\n", t, tok.n_vocab() - 1); return 2; }
     std::fprintf(stderr, "prompt: %zu tokens\n", ids.size());
     eng::Engine e(m, ctx);
     e.kv_init = kv_initial;
     e.table_ssd = offload_table;
+    load_arg.check();
+    e.load_mode = load_arg.mode;
+    e.ram_budget = load_arg.budget;
     if (!strata_profile.empty()) e.strata_profile = strata_profile;
     if (spec > 0) e.MV = spec + 1;
     // the Loop adapter (--loop-adapter FILE --loop-passes 2): this run in its passes (--loop-passes 1: loaded, not run)
@@ -2508,10 +2646,15 @@ static int run(const Model& m, int argc, char** argv) {
         spec = draft;
         e.after_cards = [&]() { mtp->load(); };
     }
+    eng::Prompts quick;   // long prompts (AE_LP=0, AE_STREAM=0: off)
+    quick.plan(e);
     e.load();
     if (mtp) mtp->capture_all();
     stamp_setup(e.C);
-    eng::Lp* lp = eng::lp_make(e);   // the layer-split prefill (AE_LP=0: off)
+    quick.make(e);
+    if (!compare.empty()) { compare_paths(e, quick, ids, compare); return 0; }
+    if (!score.empty()) return score_file(e, quick, score, parse_ids);
+    if (check_rows) return rows_check(e, ids, forced);
     const int eos = tok.eos, im_end = tok.id_of("<|im_end|>"), eot = tok.id_of("<|endoftext|>");
     // AE_START_POS=n: timing only, the prompt is placed at position n over an empty cache (the attention and the indexer
     // then read n positions' worth of cache: the decode speed deep into a long context, without the prefill)
@@ -2521,11 +2664,11 @@ static int run(const Model& m, int argc, char** argv) {
         std::fprintf(stderr, "timing only: starting at position %d over an empty cache\n", e.pos);
     }
     const double t0 = now_ms();
-    bool lp_used = false;
+    const char* how = nullptr;
     if (no_batch) {
         for (size_t i = 0; i + 1 < ids.size(); ++i) e.step(ids[i], false);
         e.step(ids.back(), true);
-    } else if (!(lp_used = eng::lp_run(lp, ids, true))) {
+    } else if (!(how = quick.run(ids, true))) {
         e.prefill(ids, true);
     }
     const double t1 = now_ms();
@@ -2535,14 +2678,10 @@ static int run(const Model& m, int argc, char** argv) {
     }
     stamp_clear();
     std::fprintf(stderr, "prefill: %zu tokens in %.0f ms (%.1f tok/s, %s)\n", ids.size(), t1 - t0, ids.size() * 1000.0 / (t1 - t0),
-                 no_batch ? "token by token" : lp_used ? ("layer-split, chunks of " + std::to_string(lp->N)).c_str() : ("batches of " + std::to_string(e.MB)).c_str());
+                 no_batch ? "token by token" : how ? (std::string(how) + ", chunks of " + std::to_string(quick.lp ? quick.lp->N : quick.st->N)).c_str() : ("batches of " + std::to_string(e.MB)).c_str());
     if (e.cpu_b_calls)
         std::fprintf(stderr, "CPU member in the prefill: %lld layer calls, %.1f ms in all, %lld expert-token items\n", e.cpu_b_calls, e.cpu_b_ms,
                      e.cpu_b_experts);
-    if (rb_every > 0 && rb_prompt) {   // the prompt's own routing first
-        const int n = e.rebalance(1024, 2000);
-        std::fprintf(stderr, "rebalance after the prompt: %d experts moved to the cards in %.0f ms\n", n, e.swap_ms);
-    }
     std::string out;
     int produced = 0;
     double t_first = 0;
@@ -2566,9 +2705,6 @@ static int run(const Model& m, int argc, char** argv) {
         G.draft = draft; G.min_p = draft_min_p; G.ngram = ngram;
         G.draft_s = draft_s; G.min_p_s = draft_min_p_s;
         G.rb_every = rb_every;
-        G.rb_swaps = rb_swaps;
-        G.rb_ms = 1e9;
-        G.rb_first = rb_first;
         if (dump) G.on_logits = [&](const float* row, int) { dump_row(row, produced); };
         t_first = 0;
         G.generate(n_gen, [&](int tk) -> bool {
@@ -2629,6 +2765,7 @@ static int run(const Model& m, int argc, char** argv) {
             t = bonus;
         }
     }
+    double nll = 0;   // --force: how likely the given tokens were
     for (; produced < n_gen && !(spec > 0 && !oracle.empty()) && !mtp; ++produced) {
         if (dump) dump_row(e.logits_h, produced);
         if (show_top > 0) {
@@ -2647,18 +2784,20 @@ static int run(const Model& m, int argc, char** argv) {
         }
         smp.at = produced;
         const int t = forced.empty() ? smp(e.logits_h, e.h.vocab) : forced[produced];
+        if (!forced.empty()) nll += nats(e.logits_h, e.h.vocab, t);
         gen.push_back(t);
         if (forced.empty() && (t == eos || t == im_end || t == eot)) break;
         const std::string piece = tok.piece(t);
         std::fwrite(piece.data(), 1, piece.size(), stdout);
         std::fflush(stdout);
         if (produced == 0) t_first = now_ms();
-        if (rb_every > 0 && produced > 0 && (produced == std::min(rb_first, rb_every) || produced % rb_every == 0)) e.rebalance(rb_swaps, 1e9);
+        if (rb_every > 0) e.follow();
         if (produced + 1 < n_gen) e.step(t, true);
     }
     const double t2 = now_ms();
-    if (e.n_swaps) std::fprintf(stderr, "rebalance: %lld experts moved to the cards, %.0f ms in all (host side %.0f ms, uploads %.0f ms)\n", e.n_swaps,
-                                e.swap_ms, e.rb_t_host, e.rb_t_up);
+    if (!forced.empty()) std::fprintf(stderr, "the given tokens: %.4f nats each (-log p, the mean of %d)\n", nll / std::max(1, produced), produced);
+    if (e.n_swaps) std::fprintf(stderr, "%lld experts moved to the cards\n", e.n_swaps);
+    if (std::getenv("AE_CHECK_PLACES") && eng::check_places(e)) return 1;
     if (dump) std::fclose(dump);
     std::printf("\n");
     std::string idl;
@@ -2686,9 +2825,9 @@ static int run(const Model& m, int argc, char** argv) {
         std::fprintf(stderr, "CPU member: %lld layer calls, %.1f us each, %lld experts (%.1f us an expert)\n", e.cpu_calls,
                      1000.0 * e.cpu_ms / e.cpu_calls, e.cpu_experts_done, e.cpu_experts_done ? 1000.0 * e.cpu_ms / e.cpu_experts_done : 0.0);
     if (e.cpu_calls)
-        std::fprintf(stderr, "CPU member a call: input %.1f us, gate/up %.1f us, down %.1f us, the rest %.1f us\n", 1000.0 * e.cpu_ph[0] / e.cpu_calls,
-                     1000.0 * e.cpu_ph[1] / e.cpu_calls, 1000.0 * e.cpu_ph[2] / e.cpu_calls,
-                     1000.0 * (e.cpu_ms - e.cpu_ph[0] - e.cpu_ph[1] - e.cpu_ph[2]) / e.cpu_calls);
+std::fprintf(stderr, "CPU member a call: before %.1f us, gate/up %.1f us, inner values %.1f us, down %.1f us, the sums %.1f us\n", 1000.0 * e.cpu_ph[0] / (e.cpu_calls + e.cpu_b_calls),
+                     1000.0 * e.cpu_ph[1] / (e.cpu_calls + e.cpu_b_calls), 1000.0 * e.cpu_ph[2] / (e.cpu_calls + e.cpu_b_calls), 1000.0 * e.cpu_ph[3] / (e.cpu_calls + e.cpu_b_calls),
+                     1000.0 * e.cpu_ph[4] / (e.cpu_calls + e.cpu_b_calls));
     return 0;
 }
 
@@ -2697,24 +2836,20 @@ static int run(const Model& m, int argc, char** argv) {
 //   --mtp auto|model|off|FILE (auto: the model's own block when it has one)  --draft D (3)  --draft-min-p P (0.3)
 //   --ngram N (3)  --effort E (the default reasoning effort: high)  --temp/--top-p/--top-k/--min-p (sampling defaults;
 //   unset: Qwen's 0.6/0.95/20 when thinking, 0.7/0.8/20 otherwise)  --snapshots N (4)  --max-queue N (64)  --profile FILE
-//   --rebalance N: move experts an answer picks from the CPU to the cards every N tokens of it (64; 0: only between
-//   requests)  --no-rebalance: never (the placement stays as the routing profile made it at the start)
+//   --rebalance 1|0: experts an answer picks move from the CPU to the cards while it is written (1), or only between
+//   requests (0)  --no-rebalance: never (the placement stays as the routing profile made it at the start)
 //   --chat-template TEXT | --chat-template-file FILE: a Jinja chat template in place of the model's own
 //   --offload-ngram-table: the n-gram table stays on the SSD, its rows read as they are needed, and takes no RAM
-static void on_signal(int) {
-    if (srv::g_stop) _exit(130);
-    srv::g_stop = true;
-}
-
 static int serve(const Model& m, int argc, char** argv) {
     Tokenizer tok(m);
-    srv::Server S(m, tok);
+    Server S(m, tok);
     int ctx = 65536;
-    std::string mtp_opt = "auto", alias, strata_profile, mmproj, loop_path, loop_coda = "universal";
+    std::string mtp_opt = "auto", strata_profile, mmproj, loop_path, loop_coda = "universal";
     int loop_passes = 2;
     std::vector<eng::Lora::Spec> lora_specs;
-    TemplateArg own_template;
+    ServerArgs common;
     bool offload_table = false;
+    LoadArg load_arg;
     int kv_initial = 65536;   // the KV's positions to start with; it grows with the sequence up to -c (0: all of -c at once)
     std::vector<int> vcards;   // the reader's cards: all by default
     int vmin = 1024, vmax = 4096;
@@ -2724,83 +2859,35 @@ static int serve(const Model& m, int argc, char** argv) {
             if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
-        if (a == "--host") S.host = next();
-        else if (a == "--port") S.port = std::atoi(next().c_str());
+        if (common.read(S, a, next)) {}
         else if (a == "-c" || a == "--ctx-size") ctx = std::atoi(next().c_str());
         else if (a == "--mtp") mtp_opt = next();
         else if (a == "--no-mtp") mtp_opt = "off";
-        else if (a == "--draft") S.draft = std::max(1, std::min(MT_MAX - 1, std::atoi(next().c_str())));
-        else if (a == "--draft-sampling") S.draft_s = std::max(1, std::min(MT_MAX - 1, std::atoi(next().c_str())));
-        else if (a == "--draft-min-p-sampling") S.draft_min_p_s = (float) std::atof(next().c_str());
-        else if (a == "--draft-min-p") S.draft_min_p = (float) std::atof(next().c_str());
-        else if (a == "--ngram") S.ngram = std::max(0, std::min(MT_MAX - 1, std::atoi(next().c_str())));
-        else if (a == "--alias") alias = next();
-        else if (a == "--api-key") S.api_key = next();
-        else if (a == "--effort") { S.effort = next(); S.effort_given = true; }
-        else if (own_template.read(a, next)) {}
         else if (a == "--offload-ngram-table") offload_table = true;
-        else if (a == "--temp") S.d_temp = (float) std::atof(next().c_str());
-        else if (a == "--top-p") S.d_top_p = (float) std::atof(next().c_str());
-        else if (a == "--top-k") S.d_top_k = std::atoi(next().c_str());
-        else if (a == "--seed") S.d_seed = seed_arg(next());
-        else if (a == "--min-p") S.d_min_p = (float) std::atof(next().c_str());
-        else if (a == "--snapshots") S.n_snap = std::max(0, std::atoi(next().c_str()));
-        else if (a == "--parallel" || a == "-np") S.parallel = std::max(1, std::min(32, std::atoi(next().c_str())));
-        else if (a == "--max-queue") S.max_queue = std::max(1, std::atoi(next().c_str()));
-        else if (a == "--rebalance") S.rb_every = std::max(0, std::atoi(next().c_str()));
-        else if (a == "--no-rebalance") { S.rb_every = 0; S.rb_idle = false; }
+        else if (load_arg.read(a, next)) {}
         else if (a == "--profile") strata_profile = next();
         else if (a == "--mmproj") mmproj = next();
         else if (a == "--no-mmproj") mmproj = "off";
         else if (a == "--vision-card" || a == "--vision-cards") vcards = parse_cards(next());
         else if (a == "--image-min-tokens") vmin = std::max(1, std::atoi(next().c_str()));
         else if (a == "--image-max-tokens") vmax = std::max(1, std::atoi(next().c_str()));
-        else if (a == "--allow-files") S.allow_files = true;
         else if (a == "--loop-adapter") loop_path = next();
         else if (a == "--loop-passes") loop_passes = std::atoi(next().c_str());
         else if (a == "--loop-coda") loop_coda = next();
         else if (a == "--lora") lora_specs.push_back({next(), 1.f});
         else if (a == "--lora-scaled") { const std::string f = next(); lora_specs.push_back({f, (float) std::atof(next().c_str())}); }
-        else if (a == "--reasoning-budget") S.d_budget = std::max(0, std::atoi(next().c_str()));
         else if (a == "--kv-initial") kv_initial = std::max(0, std::atoi(next().c_str()));
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     // the picture reader: --mmproj FILE, else an mmproj*.gguf next to the model (the first by name)
-    if (mmproj.empty()) {
-        const std::string& mp = m.paths[0];
-        const std::string dir = mp.find('/') == std::string::npos ? "." : mp.substr(0, mp.find_last_of('/'));
-        std::vector<std::string> found;
-        if (DIR* d = opendir(dir.c_str())) {
-            while (dirent* de = readdir(d)) {
-                const std::string nm = de->d_name;
-                if (nm.compare(0, 6, "mmproj") == 0 && nm.size() > 5 && nm.compare(nm.size() - 5, 5, ".gguf") == 0) found.push_back(dir + "/" + nm);
-            }
-            closedir(d);
-        }
-        std::sort(found.begin(), found.end());
-        if (!found.empty()) mmproj = found[0];
-    }
+    if (mmproj.empty()) mmproj = beside(m.paths[0], "mmproj");
     if (vmin > vmax) { std::fprintf(stderr, "--image-min-tokens is above --image-max-tokens\n"); return 2; }
-    if (S.api_key.empty() && std::getenv("AE_API_KEY")) S.api_key = std::getenv("AE_API_KEY");
-    if (alias.empty()) {
-        std::string b = m.paths[0];
-        b = b.substr(b.find_last_of('/') + 1);
-        if (b.size() > 5 && b.compare(b.size() - 5, 5, ".gguf") == 0) b.resize(b.size() - 5);
-        static const std::regex shard("-[0-9]{5}-of-[0-9]{5}$");
-        b = std::regex_replace(b, shard, "");
-        alias = b;
-    }
-    S.model_name = alias;
-    if (!own_template.apply(S)) return 2;
+    const std::string alias = common.finish(S, m);
+    if (!common.own_template.apply(S)) return 2;
     try { if (!S.custom) (void) chat::resolve_effort(S.fmt, S.effort, -1, "high"); }
     catch (const chat::Error& ex) { std::fprintf(stderr, "--effort: %s\n", ex.what()); return 2; }
-    std::signal(SIGINT, on_signal);
-    std::signal(SIGTERM, on_signal);
-    std::signal(SIGPIPE, SIG_IGN);
-    if (!S.open_listener()) return 1;
-    std::fprintf(stderr, "listening on http://%s:%d (loading %s)\n", S.host.c_str(), S.port, alias.c_str());
-    std::thread acc([&] { S.accept_loop(); });
-    std::thread tell([&] { S.progress_loop(); });
+    Open<Server> open(S);
+    if (!open.ok) return 1;
     // the reader first: its buffers come off the card before the engine sizes its caches to what is left
     std::unique_ptr<vis::Tower> tower;
     if (!mmproj.empty() && mmproj != "off") {
@@ -2813,6 +2900,9 @@ static int serve(const Model& m, int argc, char** argv) {
     eng::Engine e(m, ctx);
     e.kv_init = kv_initial;
     e.table_ssd = offload_table;
+    load_arg.check();
+    e.load_mode = load_arg.mode;
+    e.ram_budget = load_arg.budget;
     e.NS = S.parallel;
     if (S.parallel > 1) e.MV = MT_MAX;   // a verify batch carries a row of every chat that answers, and drafts
     if (tower && tower->P != e.h.E) {
@@ -2845,12 +2935,7 @@ static int serve(const Model& m, int argc, char** argv) {
         e.lora = &lora;
         for (const auto& sp : lora_specs) S.loras.push_back({sp.path.substr(sp.path.find_last_of('/') + 1), sp.scale});
     }
-    // what closes the thinking when its budget is spent (Strata's words)
-    {
-        S.wrap_toks = tok.encode("\n\nI have thought about this long enough; time to give my answer.\n");
-        S.wrap_toks.push_back(tok.id_of("</think>"));
-        for (int t : tok.encode("\n\n")) S.wrap_toks.push_back(t);
-    }
+    set_wrap(S, "\n\n");
     std::unique_ptr<Model> mtp_file;
     std::unique_ptr<eng::Mtp> mtp;
     const std::string ar = m.arch + ".";
@@ -2864,12 +2949,15 @@ static int serve(const Model& m, int argc, char** argv) {
         e.after_cards = [&]() { mtp->load(); };
         S.mtp_desc = mtp_opt == "model" ? "model" : mtp_opt;
     }
+    eng::Prompts quick;
+    quick.plan(e);
     e.load();
     if (mtp) mtp->capture_all();
     S.e = &e;
     S.mtp = mtp.get();
-    S.lp = eng::lp_make(e);
-    S.snaps = std::make_unique<srv::Snapshots>(e);
+    quick.make(e);
+    S.lp = quick.ready ? &quick : nullptr;
+    S.snaps = std::make_unique<srv::Snapshots<eng::Kit>>(e);
     S.snaps->init(S.n_snap * S.parallel);
     S.make_slots();
     srv::g_state = 1;
@@ -2881,11 +2969,7 @@ static int serve(const Model& m, int argc, char** argv) {
                  tower ? (S.vision_desc + " on " + std::to_string(tower->parts.size()) + " card" + (tower->parts.size() > 1 ? "s" : "") + ", " + std::to_string(vmin) + "-" +
                           std::to_string(vmax) + " tokens").c_str() : "off");
     S.worker();
-    std::fprintf(stderr, "stopping\n");
-    ::shutdown(S.listen_fd, SHUT_RDWR);
-    ::close(S.listen_fd);
-    acc.join();
-    tell.join();
+    open.close();
     return 0;
 }
 
@@ -3066,37 +3150,7 @@ int main(int argc, char** argv) {
     Model m(argv[2]);
     if (cmd == "run") return run(m, argc, argv);
     if (cmd == "serve") return serve(m, argc, argv);
-    if (cmd == "chat-template") {   // the prompt a chat request (a JSON file) becomes, without loading the weights
-        if (argc < 4) { std::fprintf(stderr, "usage: autumn-engine chat-template <model.gguf> request.json [--tokens] [--chat-template TEXT | --chat-template-file FILE]\n"); return 2; }
-        Tokenizer tok(m);
-        srv::Server S(m, tok);
-        TemplateArg own_template;
-        bool show_tokens = false;
-        for (int i = 4; i < argc; ++i) {
-            const std::string a = argv[i];
-            auto next = [&]() -> std::string {
-                if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); }
-                return argv[++i];
-            };
-            if (a == "--tokens") show_tokens = true;
-            else if (!own_template.read(a, next)) { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
-        }
-        if (!own_template.apply(S)) return 2;
-        js::Value b;
-        std::string err;
-        if (!js::parse(read_file(argv[3]), b, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
-        srv::Job j;
-        try {
-            const std::string text = S.build_chat(b, j);
-            std::fwrite(text.data(), 1, text.size(), stdout);
-            if (show_tokens) {
-                std::printf("\n---- %zu tokens, static part %zu\n", j.prompt.size(), j.static_tokens);
-                for (int id : j.prompt) std::printf("%d ", id);
-                std::printf("\n");
-            }
-        } catch (const chat::Error& ex) { std::fprintf(stderr, "error: %s\n", ex.what()); return 1; }
-        return 0;
-    }
+    if (cmd == "chat-template") return template_cmd<Server>(m, argc, argv);
     if (cmd == "arbench") {   // all-reduce latency over the 3 cards: flag-and-fence form vs the LL form
         const int cards = std::min(n_cards(), 3);
         for (int n : {2048, 2560, 9856, 13952})

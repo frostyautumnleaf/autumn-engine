@@ -43,7 +43,7 @@ using tc::sw64;
 // ---- the matrix products: C[m][n] = sum_k A[m][k] B[n][k] (+ bias[n]), A the activations (fp16 rows of K), B the
 // weights (fp16 rows of K), M rows of patches, N output features; K a multiple of 32 ---------------------------------
 constexpr int GBM = 128, GBN = 128, GBK = 32, GST = 3;
-enum { EP_F16 = 0, EP_GELU = 1, EP_RES = 2, EP_F32 = 3, EP_QKV = 4 };
+enum { EP_F16 = 0, EP_GELU = 1, EP_RES = 2, EP_F32 = 3, EP_QKV = 4, EP_ERF = 5, EP_QKV64 = 6 };   // (5, 6: DeepSeek's reader)
 
 __device__ __forceinline__ float gelu_tanh(float x) {   // ggml_gelu
     return 0.5f * x * (1.0f + tanhf(0.79788456080286535587989211986876f * x * (1.0f + 0.044715f * x * x)));
@@ -195,6 +195,16 @@ __global__ void __launch_bounds__(256, 2) k_gemm(GemmArgs a) {
                 if (m >= a.M) continue;
                 float v0 = acc[i][j][2 * hh] + b0, v1 = acc[i][j][2 * hh + 1] + b1;
                 if constexpr (EPI == EP_GELU) { v0 = gelu_tanh(v0); v1 = gelu_tanh(v1); }
+                if constexpr (EPI == EP_ERF) { v0 *= 0.5f + 0.5f * erff(v0 * 0.70710678118654752f); v1 *= 0.5f + 0.5f * erff(v1 * 0.70710678118654752f); }
+                if constexpr (EPI == EP_QKV64) {   // heads of 64, the patches row by row
+                    if (n < a.rope_cols) {
+                        const int i = (n & 63) >> 1, p = m + a.m_off;
+                        const float2 cs = a.cs[(i < 16 ? p / a.npx : p % a.npx) * 16 + (i & 15)];
+                        const float r0 = v0 * cs.x - v1 * cs.y, r1 = v0 * cs.y + v1 * cs.x;
+                        v0 = r0;
+                        v1 = r1;
+                    }
+                }
                 if constexpr (EPI == EP_QKV) {
                     if (n < a.rope_cols) {   // pair i of the head (columns 2i, 2i+1 = dims i, i+36): y for i < 18, x after
                         const int i = (n % 72) >> 1;
@@ -258,9 +268,10 @@ __device__ __forceinline__ void mma8_h0(unsigned* c, const unsigned* a, unsigned
                  : "=r"(c[0]), "=r"(c[1])
                  : "r"(a[0]), "r"(a[1]), "r"(b), "r"(z));
 }
-template <bool PV16, bool QK16, int MODE>
+template <bool PV16, bool QK16, int MODE, int AD = 72>
 __global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ Qp, int ldq, const __half* __restrict__ Kp, const __half* __restrict__ Vp, int ldkv,
                                               int nq, int n, float sl2, __half* __restrict__ out, int ldo, float* __restrict__ st) {
+    constexpr int NG = AD / 8;
     __shared__ __align__(16) __half sQ[AT][AD];
     __shared__ __align__(16) __half sK[2][AT][AD];
     __shared__ __align__(16) __half sV[2][AT][AD];
@@ -271,13 +282,13 @@ __global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ Qp, int
     const __half* V = Vp + h * AD;
     float* stb = st + (size_t) (blockIdx.y * gridDim.x + blockIdx.x) * 40 * 128 + tid;   // this thread's state: 40 floats, 128 apart
 
-    for (int id = tid; id < AT * 9; id += 128) {
-        const int r = id / 9, c = id % 9, q = q0 + r;
+    for (int id = tid; id < AT * NG; id += 128) {
+        const int r = id / NG, c = id % NG, q = q0 + r;
         cp16(&sQ[r][c * 8], Q + (size_t) (q < nq ? q : 0) * ldq + c * 8, q < nq);
     }
     auto load_kv = [&](int buf, int k0) {
-        for (int id = tid; id < AT * 9; id += 128) {
-            const int r = id / 9, c = id % 9, k = k0 + r;
+        for (int id = tid; id < AT * NG; id += 128) {
+            const int r = id / NG, c = id % NG, k = k0 + r;
             const size_t off = (size_t) (k < n ? k : 0) * ldkv + c * 8;
             cp16(&sK[buf][r][c * 8], K + off, k < n);
             cp16(&sV[buf][r][c * 8], V + off, k < n);
@@ -291,19 +302,19 @@ __global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ Qp, int
     unsigned qa[4][4], qa8[2];
 #pragma unroll
     for (int s = 0; s < 4; ++s) ldsm4(qa[s], &sQ[warp * 16 + (lane & 15)][(s * 2 + (lane >> 4)) * 8]);
-    ldsm2(qa8, &sQ[warp * 16 + (lane & 15)][64]);
+    if constexpr (AD > 64) ldsm2(qa8, &sQ[warp * 16 + (lane & 15)][64]);
 
-    float o[9][4];
+    float o[NG][4];
     float mx[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
     if constexpr (MODE == 2 || MODE == 3) {
 #pragma unroll
-        for (int d = 0; d < 9; ++d)
+        for (int d = 0; d < NG; ++d)
 #pragma unroll
             for (int e = 0; e < 4; ++e) o[d][e] = stb[(d * 4 + e) * 128];
-        mx[0] = stb[36 * 128]; mx[1] = stb[37 * 128]; l[0] = stb[38 * 128]; l[1] = stb[39 * 128];
+        mx[0] = stb[(NG * 4) * 128]; mx[1] = stb[(NG * 4 + 1) * 128]; l[0] = stb[(NG * 4 + 2) * 128]; l[1] = stb[(NG * 4 + 3) * 128];
     } else {
 #pragma unroll
-        for (int d = 0; d < 9; ++d)
+        for (int d = 0; d < NG; ++d)
 #pragma unroll
             for (int e = 0; e < 4; ++e) o[d][e] = 0.f;
     }
@@ -336,6 +347,7 @@ __global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ Qp, int
                 }
             }
         }
+        if constexpr (AD > 64)
 #pragma unroll
         for (int jq = 0; jq < 2; ++jq) {   // dims 64-71: four tiles of keys a load
             unsigned r[4];
@@ -377,10 +389,10 @@ __global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ Qp, int
             }
             l[hh] = l[hh] * al + rs;
 #pragma unroll
-            for (int d = 0; d < 9; ++d) { o[d][2 * hh] *= al; o[d][2 * hh + 1] *= al; }
+            for (int d = 0; d < NG; ++d) { o[d][2 * hh] *= al; o[d][2 * hh + 1] *= al; }
         }
         // O += P V
-        unsigned oh[9][2];
+        unsigned oh[NG][2];
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
             unsigned pa[4];
@@ -401,26 +413,28 @@ __global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ Qp, int
                     mma(o[2 * dp + 1], pa, r[2], r[3]);
                 }
             }
-            unsigned r2[2];
-            ldsm2t(r2, &sV[buf][key][64]);
-            if constexpr (PV16) {
-                if (kk == 0) mma_h0(oh[8], pa, r2[0], r2[1]);
-                else mma_h(oh[8], pa, r2[0], r2[1]);
-            } else mma(o[8], pa, r2[0], r2[1]);
+            if constexpr (AD > 64) {
+                unsigned r2[2];
+                ldsm2t(r2, &sV[buf][key][64]);
+                if constexpr (PV16) {
+                    if (kk == 0) mma_h0(oh[8], pa, r2[0], r2[1]);
+                    else mma_h(oh[8], pa, r2[0], r2[1]);
+                } else mma(o[8], pa, r2[0], r2[1]);
+            }
         }
         if constexpr (PV16) {
 #pragma unroll
-            for (int d = 0; d < 9; ++d) flush_h(o[d], oh[d]);
+            for (int d = 0; d < NG; ++d) flush_h(o[d], oh[d]);
         }
         if (kt + 1 < nt) cp_wait<0>();
         __syncthreads();
     }
     if constexpr (MODE == 1 || MODE == 3) {
 #pragma unroll
-        for (int d = 0; d < 9; ++d)
+        for (int d = 0; d < NG; ++d)
 #pragma unroll
             for (int e = 0; e < 4; ++e) stb[(d * 4 + e) * 128] = o[d][e];
-        stb[36 * 128] = mx[0]; stb[37 * 128] = mx[1]; stb[38 * 128] = l[0]; stb[39 * 128] = l[1];
+        stb[(NG * 4) * 128] = mx[0]; stb[(NG * 4 + 1) * 128] = mx[1]; stb[(NG * 4 + 2) * 128] = l[0]; stb[(NG * 4 + 3) * 128] = l[1];
         return;
     }
 #pragma unroll
@@ -433,14 +447,14 @@ __global__ void __launch_bounds__(128) k_attn(const __half* __restrict__ Qp, int
         if (q >= nq) continue;
         __half* orow = out + (size_t) q * ldo + h * AD;
 #pragma unroll
-        for (int d = 0; d < 9; ++d)
+        for (int d = 0; d < NG; ++d)
             *reinterpret_cast<__half2*>(orow + d * 8 + 2 * t) = __floats2half2_rn(o[d][2 * hh] * inv, o[d][2 * hh + 1] * inv);
     }
 }
 
 // ---- small kernels ---------------------------------------------------------------------------------------------
 // LayerNorm of fp32 rows of 1152 (one warp a row) to fp16: (x - mean) / sqrt(var + eps) * w + b, as ggml_norm
-__global__ void k_ln(const float* __restrict__ x, int ldx, const float* __restrict__ w, const float* __restrict__ b, __half* __restrict__ y, int ldy,
+static __global__ void k_ln(const float* __restrict__ x, int ldx, const float* __restrict__ w, const float* __restrict__ b, __half* __restrict__ y, int ldy,
                      int rows, float eps) {
     constexpr int E = 1152, PER = E / 32;
     const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -475,7 +489,7 @@ __global__ void k_ln(const float* __restrict__ x, int ldx, const float* __restri
 
 // the picture's resize, one pass (Pillow's fixed point, 22 fraction bits): along x (horizontal) or y, uint8 RGB in and
 // out; bounds[2*o] = first input, bounds[2*o+1] = count; weights ksize a output pixel
-__global__ void k_resample(const uint8_t* __restrict__ src, int src_pitch, uint8_t* __restrict__ dst, int dst_pitch, int out_w, int out_h,
+static __global__ void k_resample(const uint8_t* __restrict__ src, int src_pitch, uint8_t* __restrict__ dst, int dst_pitch, int out_w, int out_h,
                            const int* __restrict__ bounds, const int* __restrict__ wts, int ksize, int horizontal) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y;
     if (x >= out_w * 3) return;
@@ -497,7 +511,7 @@ __global__ void k_resample(const uint8_t* __restrict__ src, int src_pitch, uint8
 
 // the resized picture (uint8 RGB, w x h) to patches in the merger's order: row m = patch (y, x), its 768 values in the
 // patch weight's order (channel, row, column), each (v / 255 - mean) / std
-__global__ void k_patchify(const uint8_t* __restrict__ img, int pitch, int npx, float* __restrict__ out, float m0, float m1, float m2, float s0,
+static __global__ void k_patchify(const uint8_t* __restrict__ img, int pitch, int npx, float* __restrict__ out, float m0, float m1, float m2, float s0,
                            float s1, float s2, int m_off) {
     const int m = blockIdx.x;
     int py, px;
@@ -512,7 +526,7 @@ __global__ void k_patchify(const uint8_t* __restrict__ img, int pitch, int npx, 
 
 // the 48x48 position embedding resized to the patch grid (bilinear, corners aligned: ggml_interpolate), in the merger's
 // order: pos[m][e]
-__global__ void k_pos_resize(const float* __restrict__ pe, int side, int E, int npx, int npy, float* __restrict__ pos, int m_off) {
+static __global__ void k_pos_resize(const float* __restrict__ pe, int side, int E, int npx, int npy, float* __restrict__ pos, int m_off) {
     const int m = blockIdx.x;
     int py, px;
     patch_yx(m + m_off, npx, py, px);
@@ -533,7 +547,7 @@ __global__ void k_pos_resize(const float* __restrict__ pe, int side, int E, int 
 }
 
 // the patch embedding in float: x[m][o] = sum_k p[m][k] W[o][k] + bias[o] + pos[m][o] (K = 768); 64 x 64 tiles
-__global__ void __launch_bounds__(256) k_patch_embed(const float* __restrict__ p, const float* __restrict__ W, const float* __restrict__ bias,
+static __global__ void __launch_bounds__(256) k_patch_embed(const float* __restrict__ p, const float* __restrict__ W, const float* __restrict__ bias,
                                                      const float* __restrict__ pos, float* __restrict__ x, int M, int N) {
     constexpr int T = 64, BK = 16, K = 768;
     __shared__ float sP[BK][T + 4], sW[BK][T + 4];
@@ -572,7 +586,7 @@ __global__ void __launch_bounds__(256) k_patch_embed(const float* __restrict__ p
 
 // cos and sin of the vision rope: cs[p * 18 + i] for position p and pair i of a section (theta = p * base^(-2i/36),
 // multiplied up in float as ggml does)
-__global__ void k_rope_table(float2* cs, int n_pos, float theta_scale) {
+static __global__ void k_rope_table(float2* cs, int n_pos, float theta_scale) {
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= n_pos * 18) return;
     const int p = id / 18, i = id % 18;
@@ -664,6 +678,15 @@ struct Tower {
         }
         tw = std::max(f, w_bar);
         th = std::max(f, h_bar);
+    }
+
+    // the tokens a w x h picture becomes, nx * ny of them
+    int tokens(int w, int h, int& nx, int& ny) const {
+        int tw, th;
+        target(w, h, tw, th);
+        nx = tw / (2 * PS);
+        ny = th / (2 * PS);
+        return nx * ny;
     }
 
     // a part's arena: x, hbuf, qkv, mid, kvo, ast, emb for `rows` rows of its own and `others` of the other cards

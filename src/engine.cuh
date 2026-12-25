@@ -18,7 +18,12 @@
 #include "layer.cuh"
 #include "loop.cuh"
 #include "rowfile.h"
+#include "shelf.h"
+#include "cpu_dot.h"
+#include "crew.h"
+#include "round_cost.h"
 #include "lora.cuh"
+#include "sampler.h"
 #include "tokenizer.h"
 
 #include <fstream>
@@ -30,6 +35,8 @@
 #include <sys/stat.h>
 
 namespace eng {
+
+class Follower;   // follow.cuh
 
 struct Hp {
     int E, HC, HD, LR, n_layer, n_head, n_kv, hd, n_rot;
@@ -112,6 +119,10 @@ static Hp hp_of(const Model& m) {
 struct Rows { const Tensor* t; int64_t r0, n; };
 
 // rows of one or more tensors (same type and width), one after the other, as one matrix (or a stack of `mats`)
+// the reader the weights come through while a model loads (null: the mapped files)
+static const Model* g_rd_model = nullptr;
+static PieceReader* g_rd = nullptr;
+
 static DevMat upload_rows(const std::vector<Rows>& parts, int dev, const std::string& name, int64_t mats = 1) {
     const Tensor* t0 = parts.at(0).t;
     const size_t rb = t0->row_bytes();
@@ -122,7 +133,14 @@ static DevMat upload_rows(const std::vector<Rows>& parts, int dev, const std::st
     }
     std::vector<uint8_t> buf((size_t) total * rb);
     size_t off = 0;
-    for (const auto& p : parts) { std::memcpy(buf.data() + off, p.t->data + (size_t) p.r0 * rb, (size_t) p.n * rb); off += (size_t) p.n * rb; }
+    PieceReader::Batch came;
+    for (const auto& p : parts) {
+        const size_t from = (size_t) p.r0 * rb, n = (size_t) p.n * rb;
+        if (g_rd && g_rd_model->owns(*p.t)) g_rd->add({p.t->shard, g_rd_model->place(*p.t).second + from, n, buf.data() + off, n, nullptr}, came, true);
+        else std::memcpy(buf.data() + off, p.t->data + from, n);
+        off += n;
+    }
+    if (g_rd) g_rd->wait(came);
     Tensor tmp;
     tmp.name = name; tmp.type = t0->type; tmp.data = buf.data(); tmp.nbytes = buf.size();
     tmp.ne = {t0->ne[0], total / mats, mats};
@@ -278,14 +296,13 @@ struct Card {
     cudaGraphExec_t gvn[2][MT_MAX + 1] = {}, groll[2] = {};   // gvn[mode][n]: the verify graph of n rows
 };
 
-// the CPU's experts: rows of each expert it holds copied into memory on the socket that reads them; `parts` 1 (one
-// pool on socket 1) or 2 (gate/up and down rows halved, each half on its socket with its own pool)
+// the experts beside the cards, which the CPU computes: rows of each in memory on the socket that reads them; `parts` 1
+// (one pool on socket 1) or 2 (gate/up and down rows halved, each half on its socket with its own pool).  --load-mode
+// says where they are: all of them in RAM, as many as a budget holds with the rest on the SSD, or in the mapped files.
 struct CpuExperts {
     int parts = 1;
-    std::vector<std::vector<int64_t>> off;    // [layer][expert] offset into each part's buffer, -1 if not on the CPU
     std::vector<const Tensor*> tg, tu, td;    // per layer
-    uint8_t* buf[2] = {nullptr, nullptr};     // address space for every expert (cap), the first `bytes` in use
-    size_t bytes = 0, cap = 0;
+    Shelf shelf;                              // who is in RAM, and where
     int count = 0;
 };
 
@@ -314,8 +331,10 @@ struct Engine {
     bool can_grow = false, cpu_pinned = false;
     int n_grows = 0;
     double grow_ms = 0;
+    RoundCost cost;              // of an answer alone (gen.cuh)
     std::vector<std::vector<int>> owner;      // [layer][expert]: card 0..2, or 3 for the CPU
     std::vector<std::vector<uint32_t>> counts;
+    bool cpu_round16 = false;   // (run --compare) the CPU's experts get their inputs rounded to fp16, as the tensor cores do
     // the placement as it moves (rebalance): each expert's slot on its card (-1 on the CPU), each card's slots' experts
     std::vector<std::vector<int>> slot_of;                   // [layer][expert]
     std::vector<std::vector<std::vector<int>>> at_slot;      // [card][layer][slot]
@@ -329,7 +348,19 @@ struct Engine {
     double swap_ms = 0, rb_t_host = 0, rb_t_up = 0;
     std::string profile_path, strata_profile;
     CpuExperts cpu;
-    std::unique_ptr<SockPool> pool[2];
+    // where the experts beside the cards are kept: --load-mode, --ram-budget (GiB; 0: what is free but a reserve)
+    std::string load_mode = "auto", load_desc;
+    double ram_budget = 0;
+    bool mapped = false;                         // read in the mapped files
+    bool ram_moves = false;                      // RAM is given back when other programs need it, and taken again
+    size_t ram_limit = 0, ram_reserve = 0;
+    std::unique_ptr<PieceReader> rd;             // the files, past the page cache or through it
+    std::vector<char> seen;                      // mapped: an expert's pages were asked for
+    std::mutex shelf_mu;                         // the shelf, when no batch is being computed
+    double watch_at = 0;
+    long long ssd_reads = 0;                     // experts read from the SSD because they were picked
+    double ssd_ms = 0;                           // the time the CPU waited for them
+    std::unique_ptr<Crew> crew;                  // the threads that compute them
     std::thread cpu_thread;
     std::atomic<bool> cpu_stop{false};
     bool cpu_active = false;
@@ -361,6 +392,16 @@ struct Engine {
     }
     // a sequence's position and KV without making it current
     int pos_of(int i) const { return i == cur ? pos : seqs[i].pos; }
+    const std::vector<int>& history_of(int i) const { return i == cur ? history : seqs[i].history; }
+    std::vector<ImgSpan>& spans_of(int i) { return i == cur ? spans : seqs[i].spans; }
+    int mode_of(int i) const { return i == cur ? lmode : seqs[i].lmode; }
+    // the current sequence ends at p again, once its recurrent state is put back to that position
+    void back_to(int p) {
+        pos = p;
+        history.resize(p);
+        trim_spans(p);
+        h_lo = p;   // the h ring holds nothing of this sequence's end
+    }
     int kv_ctx_of(int i) const { return i == cur ? kv_ctx : seqs[i].kv_ctx; }
     // the rope position (t, h, w) of cell p: a picture's tokens sit at (t0, t0 + row, t0 + col) where t0 is the
     // position its first cell would have had; after it, positions go on from t0 + max(nx, ny)
@@ -431,6 +472,7 @@ struct Engine {
     // whatever uses the cards next runs it first
     std::function<void()> pending;
     void flush() { if (pending) { auto f = std::move(pending); pending = nullptr; f(); } }
+    std::function<void()> before_place;  // run before the routed experts are placed (what else needs the cards' memory: stream.cuh)
     std::function<void()> after_cards;   // run once the cards hold everything but the routed experts (the MTP block loads there)
     bool v_experts_pt = std::getenv("AE_V_EXPERTS") && std::string(std::getenv("AE_V_EXPERTS")) == "pt";
 
@@ -598,6 +640,8 @@ struct Engine {
     ~Engine() {
         cpu_stop = true;
         if (cpu_thread.joinable()) cpu_thread.join();
+        follower.reset();
+        rd.reset();   // (what it still reads goes to memory of this engine)
         save_profile();
     }
 
@@ -615,6 +659,7 @@ struct Engine {
         profile_path = dir + "/" + base + ".experts";
         counts.assign(h.n_layer, std::vector<uint32_t>(h.n_expert, 0));
         recent.assign(h.n_layer, std::vector<float>(h.n_expert, 0.f));
+        hot.assign((size_t) h.n_layer * h.n_expert, 0.f);
         std::ifstream f(profile_path, std::ios::binary);
         if (f) {
             for (auto& v : counts) f.read(reinterpret_cast<char*>(v.data()), (std::streamsize) (v.size() * 4));
@@ -1029,6 +1074,45 @@ struct Engine {
     uint8_t* rb_stage = nullptr;
     size_t rb_stage_bytes = 0;
     cudaStream_t rb_s[3] = {};
+    // n of the tokens from tok_seen on picked expert e of layer l
+    void note_pick(int l, int e, uint32_t n) {
+        if (n == 0) return;
+        counts[l][e] += n;
+        recent[l][e] += (float) n;
+        hot[idx(l, e)] += (float) n * hot_w;
+        if (all_picks) { const uint32_t r[3] = {(uint32_t) tok_seen, (uint32_t) (l * h.n_expert + e), n}; std::fwrite(r, 4, 3, all_picks); }
+    }
+    void note_tokens(int n) { recent_tokens += n; tok_seen += n; if (!hot_prompt) hot_tokens += n; }
+    // before the picks of a prompt of n tokens (0: after them): they come at once, layer by layer, and shall count as if its
+    // tokens had come one after the other
+    void note_prompt(int n) {
+        hot_prompt = n > 0;
+        hot_w = 1.f;
+        if (n == 0) return;
+        hot_tokens += n;
+        cool();
+        hot_w = (float) std::min(1.0, 1.44 * hot_half / n);
+    }
+    bool hot_prompt = false;
+    void cool() {
+        if (hot_tokens <= 0) return;
+        const float f = (float) std::exp2(-hot_tokens / hot_half);
+        for (float& v : hot) v *= f;
+        hot_tokens = 0;
+    }
+    // experts picked of late, for follow.cuh: a pick counts half after hot_half tokens
+    std::vector<float> hot;                      // [idx(l, e)]
+    double hot_tokens = 0, hot_half = std::getenv("AE_FOLLOW_HALF") ? std::atof(std::getenv("AE_FOLLOW_HALF")) : 64;
+    float hot_w = 1.f;
+    float follow_min = std::getenv("AE_FOLLOW_MIN") ? (float) std::atof(std::getenv("AE_FOLLOW_MIN")) : 0.6f, follow_gain = std::getenv("AE_FOLLOW_GAIN") ? (float) std::atof(std::getenv("AE_FOLLOW_GAIN")) : 3.f;
+    std::shared_ptr<Follower> follower;
+    int follow();                                // between two rounds of an answer: experts to the cards; how many moved
+    void hold_still();                           // before the cards' experts are laid out anew or lent to a prompt
+    // the tables made from the placement (the layer-split prefill's), before they are needed
+    bool placement_new = false;
+    void placed() { if (placement_new && on_placement) on_placement(); placement_new = false; }
+    long long tok_seen = 0;
+    std::FILE* all_picks = std::getenv("AE_ALL_PICKS") ? std::fopen(std::getenv("AE_ALL_PICKS"), "wb") : nullptr;   // (development: tests/place_sim.cpp)
     // a layer's placement table (owner << 24 | slot on the owner; the CPU's experts slot 0)
     std::vector<int> place_table(int l) const {
         std::vector<int> place(h.n_expert);
@@ -1044,8 +1128,11 @@ struct Engine {
     // the story prompt picked 22% of its experts from the CPU with a profile built mostly on code, 0.3% with one built on
     // prose.  Only while the engine is idle.  A layer the layer-split prefill runs on a card keeps that card's experts
     // (the prefill reads them where the decode keeps them; its copy holds the rest).  Returns the number of swaps.
+    int rebalance_idle(int max_swaps, double max_ms) { return rebalance(max_swaps, max_ms); }   // while nobody waits
+    bool moving() const { return false; }                                                       // (some are on their way)
     int rebalance(int max_swaps, double max_ms, bool verbose = false) {
         if (!cpu_active || max_swaps <= 0 || slot_of.empty()) return 0;
+        hold_still();
         flush();
         if (settle) settle();
         const double t0 = now_ms();
@@ -1062,7 +1149,8 @@ struct Engine {
             const Tensor* tg = T(l, "ffn_gate_exps.weight");
             const Tensor* tu = T(l, "ffn_up_exps.weight");
             const Tensor* td = T(l, "ffn_down_exps.weight");
-            if (!tg || !tu || !td || tg->type != T_Q8_0 || tu->type != T_Q8_0 || td->type != T_Q8_0) continue;
+            auto moves = [](const Tensor* t) { return t && (t->type == T_Q8_0 || t->type == T_Q6_K); };
+            if (!moves(tg) || !moves(tu) || !moves(td)) continue;
             std::vector<int> in;
             for (int e = 0; e < h.n_expert; ++e) if (owner[l][e] == 3 && recent[l][e] >= min_in) in.push_back(e);
             if (in.empty()) continue;
@@ -1072,7 +1160,7 @@ struct Engine {
             std::vector<double> load(C, 0.0);
             std::vector<size_t> nx(C, 0);
             for (int c = 0; c < C; ++c) {
-                if (!cards[c].L[l].eg.w || cards[c].L[l].eg.type != W_Q8 || cards[c].L[l].eu.type != W_Q8 || cards[c].L[l].ed.type != W_Q8) continue;
+                if (!cards[c].L[l].eg.w) continue;
                 if (!lp_card.empty() && lp_card[l] == c) continue;
                 for (int e : at_slot[c][l]) { out[c].push_back(e); load[c] += recent[l][e]; }
                 std::sort(out[c].begin(), out[c].end(), [&](int a, int b) { return recent[l][a] != recent[l][b] ? recent[l][a] < recent[l][b] : counts[l][a] < counts[l][b]; });
@@ -1097,83 +1185,87 @@ struct Engine {
         for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaDeviceSynchronize()); }
         std::sort(plan.begin(), plan.end(), [](const Sw& a, const Sw& b) { return a.gain > b.gain; });
         if ((int) plan.size() > max_swaps) plan.resize(max_swaps);
-        // the swaps in groups: the host side (the incoming expert in the cards' form, the outgoing one copied into its
-        // record) on several threads, then the uploads
-        const int P = cpu.parts, hf = h.ff / P, hn = h.E / P;
+        // the swaps in groups: the outgoing experts from their cards (when they are to have a place in RAM), then on several
+        // threads the incoming ones into the cards' form and the outgoing ones into the places these leave, then the uploads
         const int W = RB_W;
-        const size_t qg = (size_t) h.ff * h.E, dg = (size_t) h.ff * (h.E / 32), qd = (size_t) h.E * h.ff, dd = (size_t) h.E * (h.ff / 32);
-        const size_t qn[3] = {qg, qg, qd}, dn[3] = {dg, dg, dd};
-        if (!rb_stage) {   // pinned staging, one expert in the cards' form per worker
-            rb_stage_bytes = (qg * 2 + qd) + (dg * 2 + dd) * 2;
-            CK(cudaHostAlloc(&rb_stage, rb_stage_bytes * W, cudaHostAllocPortable));
+        const size_t q1 = (size_t) h.ff * h.E, d1 = q1 / 32;   // one matrix at most (Q8_0)
+        rb_stage_bytes = 3 * q1 + 3 * d1 * 2;
+        if (!rb_stage) {   // pinned staging, one expert in the cards' form per worker, for each direction
+            CK(cudaHostAlloc(&rb_stage, rb_stage_bytes * W * 2, cudaHostAllocPortable));
             for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamCreateWithFlags(&rb_s[c], cudaStreamNonBlocking)); }
         }
-        auto stage_q = [&](int w, int i) { size_t o = 0; for (int k2 = 0; k2 < i; ++k2) o += qn[k2]; return reinterpret_cast<int8_t*>(rb_stage + rb_stage_bytes * w + o); };
-        auto stage_d = [&](int w, int i) { size_t o = qg * 2 + qd; for (int k2 = 0; k2 < i; ++k2) o += dn[k2] * 2; return reinterpret_cast<uint16_t*>(rb_stage + rb_stage_bytes * w + o); };
+        auto stage_q = [&](int w, int i) { return rb_stage + rb_stage_bytes * w + (size_t) i * q1; };
+        auto stage_d = [&](int w, int i) { return reinterpret_cast<uint16_t*>(rb_stage + rb_stage_bytes * w + 3 * q1) + (size_t) i * d1; };
+        std::lock_guard<std::mutex> hold(shelf_mu);
+        if (filling) for (const Sw& sw : plan) if (on_way[idx(sw.l, sw.x)] >= 0) { land(true); break; }
         std::vector<int> touched(h.n_layer, 0);
         int done = 0;
         for (size_t g0 = 0; g0 < plan.size(); g0 += W) {
             if (now_ms() - t0 > max_ms) break;
             const int n = (int) std::min<size_t>(W, plan.size() - g0);
             const double tg0 = now_ms();
+            auto copies = [&](int w, bool up) {
+                const Sw& sw = plan[g0 + w];
+                const int sl = slot_of[sw.l][sw.b], k = up ? w : W + w;
+                LayerC& L = cards[sw.c].L[sw.l];
+                CK(cudaSetDevice(sw.c));
+                DevMat* M[3] = {&L.eg, &L.eu, &L.ed};
+                for (int i = 0; i < 3; ++i) {
+                    uint8_t* wd = M[i]->w + (size_t) sl * M[i]->w_stride;
+                    __half* dd = M[i]->d + (size_t) sl * M[i]->d_stride;
+                    if (up) {
+                        CK(cudaMemcpyAsync(wd, stage_q(k, i), M[i]->w_stride, cudaMemcpyHostToDevice, rb_s[sw.c]));
+                        CK(cudaMemcpyAsync(dd, stage_d(k, i), M[i]->d_stride * 2, cudaMemcpyHostToDevice, rb_s[sw.c]));
+                    } else {
+                        CK(cudaMemcpyAsync(stage_q(k, i), wd, M[i]->w_stride, cudaMemcpyDeviceToHost, rb_s[sw.c]));
+                        CK(cudaMemcpyAsync(stage_d(k, i), dd, M[i]->d_stride * 2, cudaMemcpyDeviceToHost, rb_s[sw.c]));
+                    }
+                }
+            };
+            auto settle_copies = [&]() { for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(rb_s[c])); } };
+            for (int w = 0; w < n; ++w) if (cpu.shelf.off[idx(plan[g0 + w].l, plan[g0 + w].x)] >= 0) copies(w, false);
+            settle_copies();
             std::vector<std::thread> th;
             for (int w = 0; w < n; ++w)
                 th.emplace_back([&, w]() {
                     const Sw& sw = plan[g0 + w];
-                    const int l = sw.l;
-                    const Tensor* t3[3] = {T(l, "ffn_gate_exps.weight"), T(l, "ffn_up_exps.weight"), T(l, "ffn_down_exps.weight")};
-                    // the incoming expert's rows, from the file, in the cards' form (quants, fp16 scales; a block with a
-                    // zero scale gets zero quants, as the loader does)
+                    const int l = sw.l, P = cpu.parts;
+                    const bool held = cpu.shelf.off[idx(l, sw.x)] >= 0;
+                    const At at = where(l, sw.x);
+                    std::vector<uint8_t> own;
+                    if (!held && !mapped) {   // on the SSD
+                        own.resize(expert_file_bytes(l));
+                        PieceReader::Batch came;
+                        fetch(l, sw.x, own.data(), nullptr, came);
+                        rd->wait(came);
+                    }
+                    const Tensor* t3[3] = {cpu.tg[l], cpu.tu[l], cpu.td[l]};
+                    size_t o = 0;
                     for (int i = 0; i < 3; ++i) {
-                        const Tensor* t = t3[i];
-                        const int64_t rows = i == 2 ? h.E : h.ff, cols = t->ne[0], nb = cols / 32;
-                        const size_t rb = t->row_bytes();
-                        for (int64_t r = 0; r < rows; ++r) {
-                            const uint8_t* p = t->data + ((size_t) sw.x * rows + r) * rb;
-                            int8_t* q = stage_q(w, i) + r * cols;
-                            uint16_t* dsc = stage_d(w, i) + r * nb;
-                            for (int64_t bk = 0; bk < nb; ++bk) {
-                                uint16_t sc;
-                                std::memcpy(&sc, p + 34 * bk, 2);
-                                dsc[bk] = sc;
-                                if ((sc & 0x7fff) == 0) std::memset(q + 32 * bk, 0, 32);
-                                else std::memcpy(q + 32 * bk, p + 34 * bk + 2, 32);
-                            }
+                        const int64_t rows = i == 2 ? h.E : h.ff, rp = rows / P;
+                        for (int p = 0; p < P; ++p) {
+                            const uint8_t* from = own.empty() ? at.m[i][p] : own.data() + o + (size_t) (p * rp) * t3[i]->row_bytes();
+                            card_rows(*t3[i], from, p * rp, rp, rows, stage_q(w, i), stage_d(w, i));
                         }
+                        o += (size_t) rows * t3[i]->row_bytes();
                     }
-                    // the outgoing expert into the incoming one's record, part by part as the loader lays them
-                    const int64_t off = cpu.off[l][sw.x];
-                    const size_t rg = t3[0]->row_bytes(), rd = t3[2]->row_bytes();
-                    for (int p = 0; p < P; ++p) {
-                        uint8_t* dst = cpu.buf[p] + off;
-                        const int64_t g0r = (int64_t) sw.b * h.ff + (int64_t) p * hf, d0r = (int64_t) sw.b * h.E + (int64_t) p * hn;
-                        std::memcpy(dst, t3[0]->data + g0r * rg, (size_t) hf * rg);
-                        std::memcpy(dst + (size_t) hf * rg, t3[1]->data + g0r * rg, (size_t) hf * rg);
-                        std::memcpy(dst + 2 * (size_t) hf * rg, t3[2]->data + d0r * rd, (size_t) hn * rd);
-                    }
+                    if (held)   // its place is free now
+                        for (int i = 0; i < 3; ++i) {
+                            const int64_t rows = i == 2 ? h.E : h.ff, rp = rows / P;
+                            for (int p = 0; p < P; ++p) file_rows(*t3[i], const_cast<uint8_t*>(at.m[i][p]), p * rp, rp, rows, stage_q(W + w, i), stage_d(W + w, i));
+                        }
                 });
             for (auto& t : th) t.join();
             const double th0 = now_ms();
             rb_t_host += th0 - tg0;
             // the uploads, each card's on its own stream (the three at once)
-            for (int w = 0; w < n; ++w) {
-                const Sw& sw = plan[g0 + w];
-                const int l = sw.l, c = sw.c, sl = slot_of[l][sw.b];
-                LayerC& L = cards[c].L[l];
-                CK(cudaSetDevice(c));
-                DevMat* M[3] = {&L.eg, &L.eu, &L.ed};
-                for (int i = 0; i < 3; ++i) {
-                    CK(cudaMemcpyAsync(M[i]->w + (size_t) sl * M[i]->w_stride, stage_q(w, i), qn[i], cudaMemcpyHostToDevice, rb_s[c]));
-                    CK(cudaMemcpyAsync(M[i]->d + (size_t) sl * M[i]->d_stride, stage_d(w, i), dn[i] * 2, cudaMemcpyHostToDevice, rb_s[c]));
-                }
-            }
-            for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(rb_s[c])); }
+            for (int w = 0; w < n; ++w) copies(w, true);
+            settle_copies();
             rb_t_up += now_ms() - th0;
             for (int w = 0; w < n; ++w) {
                 const Sw& sw = plan[g0 + w];
                 const int l = sw.l, c = sw.c, sl = slot_of[l][sw.b];
-                cpu.off[l][sw.b] = cpu.off[l][sw.x];
-                cpu.off[l][sw.x] = -1;
+                cpu.shelf.swap(idx(l, sw.x), idx(l, sw.b));
                 owner[l][sw.x] = c; owner[l][sw.b] = 3;
                 slot_of[l][sw.x] = sl; slot_of[l][sw.b] = -1;
                 at_slot[c][l][sl] = sw.x;
@@ -1186,7 +1278,8 @@ struct Engine {
             const std::vector<int> place = place_table(l);
             for (int c = 0; c < C; ++c) { CK(cudaSetDevice(c)); CK(cudaMemcpy(cards[c].L[l].place, place.data(), place.size() * 4, cudaMemcpyHostToDevice)); }
         }
-        if (done && on_placement) on_placement();
+        if (done) placement_new = true;
+        placed();
         n_swaps += done;
         swap_ms += now_ms() - t0;
         if (verbose) std::fprintf(stderr, "rebalance: %d swaps (of %zu planned) in %.1f ms\n", done, plan.size(), now_ms() - t0);
@@ -1204,78 +1297,296 @@ struct Engine {
         int P = (double) count / ((double) h.n_layer * h.n_expert) > 0.40 || MV > 1 ? 2 : 1;
         if (const char* v = std::getenv("AE_CPU_PARTS")) P = std::atoi(v) == 2 ? 2 : 1;
         size_t total = 0;
-        for (int l = 0; l < h.n_layer; ++l) {
-            const size_t per = 2 * (size_t) (h.ff / P) * T(l, "ffn_gate_exps.weight")->row_bytes() + (size_t) (h.E / P) * T(l, "ffn_down_exps.weight")->row_bytes();
-            for (int e = 0; e < h.n_expert; ++e) if (owner[l][e] == 3) total += (per + 63) / 64 * 64;
-        }
+        for (int l = 0; l < h.n_layer; ++l) for (int e = 0; e < h.n_expert; ++e) if (owner[l][e] == 3) total += part_bytes(l, P);
         return {P, total * P};
     }
+    int idx(int l, int e) const { return l * h.n_expert + e; }
+    size_t part_bytes(int l, int P) const {   // an expert's bytes in one of P parts
+        const size_t per = 2 * (size_t) (h.ff / P) * T(l, "ffn_gate_exps.weight")->row_bytes() + (size_t) (h.E / P) * T(l, "ffn_down_exps.weight")->row_bytes();
+        return (per + 63) / 64 * 64;
+    }
+    size_t expert_file_bytes(int l) const { return 2 * (size_t) h.ff * cpu.tg[l]->row_bytes() + (size_t) h.E * cpu.td[l]->row_bytes(); }
+    // where an expert's rows are: m[gate, up, down][part]
+    struct At { const uint8_t* m[3][2] = {}; };
+    At where(int l, int e) const {
+        At a;
+        const int P = cpu.parts, hf = h.ff / P, hn = h.E / P;
+        const size_t rg = cpu.tg[l]->row_bytes(), rd_ = cpu.td[l]->row_bytes();
+        const int64_t o = cpu.shelf.off[idx(l, e)];
+        for (int p = 0; p < P; ++p) {
+            if (o >= 0) {
+                a.m[0][p] = cpu.shelf.buf[p] + o;
+                a.m[1][p] = a.m[0][p] + (size_t) hf * rg;
+                a.m[2][p] = a.m[1][p] + (size_t) hf * rg;
+            } else {   // in the mapped file
+                const size_t g0 = ((size_t) e * h.ff + (size_t) p * hf) * rg;
+                a.m[0][p] = cpu.tg[l]->data + g0;
+                a.m[1][p] = cpu.tu[l]->data + g0;
+                a.m[2][p] = cpu.td[l]->data + ((size_t) e * h.E + (size_t) p * hn) * rd_;
+            }
+        }
+        return a;
+    }
+    // an expert's rows asked from the files: part 0 to a, part 1 to b (b null: the whole expert, matrix by matrix, to a)
+    void fetch(int l, int e, uint8_t* a, uint8_t* b, PieceReader::Batch& came, bool soon = false) {
+        const int P = b ? 2 : 1;
+        size_t o = 0;
+        for (int i = 0; i < 3; ++i) {
+            const Tensor& t = *(i == 0 ? cpu.tg[l] : i == 1 ? cpu.tu[l] : cpu.td[l]);
+            const size_t rows = i == 2 ? h.E : h.ff, n = rows * t.row_bytes(), n0 = n / P;
+            rd->add({t.shard, m.place(t).second + (size_t) e * n, n, a + o, n0, b ? b + o : nullptr}, came, soon);
+            o += n0;
+        }
+    }
+    void fetch_to_shelf(int l, int e, PieceReader::Batch& came, bool soon = false) {
+        const int64_t o = cpu.shelf.off[idx(l, e)];
+        fetch(l, e, cpu.shelf.buf[0] + o, cpu.parts == 2 ? cpu.shelf.buf[1] + o : nullptr, came, soon);
+    }
+    // rows r0 .. r0 + n of a matrix of `rows`, from the file's form (src: row r0) to the cards' form (quants, fp16 scales;
+    // a block with a zero scale gets zero quants, as the loader does) and back
+    static void card_rows(const Tensor& t, const uint8_t* src, int64_t r0, int64_t n, int64_t rows, uint8_t* q, uint16_t* d) {
+        const size_t rb = t.row_bytes();
+        if (t.type == T_Q8_0) {
+            const int64_t nb = t.ne[0] / 32;
+            for (int64_t r = 0; r < n; ++r)
+                for (int64_t b = 0; b < nb; ++b) {
+                    const uint8_t* p = src + (size_t) r * rb + 34 * b;
+                    const size_t i = (size_t) (r0 + r) * nb + b;
+                    std::memcpy(&d[i], p, 2);
+                    if ((d[i] & 0x7fff) == 0) std::memset(q + 32 * i, 0, 32);
+                    else std::memcpy(q + 32 * i, p + 2, 32);
+                }
+        } else {   // Q6_K
+            const int64_t nb = t.ne[0] / 256;
+            const size_t all = (size_t) rows * nb;
+            for (int64_t r = 0; r < n; ++r)
+                for (int64_t b = 0; b < nb; ++b) {
+                    const uint8_t* p = src + (size_t) r * rb + 210 * b;
+                    const size_t i = (size_t) (r0 + r) * nb + b;
+                    std::memcpy(q + 128 * i, p, 128);
+                    std::memcpy(q + 128 * all + 64 * i, p + 128, 64);
+                    std::memcpy(q + 192 * all + 16 * i, p + 192, 16);
+                    std::memcpy(&d[i], p + 208, 2);
+                }
+        }
+    }
+    static void file_rows(const Tensor& t, uint8_t* dst, int64_t r0, int64_t n, int64_t rows, const uint8_t* q, const uint16_t* d) {
+        const size_t rb = t.row_bytes();
+        const int64_t nb = t.ne[0] / (t.type == T_Q8_0 ? 32 : 256);
+        const size_t all = (size_t) rows * nb;
+        for (int64_t r = 0; r < n; ++r)
+            for (int64_t b = 0; b < nb; ++b) {
+                const size_t i = (size_t) (r0 + r) * nb + b;
+                uint8_t* p = dst + (size_t) r * rb + (t.type == T_Q8_0 ? 34 : 210) * b;
+                if (t.type == T_Q8_0) {
+                    std::memcpy(p, &d[i], 2);
+                    std::memcpy(p + 2, q + 32 * i, 32);
+                } else {
+                    std::memcpy(p, q + 128 * i, 128);
+                    std::memcpy(p + 128, q + 128 * all + 64 * i, 64);
+                    std::memcpy(p + 192, q + 192 * all + 16 * i, 16);
+                    std::memcpy(p + 208, &d[i], 2);
+                }
+            }
+    }
+
+    // --load-mode: where the experts beside the cards go, decided when the cards have theirs.  need: all of them; tables:
+    // the embedding tables, which are read every token
+    void choose_load_mode(size_t need, size_t tables) {
+        const size_t total = mem_info("MemTotal:"), avail = mem_info("MemAvailable:"), G = (size_t) 1 << 30;
+        // what stays for other programs: a tenth of the RAM, 4 to 16 GiB
+        ram_reserve = std::min(std::max(total / 10, 4 * G), 16 * G);
+        if (const char* v = std::getenv("AE_RAM_RESERVE_GIB")) ram_reserve = (size_t) std::max(0, std::atoi(v)) * G;
+        const size_t room = avail > ram_reserve ? avail - ram_reserve : 0;
+        ram_limit = ram_budget > 0 ? std::min((size_t) (ram_budget * (double) G), avail) : room;
+        const bool fits = need + tables <= ram_limit;
+        char why[256];
+        std::snprintf(why, sizeof why, "the experts beside the cards take %.1f GiB, the embedding tables %.1f; %.1f GiB of RAM is free, %.1f of it stays for other programs%s", gib((double) need),
+                      gib((double) tables), gib((double) avail), gib((double) ram_reserve), ram_budget > 0 ? (", the budget is " + std::to_string((int) ram_budget) + " GiB").c_str() : "");
+        std::string is = load_mode;
+        if (load_mode == "auto") is = fits ? "mlock" : "dio";
+        const bool all = is == "none" || is == "mlock" || (is == "dio" && fits);
+        if ((is == "none" || is == "mlock") && need + tables > avail) {
+            std::fprintf(stderr, "--load-mode %s holds the whole model in memory, and it does not fit: %s.  --load-mode auto (or dio) keeps what does not fit on the SSD\n", is.c_str(), why);
+            std::exit(1);
+        }
+        mapped = is == "mmap" || is == "mmap+mlock";
+        ram_moves = load_mode == "auto" || is == "dio";
+        cpu_pinned = is == "mlock" || is == "mmap+mlock" || is == "dio";
+        load_desc = mapped ? "in the mapped files, kept in RAM by the page cache" : all ? "in RAM" : "in RAM as far as they fit, the rest on the SSD";
+        std::fprintf(stderr, "load mode %s%s: the experts beside the cards %s (%s)\n", load_mode.c_str(), load_mode == "auto" ? (" (" + is + ")").c_str() : "", load_desc.c_str(), why);
+        if (all) ram_limit = std::max(ram_limit, need + tables);
+        ram_tables = tables;
+    }
+    size_t ram_tables = 0;
 
     void load_cpu_experts() {
         cpu.tg.resize(h.n_layer); cpu.tu.resize(h.n_layer); cpu.td.resize(h.n_layer);
-        cpu.off.assign(h.n_layer, std::vector<int64_t>(h.n_expert, -1));
-        size_t total = 0;
-        int count = 0;
+        std::vector<int> list;
         for (int l = 0; l < h.n_layer; ++l) {
             cpu.tg[l] = T(l, "ffn_gate_exps.weight"); cpu.tu[l] = T(l, "ffn_up_exps.weight"); cpu.td[l] = T(l, "ffn_down_exps.weight");
-            for (int e = 0; e < h.n_expert; ++e) if (owner[l][e] == 3) ++count;
+            for (int e = 0; e < h.n_expert; ++e) if (owner[l][e] == 3) list.push_back(idx(l, e));
         }
-        cpu.count = count;
+        cpu.count = (int) list.size();
         // AE_SKIP_CPU=1: timing only, the CPU's experts are left out (the output is wrong)
-        if (count == 0 || std::getenv("AE_SKIP_CPU")) return;
-        cpu.parts = cpu_layout().first;
-        const int P = cpu.parts;
-        for (int l = 0; l < h.n_layer; ++l) {
-            const size_t per = 2 * (size_t) (h.ff / P) * cpu.tg[l]->row_bytes() + (size_t) (h.E / P) * cpu.td[l]->row_bytes();
-            for (int e = 0; e < h.n_expert; ++e)
-                if (owner[l][e] == 3) { cpu.off[l][e] = (int64_t) total; total += (per + 63) / 64 * 64; }
-        }
-        cpu.bytes = total;
-        // address space for every expert (the KV's growth hands the CPU more), the part in use first touched on the
-        // socket that reads it (socket 1 for a single pool or the second half, socket 0 for the first), the two at once
-        size_t cap = 0;
-        for (int l = 0; l < h.n_layer; ++l) {
-            const size_t per = 2 * (size_t) (h.ff / P) * cpu.tg[l]->row_bytes() + (size_t) (h.E / P) * cpu.td[l]->row_bytes();
-            cap += (size_t) h.n_expert * ((per + 63) / 64 * 64);
-        }
-        cpu.cap = (cap + 4095) / 4096 * 4096;
-        {
-            std::vector<std::thread> th;
-            for (int p = 0; p < P; ++p)
-                th.emplace_back([&, p]() {
-                    pin_core(P == 1 || p == 1 ? 31 : 1);
-                    void* b = mmap(nullptr, cpu.cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-                    if (b == MAP_FAILED) { std::fprintf(stderr, "no address space for the CPU's experts\n"); std::exit(1); }
-                    uint8_t* u = (uint8_t*) b;
-                    const size_t sz = (total + 4095) / 4096 * 4096;
-                    for (size_t o = 0; o < sz; o += 4096) u[o] = 0;
-                    cpu.buf[p] = u;
-                });
-            for (auto& t : th) t.join();
-        }
-        // then every expert's parts copied together, so each expert is read from the file once and its pages let go
-        for (int l = 0; l < h.n_layer; ++l)
-            for (int e = 0; e < h.n_expert; ++e) {
-                if (cpu.off[l][e] < 0) continue;
-                const size_t rg = cpu.tg[l]->row_bytes(), rd = cpu.td[l]->row_bytes();
-                const int hf = h.ff / P, hn = h.E / P;
-                for (int p = 0; p < P; ++p) {
-                    uint8_t* dst = cpu.buf[p] + cpu.off[l][e];
-                    const int64_t g0 = (int64_t) e * h.ff + (int64_t) p * hf, d0 = (int64_t) e * h.E + (int64_t) p * hn;
-                    std::memcpy(dst, cpu.tg[l]->data + g0 * rg, (size_t) hf * rg);
-                    std::memcpy(dst + (size_t) hf * rg, cpu.tu[l]->data + g0 * rg, (size_t) hf * rg);
-                    std::memcpy(dst + 2 * (size_t) hf * rg, cpu.td[l]->data + d0 * rd, (size_t) hn * rd);
+        if (list.empty() || std::getenv("AE_SKIP_CPU")) return;
+        const int P = cpu.parts = cpu_layout().first;
+        Shelf& S = cpu.shelf;
+        S.parts = P;
+        std::vector<size_t> size(h.n_layer);
+        for (int l = 0; l < h.n_layer; ++l) size[l] = part_bytes(l, P);
+        S.init(h.n_layer, h.n_expert, size);
+        if (const char* v = std::getenv("AE_SHELF_HALF_LIFE")) S.half_life = std::atof(v);
+        if (mapped) seen.assign((size_t) h.n_layer * h.n_expert, 0);
+        else {
+            // the experts the profile saw most first; address space for every expert (the KV's growth hands the CPU more), each
+            // part on the socket that reads it (socket 1 for a single pool or the second half, socket 0 for the first)
+            double sum = 0;
+            for (auto& v : counts) for (auto x : v) sum += x;
+            const double tokens = sum / ((double) h.n_layer * h.k);
+            std::stable_sort(list.begin(), list.end(), [&](int a, int b) { return counts[a / h.n_expert][a % h.n_expert] > counts[b / h.n_expert][b % h.n_expert]; });
+            // what the profile says an expert's use of late would be
+            for (int i : list) S.heat[i] = tokens > 0 ? (float) (counts[i / h.n_expert][i % h.n_expert] / tokens * S.half_life / 0.693) : 0.f;
+            const size_t room = ram_limit > ram_tables ? ram_limit - ram_tables : 0;
+            const size_t n = S.fill(list, room);
+            if (const char* v = std::getenv("AE_PICK_LOG"))   // (development: tests/shelf_sim.cpp)
+                if ((S.log = std::fopen(v, "wb"))) {
+                    const uint32_t head[4] = {(uint32_t) h.n_expert, (uint32_t) list.size(), 0, 0};
+                    std::fwrite(head, 4, 4, S.log);
+                    for (int i : list) { const uint32_t u = (uint32_t) i; std::fwrite(&u, 4, 1, S.log); std::fwrite(&S.heat[i], 4, 1, S.log); }
                 }
-                m.release_bytes(*cpu.tg[l], (size_t) e * h.ff * rg, (size_t) h.ff * rg, lean);
-                m.release_bytes(*cpu.tu[l], (size_t) e * h.ff * rg, (size_t) h.ff * rg, lean);
-                m.release_bytes(*cpu.td[l], (size_t) e * h.E * rd, (size_t) h.E * rd, lean);
+            for (int p = 0; p < P; ++p)
+                if (!(S.buf[p] = socket_memory(S.space(), P == 1 || p == 1 ? 1 : 0))) { std::fprintf(stderr, "no address space for the CPU's experts\n"); std::exit(1); }
+            if (n < list.size())
+                std::fprintf(stderr, "%zu of the %zu experts beside the cards are held in RAM (%.1f GiB), the least used %zu are read from the SSD when they are picked\n", n, list.size(),
+                             gib((double) S.held()), list.size() - n);
+            if (std::getenv("AE_LOAD_ALL")) {   // all of them now, in the files' order
+                PieceReader::Batch came;
+                for (int i = 0; i < h.n_layer * h.n_expert; ++i) if (S.off[i] >= 0) fetch_to_shelf(i / h.n_expert, i % h.n_expert, came);
+                rd->wait(came);
+            } else {   // the most used first, once the cards are loaded, while the engine answers already (fill)
+                S.expect(list);
+                on_way.assign((size_t) h.n_layer * h.n_expert, -1);
             }
-        const int threads = std::getenv("AE_CPU_THREADS") ? std::atoi(std::getenv("AE_CPU_THREADS")) : 10;
-        const std::vector<int> c0 = pool_cores(0, threads), c1 = pool_cores(1, threads);
-        if (P == 1) pool[0] = std::make_unique<SockPool>(c1);
-        else { pool[0] = std::make_unique<SockPool>(c0); pool[1] = std::make_unique<SockPool>(c1); }
+            S.spare(24);   // for those that leave the cards
+        }
+        const int threads = std::getenv("AE_CPU_THREADS") ? std::atoi(std::getenv("AE_CPU_THREADS")) : 15;
+        crew = std::make_unique<Crew>(P == 1 ? std::vector<int>() : pool_cores(0, threads), pool_cores(1, threads));
+        cb_own.resize(crew->most());
         cpu_active = true;
+        watch_at = now_ms() + 10000;
         cpu_thread = std::thread([this]() { cpu_member(); });
+    }
+    // The experts that go to RAM are read while the engine answers: some at a time, the most used first; one that a token
+    // picks before it is there goes before all others.  From the thread that has the shelf.
+    struct Flight { int i = -1; PieceReader::Batch came; };
+    static constexpr int FLIGHTS = 24;           // about 0.2 s of a SATA SSD
+    std::deque<Flight> flights;
+    std::vector<int> on_way;                     // an expert's flight, else -1
+    std::atomic<bool> filling{false};
+    double fill_t0 = 0, fill_rate_t = 0, fill_rest = 0, fill_best = 0;
+    long long fill_n = 0;
+    void land(bool all) {   // those that have come (all: wait for every one)
+        for (Flight& f : flights) {
+            if (f.i < 0) continue;
+            if (all) rd->wait(f.came);
+            else if (!PieceReader::there(f.came)) continue;
+            if (cpu.shelf.awaited(f.i)) cpu.shelf.came(f.i);
+            on_way[f.i] = -1;
+            f.i = -1;
+        }
+    }
+    // picked before it is there: true when it was on its way already (`came` waits for it too)
+    bool awaited(int i, PieceReader::Batch& came) {
+        Shelf& S = cpu.shelf;
+        if (!S.awaited(i)) return false;
+        S.came(i);
+        if (on_way[i] >= 0) { PieceReader::Batch& b = flights[on_way[i]].came; rd->hurry(b); came.also.push_back(&b); }
+        else fetch_to_shelf(i / h.n_expert, i % h.n_expert, came, true);
+        return true;
+    }
+    void fill() {
+        if (!filling) return;
+        std::unique_lock<std::mutex> g(shelf_mu, std::try_to_lock);
+        if (!g) return;
+        Shelf& S = cpu.shelf;
+        const double t = now_ms();
+        if (flights.empty()) { flights.resize(FLIGHTS); fill_rate_t = t; fill_n = rd->bytes; }
+        land(false);
+        if (rd->failed()) { std::fprintf(stderr, "the model's files cannot be read any more\n"); std::exit(1); }
+        // a drive that tires (pace.h) is left alone for a while
+        if (t < fill_rest) { fill_n = rd->bytes; fill_rate_t = t; }
+        else if (t - fill_rate_t > 5000) {   // (everything that was read: what the tokens pick goes first)
+            const double mbs = (double) (rd->bytes - fill_n) / 1e3 / (t - fill_rate_t);
+            fill_best = std::max(fill_best, mbs);
+            if (fill_best > 240 && mbs < 40) {
+                fill_rest = t + 75000;
+                std::fprintf(stderr, "the drive has fallen to %.0f MB/s (it gave %.0f): what no token has picked waits for 75 s\n", mbs, fill_best);
+            }
+            fill_n = rd->bytes; fill_rate_t = t;
+        }
+        bool any = false;
+        for (int k = 0; k < FLIGHTS; ++k) {
+            Flight& f = flights[k];
+            while (f.i < 0 && !S.to_come.empty() && t >= fill_rest) {
+                const int i = S.to_come.front();
+                S.to_come.pop_front();
+                if (!S.awaited(i)) continue;
+                f.i = i;
+                on_way[i] = k;
+                const int64_t o = S.place_of(i);
+                fetch(i / h.n_expert, i % h.n_expert, S.buf[0] + o, cpu.parts == 2 ? S.buf[1] + o : nullptr, f.came);
+            }
+            any = any || f.i >= 0;
+        }
+        if (any || !S.to_come.empty()) return;
+        filling = false;
+        std::fprintf(stderr, "the RAM is filled: %.1f GiB of experts, %.0f s after the start\n", gib((double) S.held()), (now_ms() - fill_t0) / 1000);
+    }
+
+    // the experts beside the cards locked in RAM (false: the system did not allow it)
+    bool lock_experts() {
+        std::lock_guard<std::mutex> hold(shelf_mu);
+        bool good = true;
+        if (mapped) {
+            for (int l = 0; l < h.n_layer; ++l)
+                for (int e = 0; e < h.n_expert; ++e)
+                    if (owner[l][e] == 3)
+                        for (const Tensor* t : {cpu.tg[l], cpu.tu[l], cpu.td[l]}) {
+                            const size_t n = t->nbytes / h.n_expert, a = (size_t) (t->data + e * n) / 4096 * 4096, b = (size_t) (t->data + (e + 1) * n);
+                            good = good && mlock((void*) a, b - a) == 0;
+                        }
+            return good;
+        }
+        for (int p = 0; p < cpu.parts; ++p)
+            for (auto [a, n] : cpu.shelf.ranges()) good = good && lock_pages(cpu.shelf.buf[p] + a / 4096 * 4096, n + a % 4096);
+        cpu.shelf.lock = good;
+        return good;
+    }
+    // now and then: memory other programs need is given back (the least used experts go, and are read again when they are
+    // picked), and taken again once it is free.  From the CPU member's thread.
+    void ram_watch() {
+        fill();
+        if (!ram_moves || mapped) return;
+        const double t = now_ms();
+        if (t < watch_at) return;
+        std::unique_lock<std::mutex> g(shelf_mu, std::try_to_lock);
+        if (!g) return;
+        watch_at = t + 2000;
+        size_t avail = mem_info("MemAvailable:");
+        size_t n = 0;
+        if (filling) {   // what is still to come counts as taken
+            const size_t left = cpu.shelf.left;
+            if (avail < left + ram_reserve / 2 && (n = cpu.shelf.call_off(left + ram_reserve - avail)))
+                std::fprintf(stderr, "other programs need RAM (%.1f GiB is free): %.1f GiB of experts stay on the SSD\n", gib((double) avail), gib((double) n));
+            if (avail >= ram_reserve / 2) return;
+        }
+        if (avail < ram_reserve / 2) {
+            n = cpu.shelf.give_back(ram_reserve - avail);
+            if (n) std::fprintf(stderr, "other programs need RAM (%.1f GiB is free): %.1f GiB of experts given back, %.1f GiB still held\n", gib((double) avail), gib((double) n), gib((double) cpu.shelf.held()));
+        } else if (avail > ram_reserve + ram_reserve / 2) {
+            n = cpu.shelf.take_back(std::min(avail - ram_reserve - ram_reserve / 4, (size_t) 1 << 30));   // a little at a time
+        }
     }
 
     // ---- the KV grows with the sequence -------------------------------------------------------------------------
@@ -1358,58 +1669,23 @@ struct Engine {
     void cpu_append(const std::vector<std::vector<int>>& was) {
         if (std::getenv("AE_SKIP_CPU")) return;
         if (!cpu_active) { load_cpu_experts(); return; }
-        const int P = cpu.parts;
-        const size_t b0 = cpu.bytes;
-        std::vector<std::pair<int, int>> add;
-        size_t total = cpu.bytes;
-        for (int l = 0; l < h.n_layer; ++l) {
-            const size_t per = 2 * (size_t) (h.ff / P) * cpu.tg[l]->row_bytes() + (size_t) (h.E / P) * cpu.td[l]->row_bytes();
-            for (int e = 0; e < h.n_expert; ++e)
-                if (owner[l][e] == 3 && was[l][e] != 3) {
-                    cpu.off[l][e] = (int64_t) total;
-                    total += (per + 63) / 64 * 64;
-                    add.push_back({l, e});
-                }
-        }
-        if (total > cpu.cap) { std::fprintf(stderr, "the CPU's experts outgrew their address space\n"); std::exit(1); }
-        // the new part's pages first touched and filled on the part's socket, a few threads each
-        {
-            const int NT = 4;
-            std::vector<std::thread> th;
-            for (int p = 0; p < P; ++p)
-                for (int t = 0; t < NT; ++t)
-                    th.emplace_back([&, p, t]() {
-                        const std::vector<int> cores = pool_cores(P == 1 || p == 1 ? 1 : 0, NT);
-                        pin_core(cores[t % cores.size()]);
-                        for (size_t i = t; i < add.size(); i += NT) {
-                            const int l = add[i].first, e = add[i].second;
-                            const size_t rg = cpu.tg[l]->row_bytes(), rd = cpu.td[l]->row_bytes();
-                            const int hf = h.ff / P, hn = h.E / P;
-                            uint8_t* dst = cpu.buf[p] + cpu.off[l][e];
-                            const int64_t g0 = (int64_t) e * h.ff + (int64_t) p * hf, d0 = (int64_t) e * h.E + (int64_t) p * hn;
-                            std::memcpy(dst, cpu.tg[l]->data + g0 * rg, (size_t) hf * rg);
-                            std::memcpy(dst + (size_t) hf * rg, cpu.tu[l]->data + g0 * rg, (size_t) hf * rg);
-                            std::memcpy(dst + 2 * (size_t) hf * rg, cpu.td[l]->data + d0 * rd, (size_t) hn * rd);
-                        }
-                    });
-            for (auto& t : th) t.join();
-        }
-        for (auto [l, e] : add) {
-            const size_t rg = cpu.tg[l]->row_bytes(), rd = cpu.td[l]->row_bytes();
-            m.release_bytes(*cpu.tg[l], (size_t) e * h.ff * rg, (size_t) h.ff * rg, lean);
-            m.release_bytes(*cpu.tu[l], (size_t) e * h.ff * rg, (size_t) h.ff * rg, lean);
-            m.release_bytes(*cpu.td[l], (size_t) e * h.E * rd, (size_t) h.E * rd, lean);
-        }
-        cpu.bytes = total;
-        cpu.count += (int) add.size();
-        if (cpu_pinned) {
-            const size_t a = b0 / 4096 * 4096, b = (total + 4095) / 4096 * 4096;
-            for (int p = 0; p < P; ++p)
-                if (b > a && mlock(cpu.buf[p] + a, b - a) != 0) {
-                    cpu_pinned = false;
-                    std::fprintf(stderr, "note: the CPU's new experts are not locked in RAM\n");
-                }
-        }
+        std::lock_guard<std::mutex> hold(shelf_mu);
+        Shelf& S = cpu.shelf;
+        PieceReader::Batch came;
+        S.begin();
+        const size_t room = ram_limit > ram_tables ? ram_limit - ram_tables : 0;
+        for (int l = 0; l < h.n_layer; ++l)
+            for (int e = 0; e < h.n_expert; ++e) {
+                if (owner[l][e] != 3 || was[l][e] == 3) continue;
+                ++cpu.count;
+                if (mapped) continue;
+                const int i = idx(l, e);
+                // a new place while the budget lasts (all experts in RAM: always), else the place of one that is used less
+                if (S.held() + S.size_of(l) * cpu.parts <= room || (load_mode != "dio" && load_desc == "in RAM")) S.add(i);
+                else S.take(i);
+                if (S.off[i] >= 0) fetch_to_shelf(l, e, came);
+            }
+        if (rd) rd->wait(came);
         std::atomic_thread_fence(std::memory_order_seq_cst);
     }
     // card c after an eviction: the experts it keeps moved down in its allocation in the same order (layer by layer:
@@ -1476,6 +1752,7 @@ struct Engine {
     void grow_kv(int need) {
         if (!can_grow || need > ctx_max) { std::fprintf(stderr, "context full (%d)\n", need > ctx_max ? ctx_max : kv_ctx); std::exit(1); }
         const double t0 = now_ms();
+        hold_still();
         int nc = kv_ctx;
         while (nc < need) nc = (int) std::min<long long>((long long) nc * 2, ctx_max);
         flush();
@@ -1584,7 +1861,8 @@ struct Engine {
         kv_apply(ctx_new, pn);
         capture_all();
         if (lp_hit) lp_ok = false;
-        if (on_placement) on_placement();
+        placement_new = true;
+        placed();
         ++n_grows;
         grow_ms += now_ms() - t0;
         int on_cards = 0;
@@ -1595,11 +1873,83 @@ struct Engine {
                      now_ms() - t4, evicted, on_cards, lp_hit ? "; the layer-split prefill is off (its card's experts moved)" : "");
     }
 
+    // the picked experts of layer l (each once; n: how many tokens picked it): those that are in RAM first in `ord`, `here`
+    // of them; the others are on their way from the SSD (wait for `came`), each to a place of its own.  at[g]: expert g's rows
+    struct Need { std::vector<int> ord; std::vector<At> at; int here = 0; PieceReader::Batch came; };
+    void need(int l, const std::vector<int>& ex, const std::vector<int>& n, int tokens, Need& N) {
+        const int G = (int) ex.size();
+        N.ord.clear();
+        N.at.assign(G, At{});
+        Shelf& S = cpu.shelf;
+        if (l == 0) S.tick(tokens);
+        if (mapped) {
+            for (int g = 0; g < G; ++g) {
+                N.at[g] = where(l, ex[g]);
+                N.ord.push_back(g);
+                if (!seen[idx(l, ex[g])]) map_ahead(l, ex[g]);
+            }
+            N.here = G;
+            return;
+        }
+        S.begin();
+        for (int g = 0; g < G; ++g) S.touch(idx(l, ex[g]), (float) n[g]);
+        for (int g = 0; g < G; ++g) if (S.off[idx(l, ex[g])] >= 0) N.ord.push_back(g);
+        N.here = (int) N.ord.size();
+        for (int g = 0; g < G && N.here < G; ++g) {
+            const int i = idx(l, ex[g]);
+            if (S.off[i] >= 0) continue;
+            if (awaited(i, N.came)) { N.ord.push_back(g); continue; }
+            if (S.take(i) < 0) { std::fprintf(stderr, "no place in RAM for an expert\n"); std::exit(1); }   // a layer's worth of places is always there
+            fetch_to_shelf(l, ex[g], N.came, true);
+            N.ord.push_back(g);
+        }
+        ssd_reads += G - N.here;
+        for (int g = 0; g < G; ++g) N.at[g] = where(l, ex[g]);
+    }
+    // the same for a chunk of a long prompt (stream.cuh), by expert: at[x], and late[x] with came[x] for one on its way
+    void need_each(int l, const std::vector<int>& ex, const std::vector<int>& n, int tokens, std::vector<At>& at,
+                   std::vector<std::unique_ptr<PieceReader::Batch>>& came, std::vector<char>& late) {
+        std::fill(late.begin(), late.end(), 0);
+        Shelf& S = cpu.shelf;
+        if (l == 0) S.tick(tokens);
+        if (mapped) {
+            for (int x : ex) {
+                at[x] = where(l, x);
+                if (!seen[idx(l, x)]) map_ahead(l, x);
+            }
+            return;
+        }
+        S.begin();
+        for (size_t g = 0; g < ex.size(); ++g) S.touch(idx(l, ex[g]), (float) n[g]);
+        for (int x : ex) {
+            const int i = idx(l, x);
+            if (S.off[i] >= 0) continue;
+            if (awaited(i, *came[x])) { late[x] = 1; ++ssd_reads; continue; }
+            if (S.take(i) < 0) { std::fprintf(stderr, "no place in RAM for an expert\n"); std::exit(1); }   // a layer's worth of places is always there
+            late[x] = 1;
+            fetch_to_shelf(l, x, *came[x], true);
+            ++ssd_reads;
+        }
+        for (int x : ex) at[x] = where(l, x);
+    }
+    // the mapped mode: an expert's pages asked for in one go, the first time, instead of fault by fault
+    void map_ahead(int l, int x) {
+        seen[idx(l, x)] = 1;
+        for (const Tensor* t : {cpu.tg[l], cpu.tu[l], cpu.td[l]}) {
+            const size_t b = t->nbytes / h.n_expert, a = (size_t) (t->data + x * b) / 4096 * 4096;
+            madvise((void*) a, (size_t) (t->data + (x + 1) * b) - a, MADV_WILLNEED);
+        }
+    }
+    void arrive(Need& N) {
+        const double t = now_ms();
+        rd->wait(N.came);
+        ssd_ms += now_ms() - t;
+        if (rd->failed()) { std::fprintf(stderr, "the model's files cannot be read any more\n"); std::exit(1); }
+    }
+
     // the CPU as a 4th member of every FFN all-reduce: card 0 hands it the FFN input and the routing
     void cpu_member() {
         pin_core(16);
-        const int E = h.E, ff = h.ff, P = cpu.parts, hf = ff / P, hn = E / P;
-        std::vector<float> x(E), hbuf((size_t) h.k * ff), yd((size_t) h.k * E), y(E);
         int last = fin->seq, last_b = finb->seq;
         long spins = 0;
         while (!cpu_stop.load(std::memory_order_relaxed)) {
@@ -1612,7 +1962,7 @@ struct Engine {
             }
             if (fin->seq == last) {
                 // between requests (not between layers) back off, so an idle engine does not hold a core at 100%
-                if (++spins > 2000000) std::this_thread::sleep_for(std::chrono::microseconds(50));
+                if (++spins > 2000000) { ram_watch(); std::this_thread::sleep_for(std::chrono::microseconds(50)); }
                 else _mm_pause();
                 continue;
             }
@@ -1621,172 +1971,184 @@ struct Engine {
             last = fin->seq;
             std::atomic_thread_fence(std::memory_order_acquire);
             const int l = fin->layer, e = fin->epoch;
-            for (int i = 0; i < E; ++i) x[i] = fin->x[i];
-            std::vector<int> ex;
-            std::vector<float> wv;
-            for (int j = 0; j < h.k; ++j) {
-                const int id = fin->ids[j];
-                if (id >= 0 && id < h.n_expert && cpu.off[l][id] >= 0) { ex.push_back(id); wv.push_back(fin->w[j]); }
-            }
-            const int cnt = (int) ex.size();
-            if (cnt > 0) {
-                const Tensor *tg = cpu.tg[l], *td = cpu.td[l];
-                const size_t rg = tg->row_bytes(), rd = td->row_bytes();
-                auto gu = [&](int p) {
-                    return [&, p](int t) {
-                        const int TT = pool[p]->n;
-                        const int64_t tot = (int64_t) cnt * hf;
-                        for (int64_t i = tot * t / TT; i < tot * (t + 1) / TT; ++i) {
-                            const int64_t j = i / hf, rr = i % hf;
-                            const uint8_t* b = cpu.buf[p] + cpu.off[l][ex[j]];
-                            const float g = dot_row(tg->type, b + rr * rg, x.data(), E);
-                            const float u = dot_row(tg->type, b + (size_t) hf * rg + rr * rg, x.data(), E);
-                            hbuf[(size_t) j * ff + (size_t) p * hf + rr] = g / (1.f + std::exp(-g)) * u;
-                        }
-                    };
-                };
-                auto dn = [&](int p) {
-                    return [&, p](int t) {
-                        const int TT = pool[p]->n;
-                        const int64_t tot = (int64_t) cnt * hn;
-                        for (int64_t i = tot * t / TT; i < tot * (t + 1) / TT; ++i) {
-                            const int64_t j = i / hn, rr = i % hn;
-                            const uint8_t* b = cpu.buf[p] + cpu.off[l][ex[j]] + 2 * (size_t) hf * rg;
-                            yd[(size_t) j * E + (size_t) p * hn + rr] = dot_row(td->type, b + rr * rd, hbuf.data() + (size_t) j * ff, ff);
-                        }
-                    };
-                };
-                const double ta = now_ms();
-                for (int p = 0; p < P; ++p) pool[p]->start(gu(p));
-                for (int p = 0; p < P; ++p) pool[p]->wait();
-                const double tb = now_ms();
-                for (int p = 0; p < P; ++p) pool[p]->start(dn(p));
-                for (int p = 0; p < P; ++p) pool[p]->wait();
-                const double tcc = now_ms();
-                cpu_ph[0] += ta - tc0; cpu_ph[1] += tb - ta; cpu_ph[2] += tcc - tb;
-                for (int i = 0; i < E; ++i) { float v = 0.f; for (int j = 0; j < cnt; ++j) v += wv[j] * yd[(size_t) j * E + i]; y[i] = v; }
-            } else {
-                std::fill(y.begin(), y.end(), 0.f);
-            }
-            std::memcpy(sh->slot[C][e & 1], y.data(), (size_t) E * 4);
+            cb_x.resize((size_t) MB * h.E);
+            std::memcpy(cb_x.data(), (const void*) fin->x, (size_t) h.E * 4);
+            const long long cnt = cpu_rows(l, 1, (const int*) fin->ids, (const float*) fin->w, nullptr);
+            std::memcpy(sh->slot[C][e & 1], cb_out.data(), (size_t) h.E * 4);
             std::atomic_thread_fence(std::memory_order_release);
+            if (l == 0) ram_watch();   // before the flag: nobody else has the shelf now
             sh->flag[C] = e;
             cpu_ms += now_ms() - tc0;
             ++cpu_calls;
             cpu_experts_done += cnt;
         }
     }
-    double cpu_ms = 0, cpu_ph[3] = {0, 0, 0};   // the token path's time: input, gate/up, down (the rest: the sum and the hand-over)
+    double cpu_ms = 0, cpu_ph[5] = {};   // the token path's time; of all: what is before, gate/up, the inner values, down, the sums
     long long cpu_calls = 0, cpu_experts_done = 0;
     bool lean = false;
 
     // the CPU's part of a batch's FFN: its picked experts, each read once for all the tokens that picked it; the
     // tokens' weighted sums into its slot of the batch exchange
     std::vector<float> cb_x, cb_h, cb_y, cb_out;
+    Need cb_need;
+    Act16 cb_xq, cb_hq;              // the experts' inputs and inner values as integers (cpu_dot.h)
+    // A thread reads them from a copy of its own, made at its first piece: 17 threads on one copy took 8% longer
+    struct Own { Act16 v; long round = -1; };
+    std::vector<Own> cb_own;
+    const Act16& own_copy(int thread, const Act16& a, int n) {
+        if (n > 80) return a;   // (many tokens at once: more to copy than it saves)
+        Own& o = cb_own[thread];
+        if (o.round != crew->round()) { o.v.copy(a, n); o.round = crew->round(); }
+        return o.v;
+    }
+    // runs of rows of the experts N.ord[a .. z - 1], n[g] tokens each, `rows` rows a half: pieces of about the same work,
+    // some for every thread, none so short that reading it is slow
+    struct RowRun { int g, r0, r1; };
+    std::vector<RowRun> cb_runs;
+    void cut_rows(const Need& N, int a, int z, const std::vector<int>& n, int rows) {
+        double all = 0;
+        for (int k = a; k < z; ++k) all += (double) rows * (3 + n[N.ord[k]]);   // reading a row costs about as much as three products
+        const double piece = std::max(all / (4.0 * (cpu.parts == 2 ? std::min(crew->threads(0), crew->threads(1)) : crew->threads(1))), 32.0 * 4);
+        cb_runs.clear();
+        for (int k = a; k < z; ++k) {
+            const int g = N.ord[k], step = std::clamp((int) (piece / (3 + n[g])) / 16 * 16, 32, 128);
+            for (int r0 = 0; r0 < rows; r0 += step) cb_runs.push_back({g, r0, std::min(rows, r0 + step)});
+        }
+    }
     void cpu_batch() {
         const double tc0 = now_ms();
-        const int l = finb->layer, e = finb->epoch, nb = finb->nb, K = h.k, E = h.E, ff = h.ff, P = cpu.parts, hf = ff / P, hn = E / P;
-        cb_x.resize((size_t) MB * E); cb_h.resize((size_t) MB * K * ff); cb_y.resize((size_t) MB * K * E); cb_out.resize((size_t) MB * E);
-        std::memcpy(cb_x.data(), (const void*) finb->x, (size_t) nb * E * 4);
+        const int l = finb->layer, e = finb->epoch, nb = finb->nb;
+        cb_x.resize((size_t) std::max(nb, MB) * h.E);
+        std::memcpy(cb_x.data(), (const void*) finb->x, (size_t) nb * h.E * 4);
+        const long long n_items = cpu_rows(l, nb, (const int*) finb->ids, (const float*) finb->w, nullptr);
+        float* dst = ab->data + ((size_t) C * 2 + (e & 1)) * slot_n;
+        std::memcpy(dst, cb_out.data(), (size_t) nb * h.E * 4);
+        std::atomic_thread_fence(std::memory_order_release);
+        if (l == 0) ram_watch();   // before the flag: nobody else has the shelf now
+        ab->flag[C] = e;
+        cpu_b_ms += now_ms() - tc0;
+        ++cpu_b_calls;
+        cpu_b_experts += n_items;
+    }
+    // the CPU's experts of layer l for nb rows cb_x: ids and w have K picks a row, those of experts beside the cards (id < 0:
+    // no pick) are computed, each row's weighted sum goes to cb_out.  given: where the experts' rows are, when the caller
+    // has asked for them already (by expert)
+    long long cpu_rows(int l, int nb, const int* ids, const float* w, const std::vector<At>* given) {
+        const int K = h.k, E = h.E, ff = h.ff, P = cpu.parts, hf = ff / P, hn = E / P;
+        const double t0 = now_ms();
+        const size_t cap = (size_t) std::max(nb, MB);
+        cb_h.resize(cap * K * ff); cb_y.resize(cap * K * E); cb_out.resize(cap * E);
         // the CPU's experts that were picked, each with its picks t*K + j in token order
         std::vector<int> group(h.n_expert, -1), gexp;
         std::vector<std::vector<int>> gpick;
         std::vector<char> mine((size_t) nb * K, 0);
         for (int i = 0; i < nb * K; ++i) {
-            const int id = finb->ids[i];
-            if (id < 0 || id >= h.n_expert || cpu.off[l][id] < 0) continue;
+            const int id = ids[i];
+            if (id < 0 || id >= h.n_expert || owner[l][id] != 3) continue;
             if (group[id] < 0) { group[id] = (int) gexp.size(); gexp.push_back(id); gpick.emplace_back(); }
             gpick[group[id]].push_back(i);
             mine[i] = 1;
         }
         const int G = (int) gexp.size();
+        if (G == 0) { std::fill(cb_out.begin(), cb_out.begin() + (std::ptrdiff_t) nb * E, 0.f); return 0; }
         long long n_items = 0;
-        if (G > 0) {
-            const Tensor *tg = cpu.tg[l], *td = cpu.td[l];
-            const size_t rg = tg->row_bytes(), rd = td->row_bytes();
-            // the threads' shares by work, not by rows: a row of a group costs its tokens plus about one for reading
-            // the row (an even split by rows left the threads that drew a many-token group the last to finish)
-            std::vector<int64_t> cw(G + 1, 0);
-            for (int g = 0; g < G; ++g) cw[g + 1] = cw[g] + (int64_t) gpick[g].size() + 1;
-            auto share = [&](int64_t rows, int t, int TT) {
-                auto at = [&](int k) -> int64_t {
-                    if (k >= TT) return (int64_t) G * rows;
-                    const int64_t W = cw[G] * rows * k / TT;   // in row-weight units: group g's rows weigh cw[g+1]-cw[g] each
-                    int lo = 0, hi = G;   // the group whose rows hold weight W
-                    while (hi - lo > 1) { const int mid = (lo + hi) / 2; if (cw[mid] * rows <= W) lo = mid; else hi = mid; }
-                    const int64_t c = cw[lo + 1] - cw[lo];
-                    const int64_t r = std::min<int64_t>(rows, (W - cw[lo] * rows + c - 1) / c);
-                    return (int64_t) lo * rows + r;
-                };
-                return std::pair<int64_t, int64_t>(at(t), at(t + 1));
-            };
-            auto gu = [&](int p) {
-                return [&, p](int t) {
-                    const int TT = pool[p]->n;
-                    const auto [i0, i1] = share(hf, t, TT);
-                    for (int64_t i = i0; i < i1; ++i) {
-                        const int g = (int) (i / hf), rr = (int) (i % hf);
-                        const uint8_t* b = cpu.buf[p] + cpu.off[l][gexp[g]];
-                        const uint8_t* rowg = b + (size_t) rr * rg;
-                        const uint8_t* rowu = b + (size_t) hf * rg + (size_t) rr * rg;
-                        // the row against all the tokens that picked the expert at once (each result as one alone)
-                        const std::vector<int>& pks = gpick[g];
-                        const float* xs[64];
-                        float gv[64], uv[64];
-                        for (size_t c0 = 0; c0 < pks.size(); c0 += 64) {
-                            const int n = (int) std::min<size_t>(64, pks.size() - c0);
-                            for (int t2 = 0; t2 < n; ++t2) xs[t2] = cb_x.data() + (size_t) (pks[c0 + t2] / K) * E;
-                            dot_rows(tg->type, rowg, xs, n, E, gv);
-                            dot_rows(tg->type, rowu, xs, n, E, uv);
-                            for (int t2 = 0; t2 < n; ++t2) cb_h[(size_t) pks[c0 + t2] * ff + (size_t) p * hf + rr] = gv[t2] / (1.f + std::exp(-gv[t2])) * uv[t2];
-                        }
-                    }
-                };
-            };
-            auto dn = [&](int p) {
-                return [&, p](int t) {
-                    const int TT = pool[p]->n;
-                    const auto [i0, i1] = share(hn, t, TT);
-                    for (int64_t i = i0; i < i1; ++i) {
-                        const int g = (int) (i / hn), rr = (int) (i % hn);
-                        const uint8_t* row = cpu.buf[p] + cpu.off[l][gexp[g]] + 2 * (size_t) hf * rg + (size_t) rr * rd;
-                        const std::vector<int>& pks = gpick[g];
-                        const float* xs[64];
-                        float yv[64];
-                        for (size_t c0 = 0; c0 < pks.size(); c0 += 64) {
-                            const int n = (int) std::min<size_t>(64, pks.size() - c0);
-                            for (int t2 = 0; t2 < n; ++t2) xs[t2] = cb_h.data() + (size_t) pks[c0 + t2] * ff;
-                            dot_rows(td->type, row, xs, n, ff, yv);
-                            for (int t2 = 0; t2 < n; ++t2) cb_y[(size_t) pks[c0 + t2] * E + (size_t) p * hn + rr] = yv[t2];
-                        }
-                    }
-                };
-            };
-            for (int p = 0; p < P; ++p) pool[p]->start(gu(p));
-            for (int p = 0; p < P; ++p) pool[p]->wait();
-            for (int p = 0; p < P; ++p) pool[p]->start(dn(p));
-            for (int p = 0; p < P; ++p) pool[p]->wait();
-            for (auto& v : gpick) n_items += (long long) v.size();
-        }
-        // each token's weighted sum over its picks in pick order (the same order as the one-token path)
-        for (int t = 0; t < nb; ++t) {
-            float* o = cb_out.data() + (size_t) t * E;
-            std::fill(o, o + E, 0.f);
-            for (int j = 0; j < K; ++j) {
-                const int pk = t * K + j;
-                if (!mine[pk]) continue;
-                const float w = finb->w[pk];
-                const float* yv = cb_y.data() + (size_t) pk * E;
-                for (int i = 0; i < E; ++i) o[i] += w * yv[i];
+        std::vector<int> picked;
+        for (auto& v : gpick) { picked.push_back((int) v.size()); n_items += (long long) v.size(); }
+        const Tensor *tg = cpu.tg[l], *td = cpu.td[l];
+        const size_t rg = tg->row_bytes(), rd = td->row_bytes();
+        const bool q6g = tg->type == T_Q6_K, q6d = td->type == T_Q6_K;
+        cb_xq.size(nb, E, q6g);
+        cb_hq.size(nb * K, ff, q6d);
+        // some rows at a time, by whoever is free
+        const auto each = [&](int n, int step, auto&& f) {
+            const int m = (n + step - 1) / step;
+            crew->run(m / 2, m - m / 2, [&](int, int p, int i) { for (int a = (i + p * (m / 2)) * step, z = std::min(n, a + step); a < z; ++a) f(a); });
+        };
+        const auto input = [&](int t) {
+            float* x = cb_x.data() + (size_t) t * E;
+            if (cpu_round16) for (int i = 0; i < E; ++i) x[i] = _cvtsh_ss(_cvtss_sh(x[i], 0));
+            cb_xq.set(t, x);
+        };
+        if (nb > 8) each(nb, 4, input);
+        else for (int t = 0; t < nb; ++t) input(t);
+        if (given) {
+            cb_need.at.clear(); cb_need.ord.clear();
+            for (int g = 0; g < G; ++g) { cb_need.at.push_back((*given)[gexp[g]]); cb_need.ord.push_back(g); }
+            cb_need.here = G;
+        } else need(l, gexp, picked, nb, cb_need);
+        const Need& N = cb_need;
+        double t1 = now_ms();
+        cpu_ph[0] += t1 - t0;
+        const auto took = [&](int i) { const double t = now_ms(); cpu_ph[i] += t - t1; t1 = t; };
+        // each row against all the tokens that picked the expert at once (each result as one alone)
+        const auto gu = [&](int th, int p, int i) {
+            const RowRun& u = cb_runs[i];
+            const Act16& X = own_copy(th, cb_xq, nb);
+            const std::vector<int>& pks = gpick[u.g];
+            int id[64];
+            float gv[64], uv[64];
+            for (int r = u.r0; r < u.r1; ++r) {
+                const uint8_t *rowg = N.at[u.g].m[0][p] + (size_t) r * rg, *rowu = N.at[u.g].m[1][p] + (size_t) r * rg;
+                for (size_t c0 = 0; c0 < pks.size(); c0 += 64) {
+                    const int n = (int) std::min<size_t>(64, pks.size() - c0);
+                    for (int t = 0; t < n; ++t) id[t] = pks[c0 + t] / K;
+                    dot_rows16(q6g, rowg, X, id, n, gv);
+                    dot_rows16(q6g, rowu, X, id, n, uv);
+                    for (int t = 0; t < n; ++t) cb_h[(size_t) pks[c0 + t] * ff + (size_t) p * hf + r] = gv[t] / (1.f + std::exp(-gv[t])) * uv[t];
+                }
             }
+        };
+        const auto dn = [&](int th, int p, int i) {
+            const RowRun& u = cb_runs[i];
+            const Act16& H = own_copy(th, cb_hq, nb * K);
+            const std::vector<int>& pks = gpick[u.g];
+            float yv[64];
+            for (int r = u.r0; r < u.r1; ++r) {
+                const uint8_t* row = N.at[u.g].m[2][p] + (size_t) r * rd;
+                for (size_t c0 = 0; c0 < pks.size(); c0 += 64) {
+                    const int n = (int) std::min<size_t>(64, pks.size() - c0);
+                    dot_rows16(q6d, row, H, pks.data() + c0, n, yv);
+                    for (int t = 0; t < n; ++t) cb_y[(size_t) pks[c0 + t] * E + (size_t) p * hn + r] = yv[t];
+                }
+            }
+        };
+        for (int a = 0; a < G;) {
+            if (a == N.here) { arrive(cb_need); t1 = now_ms(); }
+            const int z = a < N.here ? N.here : G;
+            cut_rows(N, a, z, picked, hf);
+            crew->run((int) cb_runs.size(), P == 2 ? (int) cb_runs.size() : 0, gu);
+            took(1);
+            std::vector<int> all;
+            for (int k = a; k < z; ++k) all.insert(all.end(), gpick[N.ord[k]].begin(), gpick[N.ord[k]].end());
+            const auto inner = [&](int i) { cb_hq.set(all[i], cb_h.data() + (size_t) all[i] * ff); };
+            if (all.size() > 8) each((int) all.size(), 4, inner);
+            else for (int i = 0; i < (int) all.size(); ++i) inner(i);
+            took(2);
+            cut_rows(N, a, z, picked, hn);
+            crew->run((int) cb_runs.size(), P == 2 ? (int) cb_runs.size() : 0, dn);
+            took(3);
+            a = z;
         }
-        float* dst = ab->data + ((size_t) C * 2 + (e & 1)) * slot_n;
-        std::memcpy(dst, cb_out.data(), (size_t) nb * E * 4);
-        std::atomic_thread_fence(std::memory_order_release);
-        ab->flag[C] = e;
-        cpu_b_ms += now_ms() - tc0;
-        ++cpu_b_calls;
-        cpu_b_experts += n_items;
+        // each token's weighted sum over its picks in pick order; a thread some of the columns, of the half its socket wrote
+        const auto sums = [&](int c0, int c1) {
+            for (int t = 0; t < nb; ++t) {
+                float* o = cb_out.data() + (size_t) t * E;
+                std::fill(o + c0, o + c1, 0.f);
+                for (int pk = t * K; pk < (t + 1) * K; ++pk) {
+                    if (!mine[pk]) continue;
+                    const float wp = w[pk];
+                    const float* yv = cb_y.data() + (size_t) pk * E;
+                    for (int i = c0; i < c1; ++i) o[i] += wp * yv[i];
+                }
+            }
+        };
+        if (n_items <= 4) sums(0, E);
+        else {
+            const int step = 160, m = (hn + step - 1) / step;
+            crew->run(m, P == 2 ? m : 0, [&](int, int p, int i) { sums(p * hn + i * step, p * hn + std::min(hn, (i + 1) * step)); });
+        }
+        took(4);
+        return n_items;
     }
 
     void load() {
@@ -1852,6 +2214,7 @@ struct Engine {
         }
         // whatever is left on each card holds routed experts
         load_profile();
+        if (before_place) before_place();
         const size_t margin = (size_t) (std::getenv("AE_VRAM_MARGIN_MIB") ? std::atoi(std::getenv("AE_VRAM_MARGIN_MIB")) : 600) << 20;
         std::vector<size_t> budget(C);
         for (int c = 0; c < C; ++c) {
@@ -1861,25 +2224,22 @@ struct Engine {
             budget[c] = fr > margin ? fr - margin : 0;
         }
         place_experts(budget);
-        // RAM: the engine pins (mlock) only what fits in all but a reserve for the rest of the system
-        // (AE_RAM_RESERVE_GIB, default 56): first the CPU's expert copies (swapped out, an expert costs 30x more), then
-        // the tables read every token, the embedding and the PLE hash table (from the disk, a token's PLE rows cost
-        // milliseconds); a table that does not fit is left to the page cache
-        const size_t reserve = (size_t) (std::getenv("AE_RAM_RESERVE_GIB") ? std::atoi(std::getenv("AE_RAM_RESERVE_GIB")) : 56) << 30;
-        const size_t ram = mem_info("MemTotal:");
-        const size_t pin_budget = ram > reserve ? ram - reserve : 0;
+        // the rest is the CPU's: --load-mode says where it is kept
         const size_t cpu_need = cpu_layout().second;
-        const bool pin_cpu = cpu_need <= pin_budget;
         open_table();
         const bool table_ram = ple_embd && !ple_file;
         const size_t tables = tok_embd->nbytes + (table_ram ? ple_embd->nbytes : 0);
-        const bool pin_tables = (pin_cpu ? cpu_need : 0) + tables <= pin_budget;
-        // lean: the file's pages leave the page cache as soon as they are read, when the file and the CPU's copies
-        // together would not fit in the pinning budget (Qwen3.8-Flash-Next); a smaller model keeps its cache, so the
-        // next start reads it from RAM (Swift: 15 s against 105 s)
+        choose_load_mode(cpu_need, tables);
+        // lean: the files are read past the page cache and what was mapped leaves it, when the files and the experts in RAM
+        // together would not fit (Qwen3.8-Flash-Next); a smaller model keeps its cache, so the next start reads it from RAM
+        // (Swift: 15 s against 105 s)
         size_t file_bytes = 0;
         for (const auto& t : m.tensors) if (&t != ple_embd || table_ram) file_bytes += t.nbytes;
-        lean = file_bytes + cpu_need > pin_budget || std::getenv("AE_LEAN");
+        const bool pin_tables = tables <= ram_limit && tables + cpu_need <= ram_limit;
+        lean = !mapped && (file_bytes + cpu_need > ram_limit || load_mode == "dio" || std::getenv("AE_LEAN"));
+        rd = std::make_unique<PieceReader>(m.paths, lean, 8);
+        rd->pace.on = true;
+        if (!mapped) { g_rd = rd.get(); g_rd_model = &m; }
         std::thread prefetch([this, pin_tables, table_ram]() {
             m.keep_resident(*tok_embd, false);
             if (table_ram && pin_tables) m.keep_resident(*ple_embd, false);
@@ -1890,29 +2250,32 @@ struct Engine {
         for (auto& t : th) t.join();
         int on_cards = 0;
         for (auto& v : owner) for (int o : v) on_cards += o < 3;
-        // every weight is now on a card or in the CPU's own copy: only the embedding tables are read from the file
+        g_rd = nullptr;
+        rd->pace.on = false;
+        if (rd->failed()) { std::fprintf(stderr, "a file of the model cannot be read\n"); std::exit(1); }
+        // every weight is now on a card or in the CPU's own copy: only the embedding tables are read from the file (and in
+        // the mapped mode the CPU's experts; the cards' left the mapping when they were read)
         for (const auto& t : m.tensors)
-            if (&t != tok_embd && &t != ple_embd) m.release(t, lean);
+            if (&t != tok_embd && &t != ple_embd && !(mapped && t.name.find("_exps.") != std::string::npos)) m.release(t, lean);
         prefetch.join();
-        bool locked = pin_cpu;
-        if (pin_cpu)
-            for (int p = 0; p < cpu.parts; ++p)
-                if (cpu.buf[p] && mlock(cpu.buf[p], cpu.bytes) != 0) locked = false;
-        if (cpu.count && !locked)
-            std::fprintf(stderr, "note: the CPU's experts (%.1f GiB) are not locked in RAM (budget %.1f GiB); they may be swapped\n", gib((double) cpu_need), gib((double) pin_budget));
-        bool tables_locked = pin_tables && m.keep_resident(*tok_embd, true);
+        if (cpu.count && cpu_pinned && !lock_experts()) {
+            cpu_pinned = false;
+            std::fprintf(stderr, "note: the system did not let the CPU's experts be locked in RAM (ulimit -l); they may be swapped\n");
+        }
+        bool tables_locked = pin_tables && load_mode != "none" && load_mode != "mmap" && m.keep_resident(*tok_embd, true);
         if (table_ram && tables_locked) tables_locked = m.keep_resident(*ple_embd, true);
-        if (!tables_locked)
-            std::fprintf(stderr, "note: the embedding tables (%.1f GiB) are left to the page cache (pinning budget %.1f GiB, the CPU's experts %.1f GiB)\n",
-                         gib((double) tables), gib((double) pin_budget), gib((double) cpu_need));
+        const size_t to_come = mapped ? 0 : cpu.shelf.left;
+        if (!tables_locked) std::fprintf(stderr, "note: the embedding tables (%.1f GiB) are left to the page cache\n", gib((double) tables));
         load_s = (now_ms() - t0) / 1000.0;
-        std::fprintf(stderr, "loaded in %.1f s: %d of %d routed experts on the cards, %d in RAM (%.1f GiB, %s)%s\n", load_s, on_cards,
-                     h.n_layer * h.n_expert, cpu.count, gib((double) cpu.bytes * cpu.parts),
-                     cpu.parts == 2 ? "both sockets" : "socket 1", counts_any() ? ", placed by the routing profile" : ", no routing profile yet");
-        cpu_pinned = pin_cpu && locked;
+        std::fprintf(stderr, "loaded in %.1f s: %d of %d routed experts on the cards, %d beside them (%.1f GiB%s, %s)%s%s\n", load_s, on_cards,
+                     h.n_layer * h.n_expert, cpu.count, gib((double) (mapped ? cpu_need : cpu.shelf.held())), mapped ? " mapped" : cpu.shelf.held() < cpu_need ? " of them in RAM" : " in RAM",
+                     cpu.parts == 2 ? "both sockets" : "socket 1", counts_any() ? ", placed by the routing profile" : ", no routing profile yet",
+                     to_come ? "; these are read from now on, the most used first" : "");
         build_segs();
         for (int c = 0; c < C; ++c) sync_lp(cards[c]);
         capture_all();
+        fill_t0 = t0;
+        filling = to_come > 0;
     }
     // every graph of every card, in each mode (again after the KV grew: the KV and the experts moved)
     void capture_all() {
@@ -1925,6 +2288,13 @@ struct Engine {
                 }
         }
         cmode = 0;
+    }
+    // locked in RAM as soon as they are written to (what is not there yet takes no RAM)
+    static bool lock_pages(void* a, size_t n) {
+#ifdef MLOCK_ONFAULT
+        if (mlock2(a, n, MLOCK_ONFAULT) == 0) return true;
+#endif
+        return mlock(a, n) == 0;
     }
     static size_t mem_info(const char* key) {
         std::ifstream f("/proc/meminfo");
@@ -2164,6 +2534,131 @@ struct Engine {
         return w.sep ? PendB{inj, (int) w.inject.rows, nullptr} : PendB{lo + h.LR, ldl, nullptr};
     }
 
+    // one layer over the batch's rows (k.*_b, k.b_nb of them), launched on k.s; graphs capture it (capture_batch), long
+    // prompts run it with the row buffers standing for a part of a larger chunk (stream.cuh).
+    // batch_front: everything up to the router's logits; pend: the block before's output, not yet added into the streams.
+    // Returns the FFN mix's inject, for the FFN's output
+    PendB batch_front(Card& k, int l, int pass, PendB pend) {
+        const int c = k.dev, E = h.E, HC = h.HC, HD = h.HD;
+        const int* nbp = k.b_nb;
+        const Step* st = k.b_st;
+        const float inv_hc = 1.f / (float) HC;
+        const int nr = h.n_expert + 1;
+        auto combb = [&]() { batch_combine(k, pend); };
+        auto copyb = [&](const float* a, float* b) { batch_copy(k, a, b); };
+        LayerC& L = lc(k, l, pass);
+        loop_before(k, l, pass, k.res_b, k.anc_b, k.mpv_b, k.ldn_b, k.ltmp_b, st, nbp, MB, combb, copyb);
+        if (l == h.ple_layer) {
+            if (pend.b) k_hc_combine<<<dim3((HD + 255) / 256, MB), 256, 0, k.s>>>(k.res_b, pend.inj, inv_hc, pend.b, E, HC, pend.ld, nbp);
+            pend = PendB{};
+            const int ldp = HD + E;
+            gemm(L.pk, k.ple_emb_b, E, k.gbuf2_b + L.r0pk, ldp, nbp, MB, k.s);
+            gemm(L.pv, k.ple_emb_b, E, k.gbuf2_b + HD + L.r0pv, ldp, nbp, MB, k.s);
+            agb(k, k.gbuf2_b, ldp, ag_ple);
+            k_ple_gate<<<dim3(HC, MB), 256, 0, k.s>>>(k.gbuf2_b, k.gbuf2_b + HD, k.res_b, L.pn_k, L.pn_q, k.ple_gated_b, E, h.eps, ldp, nbp);
+            k_ple_conv_b<<<HC, 256, 0, k.s>>>(k.ple_gated_b, L.pn_c, L.pconv, L.pconv_f16, L.pring, (h.ple_k - 1) * h.ngram, k.res_b, E, HC,
+                                              h.ple_k, h.ngram, st, h.eps, nbp);
+        }
+        const PendB inj_a = hc_mix_b(k, L.hca, k.mixed_b, k.lo_b, k.inj_b, pend);
+        if (!h.attn[l]) {
+            const int lq = (int) L.qkvz.rows, lba = (int) L.ba.rows, lo = L.nv_l * h.sd;
+            gemm(L.qkvz, k.mixed_b, E, k.loc_b, lq, nbp, MB, k.s);
+            gemm(L.ba, k.mixed_b, E, k.bab_b, lba, nbp, MB, k.s);
+            ul(k, L, LT_QKVZ, k.mixed_b, E, k.loc_b, lq, MB, nbp);
+            ul(k, L, LT_BA, k.mixed_b, E, k.bab_b, lba, MB, nbp);
+            k_gdn_conv_b<<<(L.ch + 255) / 256, 256, 0, k.s>>>(k.loc_b, lq, L.cw, L.ring, k.convout_b, L.ch, h.conv_k, st, nbp);
+            k_gdn_prep_b<<<dim3(L.nk_l, MB), 128, 0, k.s>>>(k.convout_b, L.ch, k.bab_b, k.bab_b + L.nv_l, lba, L.dt, L.A, k.qk_b, k.bd_b,
+                                                            L.nk_l, L.nv_l, h.eps, nbp);
+            k_gdn_rec_b<<<dim3(L.nv_l, 8), 256, 0, k.s>>>(k.qk_b, k.convout_b, L.ch, k.bd_b, L.state, k.os_b, L.nk_l, L.nv_l, st, nbp);
+            k_gdn_out_b<<<dim3(L.nv_l, MB), 128, 0, k.s>>>(k.os_b, k.loc_b + L.ch, lq, L.ssm_norm, k.gdn_o_b, L.nv_l, h.eps, nbp);
+            gemm(L.ssm_out, k.gdn_o_b, lo, k.part_b, E, nbp, MB, k.s);
+            ul(k, L, LT_SSM_OUT, k.gdn_o_b, lo, k.part_b, E, MB, nbp);
+            lora_part(k, l, pass, 0, k.mixed_b, k.part_b, st, nbp, MB, k.ltmp_b);
+            arb(k, k.part_b, E, k.blk_b, nullptr);
+        } else {
+            const int oq = 0, ok = h.n_head * 2 * h.hd, ov = ok + h.n_kv * h.hd, oiq = ov + h.n_kv * h.hd, oik = oiq + h.n_ih * h.idx_dim;
+            const int n_g = oik + h.idx_dim, SC = h.top_k + 2 * h.kpool;
+            const int nq = h.n_head * h.hd, lpart = kChunksB * h.n_head * (ATT_HD + 2), lmine = h.n_head * (ATT_HD + 2);
+            gemm(L.aq, k.mixed_b, E, k.gbuf2_b + oq + L.r0q, n_g, nbp, MB, k.s);
+            gemm(L.ak, k.mixed_b, E, k.gbuf2_b + ok + L.r0k, n_g, nbp, MB, k.s);
+            gemm(L.av, k.mixed_b, E, k.gbuf2_b + ov + L.r0v, n_g, nbp, MB, k.s);
+            ul(k, L, LT_Q, k.mixed_b, E, k.gbuf2_b + oq + L.r0q, n_g, MB, nbp);
+            ul(k, L, LT_K, k.mixed_b, E, k.gbuf2_b + ok + L.r0k, n_g, MB, nbp);
+            ul(k, L, LT_V, k.mixed_b, E, k.gbuf2_b + ov + L.r0v, n_g, MB, nbp);
+            gemm(L.aiq, k.mixed_b, E, k.gbuf2_b + oiq + L.r0iq, n_g, nbp, MB, k.s);
+            gemm(L.aik, k.mixed_b, E, k.gbuf2_b + oik + L.r0ik, n_g, nbp, MB, k.s);
+            agb(k, k.gbuf2_b, n_g, ag_qkv);
+            k_norm_rope<<<dim3(h.n_head, MB), 256, 0, k.s>>>(k.gbuf2_b + oq, 2 * h.hd, k.qn_b, h.hd, L.qn_w, st, 0, h.kpool, h.n_rot, h.theta_scale,
+                                                             h.eps, n_g, nq, nbp);
+            k_norm_rope<<<dim3(h.n_kv, MB), 256, 0, k.s>>>(k.gbuf2_b + ok, h.hd, k.kn_b, h.hd, L.kn_w, st, 0, h.kpool, h.n_rot, h.theta_scale,
+                                                           h.eps, n_g, h.n_kv * h.hd, nbp);
+            k_kv_write<<<dim3(4, MB), 256, 0, k.s>>>(k.kn_b, k.gbuf2_b + ov, L.K, L.V, st, c, C, h.kpool, h.n_kv * h.hd, h.n_kv * h.hd, n_g, nbp);
+            k_norm_rope<<<dim3(h.n_ih, MB), 128, 0, k.s>>>(k.gbuf2_b + oiq, h.idx_dim, k.iqn_b, h.idx_dim, L.iqn_w, st, 0, h.kpool, h.n_rot,
+                                                           h.theta_scale, h.eps, n_g, h.n_ih * h.idx_dim, nbp);
+            k_idx_pool_b<<<1, 128, 0, k.s>>>(k.gbuf2_b + oik, n_g, L.raw, L.pooled, L.ikn_w, st, h.kpool, h.n_rot, h.theta_scale, h.eps, nbp);
+            k_idx_score<<<dim3(56, MB), 256, 0, k.s>>>(k.iqn_b, h.n_ih, L.pooled, st, 1.f / sqrtf((float) h.idx_dim), k.scores_b,
+                                                       h.n_ih * h.idx_dim, (size_t) nblk, nbp);
+            k_idx_select<<<MB, 1024, 0, k.s>>>(k.scores_b, st, c, C, h.kpool, h.top_k / h.kpool, k.slots_b, k.nslots_b, (size_t) nblk, SC, nbp);
+            const int G = h.n_head / h.n_kv;
+            const dim3 grid(kChunksB, h.n_kv, MB);
+            const float scale = 1.f / sqrtf((float) h.hd);
+            if (G == 8)
+                attn_qsa_partial<8, 4><<<grid, 256, 0, k.s>>>(L.K, L.V, k.qn_b, st, c, k.slots_b, k.nslots_b, h.n_kv, scale, k.apart_b, nq, SC,
+                                                              (size_t) lpart, nbp);
+            else if (G == 12)
+                attn_qsa_partial<12, 6><<<grid, 256, 0, k.s>>>(L.K, L.V, k.qn_b, st, c, k.slots_b, k.nslots_b, h.n_kv, scale, k.apart_b, nq, SC,
+                                                               (size_t) lpart, nbp);
+            else { std::fprintf(stderr, "no attention kernel for %d query heads per KV head\n", G); std::exit(1); }
+            attn_reduce_partial<<<dim3(h.n_head, MB), 256, 0, k.s>>>(k.apart_b, kChunksB, h.n_head, k.mine_b, (size_t) lpart, (size_t) lmine, nbp);
+            ab_publish<<<56, 256, 0, k.s>>>(k.mine_b, ab, slot_n, c, lmine, nbp, k.epoch_b, k.ab_cnt);
+            ab_attn_combine<<<dim3(L.hn, MB), 256, 0, k.s>>>(ab, slot_n, C, c, h.n_head, L.h0, k.mine_b, nbp, k.epoch_b, k.att_b);
+            ab_next<<<1, 1, 0, k.s>>>(k.epoch_b);
+            const int nqo = L.hn * h.hd;
+            k_attn_gate<<<dim3((nqo + 255) / 256, MB), 256, 0, k.s>>>(k.att_b, k.gbuf2_b + oq + (size_t) L.h0 * 2 * h.hd, h.hd, k.gated_b, nqo, n_g, nbp);
+            gemm(L.ao, k.gated_b, nqo, k.part_b, E, nbp, MB, k.s);
+            ul(k, L, LT_O, k.gated_b, nqo, k.part_b, E, MB, nbp);
+            lora_part(k, l, pass, 0, k.mixed_b, k.part_b, st, nbp, MB, k.ltmp_b);
+            arb(k, k.part_b, E, k.blk_b, nullptr);
+        }
+        pend = PendB{inj_a.inj, inj_a.ld, k.blk_b};
+        // the MoE
+        const PendB inj_f = hc_mix_b(k, L.hcf, k.mixed_b, k.lo2_b, k.inj2_b, pend);
+        gemm(L.router, k.mixed_b, E, k.rlog_b, nr, nbp, MB, k.s);
+        ul(k, L, LT_ROUTER, k.mixed_b, E, k.rlog_b, nr, MB, nbp);
+        return inj_f;
+    }
+    void batch_combine(Card& k, PendB& pend) {
+        if (pend.b) k_hc_combine<<<dim3((h.HD + 255) / 256, MB), 256, 0, k.s>>>(k.res_b, pend.inj, 1.f / (float) h.HC, pend.b, h.E, h.HC, pend.ld, k.b_nb);
+        pend = PendB{};
+    }
+    void batch_copy(Card& k, const float* a, float* b) { k_copy_rows<<<dim3((h.HD + 255) / 256, MB), 256, 0, k.s>>>(a, b, h.HD, k.b_nb); }
+    // the shared expert's part of this card (k.ysh_b)
+    void batch_shared(Card& k, const LayerC& L) {
+        const int E = h.E;
+        const int* nbp = k.b_nb;
+        const int fn = (int) L.shg.rows;
+        gemm(L.shg, k.mixed_b, E, k.shg_y_b, fn, nbp, MB, k.s);
+        gemm(L.shu, k.mixed_b, E, k.shu_y_b, fn, nbp, MB, k.s);
+        ul(k, L, LT_SHG, k.mixed_b, E, k.shg_y_b, fn, MB, nbp);
+        ul(k, L, LT_SHU, k.mixed_b, E, k.shu_y_b, fn, MB, nbp);
+        gemm(L.shd, k.shg_y_b, fn, k.ysh_b, E, nbp, MB, k.s, k.shu_y_b);
+        ul(k, L, LT_SHD, k.shg_y_b, fn, k.ysh_b, E, MB, nbp, k.shu_y_b);
+    }
+    // after the last layer: the final streams of the MTP's window, and with head the output head on the last row
+    void batch_tail(Card& k, const PendB& pend, bool head) {
+        const int E = h.E, HC = h.HC, HD = h.HD;
+        const int* nbp = k.b_nb;
+        if (HR > 0) k_h_ring<<<dim3(HC, MB), 256, 0, k.s>>>(k.res_b, k.blk_b, pend.inj, pend.ld, E, HC, k.b_st, nbp, 0, 0, k.hring, HR);
+        if (head) {
+            // the last token's streams and pending block into the one-token buffers, then the head as in capture()
+            k_pick_last<<<32, 256, 0, k.s>>>(k.res_b, k.blk_b, pend.inj, pend.ld, HD, E, HC, nbp, k.res, k.blk, k.inj_last);
+            Pend p1{k.inj_last, k.blk};
+            hc_mix(k, k.hch, k.mixed, k.lo_raw, k.inj_raw, p1);
+            gemv(k.out, k.mixed, k.logits, 1, nullptr, 0, 0, k.s);
+            CK(cudaMemcpyAsync(logits_h + k.r0_out, k.logits, (size_t) k.out.rows * 4, cudaMemcpyDeviceToHost, k.s));
+        }
+    }
+
     void capture_batch(int c, bool head) {
         Card& k = cards[c];
         CK(cudaSetDevice(c));
@@ -2176,94 +2671,16 @@ struct Engine {
         CK(cudaMemcpyAsync(k.emb_b, emb_b_h, (size_t) MB * E * 4, cudaMemcpyHostToDevice, k.s));
         if (h.ple_layer >= 0) CK(cudaMemcpyAsync(k.ple_emb_b, ple_b_h, (size_t) MB * E * 4, cudaMemcpyHostToDevice, k.s));
         k_embed<<<dim3((HD + 255) / 256, MB), 256, 0, k.s>>>(k.emb_b, k.res_b, E, HC, nbp);
-        const float inv_hc = 1.f / (float) HC;
         const int nr = h.n_expert + 1;
         PendB pend;
-        auto combb = [&]() { if (pend.b) k_hc_combine<<<dim3((HD + 255) / 256, MB), 256, 0, k.s>>>(k.res_b, pend.inj, inv_hc, pend.b, E, HC, pend.ld, nbp); pend = PendB{}; };
-        auto copyb = [&](const float* a, float* b) { k_copy_rows<<<dim3((HD + 255) / 256, MB), 256, 0, k.s>>>(a, b, HD, nbp); };
+        auto combb = [&]() { batch_combine(k, pend); };
+        auto copyb = [&](const float* a, float* b) { batch_copy(k, a, b); };
         const auto sc = sched(cmode);
         for (size_t si = 0; si < sc.size(); ++si) {
             const int l = sc[si].first, pass = sc[si].second;
             LayerC& L = lc(k, l, pass);
-            loop_before(k, l, pass, k.res_b, k.anc_b, k.mpv_b, k.ldn_b, k.ltmp_b, st, nbp, MB, combb, copyb);
-            if (l == h.ple_layer) {
-                if (pend.b) k_hc_combine<<<dim3((HD + 255) / 256, MB), 256, 0, k.s>>>(k.res_b, pend.inj, inv_hc, pend.b, E, HC, pend.ld, nbp);
-                pend = PendB{};
-                const int ldp = HD + E;
-                gemm(L.pk, k.ple_emb_b, E, k.gbuf2_b + L.r0pk, ldp, nbp, MB, k.s);
-                gemm(L.pv, k.ple_emb_b, E, k.gbuf2_b + HD + L.r0pv, ldp, nbp, MB, k.s);
-                agb(k, k.gbuf2_b, ldp, ag_ple);
-                k_ple_gate<<<dim3(HC, MB), 256, 0, k.s>>>(k.gbuf2_b, k.gbuf2_b + HD, k.res_b, L.pn_k, L.pn_q, k.ple_gated_b, E, h.eps, ldp, nbp);
-                k_ple_conv_b<<<HC, 256, 0, k.s>>>(k.ple_gated_b, L.pn_c, L.pconv, L.pconv_f16, L.pring, (h.ple_k - 1) * h.ngram, k.res_b, E, HC,
-                                                  h.ple_k, h.ngram, st, h.eps, nbp);
-            }
-            const PendB inj_a = hc_mix_b(k, L.hca, k.mixed_b, k.lo_b, k.inj_b, pend);
-            if (!h.attn[l]) {
-                const int lq = (int) L.qkvz.rows, lba = (int) L.ba.rows, lo = L.nv_l * h.sd;
-                gemm(L.qkvz, k.mixed_b, E, k.loc_b, lq, nbp, MB, k.s);
-                gemm(L.ba, k.mixed_b, E, k.bab_b, lba, nbp, MB, k.s);
-                ul(k, L, LT_QKVZ, k.mixed_b, E, k.loc_b, lq, MB, nbp);
-                ul(k, L, LT_BA, k.mixed_b, E, k.bab_b, lba, MB, nbp);
-                k_gdn_conv_b<<<(L.ch + 255) / 256, 256, 0, k.s>>>(k.loc_b, lq, L.cw, L.ring, k.convout_b, L.ch, h.conv_k, st, nbp);
-                k_gdn_prep_b<<<dim3(L.nk_l, MB), 128, 0, k.s>>>(k.convout_b, L.ch, k.bab_b, k.bab_b + L.nv_l, lba, L.dt, L.A, k.qk_b, k.bd_b,
-                                                                L.nk_l, L.nv_l, h.eps, nbp);
-                k_gdn_rec_b<<<dim3(L.nv_l, 8), 256, 0, k.s>>>(k.qk_b, k.convout_b, L.ch, k.bd_b, L.state, k.os_b, L.nk_l, L.nv_l, st, nbp);
-                k_gdn_out_b<<<dim3(L.nv_l, MB), 128, 0, k.s>>>(k.os_b, k.loc_b + L.ch, lq, L.ssm_norm, k.gdn_o_b, L.nv_l, h.eps, nbp);
-                gemm(L.ssm_out, k.gdn_o_b, lo, k.part_b, E, nbp, MB, k.s);
-                ul(k, L, LT_SSM_OUT, k.gdn_o_b, lo, k.part_b, E, MB, nbp);
-                lora_part(k, l, pass, 0, k.mixed_b, k.part_b, st, nbp, MB, k.ltmp_b);
-                arb(k, k.part_b, E, k.blk_b, nullptr);
-            } else {
-                const int oq = 0, ok = h.n_head * 2 * h.hd, ov = ok + h.n_kv * h.hd, oiq = ov + h.n_kv * h.hd, oik = oiq + h.n_ih * h.idx_dim;
-                const int n_g = oik + h.idx_dim, SC = h.top_k + 2 * h.kpool;
-                const int nq = h.n_head * h.hd, lpart = kChunksB * h.n_head * (ATT_HD + 2), lmine = h.n_head * (ATT_HD + 2);
-                gemm(L.aq, k.mixed_b, E, k.gbuf2_b + oq + L.r0q, n_g, nbp, MB, k.s);
-                gemm(L.ak, k.mixed_b, E, k.gbuf2_b + ok + L.r0k, n_g, nbp, MB, k.s);
-                gemm(L.av, k.mixed_b, E, k.gbuf2_b + ov + L.r0v, n_g, nbp, MB, k.s);
-                ul(k, L, LT_Q, k.mixed_b, E, k.gbuf2_b + oq + L.r0q, n_g, MB, nbp);
-                ul(k, L, LT_K, k.mixed_b, E, k.gbuf2_b + ok + L.r0k, n_g, MB, nbp);
-                ul(k, L, LT_V, k.mixed_b, E, k.gbuf2_b + ov + L.r0v, n_g, MB, nbp);
-                gemm(L.aiq, k.mixed_b, E, k.gbuf2_b + oiq + L.r0iq, n_g, nbp, MB, k.s);
-                gemm(L.aik, k.mixed_b, E, k.gbuf2_b + oik + L.r0ik, n_g, nbp, MB, k.s);
-                agb(k, k.gbuf2_b, n_g, ag_qkv);
-                k_norm_rope<<<dim3(h.n_head, MB), 256, 0, k.s>>>(k.gbuf2_b + oq, 2 * h.hd, k.qn_b, h.hd, L.qn_w, st, 0, h.kpool, h.n_rot, h.theta_scale,
-                                                                 h.eps, n_g, nq, nbp);
-                k_norm_rope<<<dim3(h.n_kv, MB), 256, 0, k.s>>>(k.gbuf2_b + ok, h.hd, k.kn_b, h.hd, L.kn_w, st, 0, h.kpool, h.n_rot, h.theta_scale,
-                                                               h.eps, n_g, h.n_kv * h.hd, nbp);
-                k_kv_write<<<dim3(4, MB), 256, 0, k.s>>>(k.kn_b, k.gbuf2_b + ov, L.K, L.V, st, c, C, h.kpool, h.n_kv * h.hd, h.n_kv * h.hd, n_g, nbp);
-                k_norm_rope<<<dim3(h.n_ih, MB), 128, 0, k.s>>>(k.gbuf2_b + oiq, h.idx_dim, k.iqn_b, h.idx_dim, L.iqn_w, st, 0, h.kpool, h.n_rot,
-                                                               h.theta_scale, h.eps, n_g, h.n_ih * h.idx_dim, nbp);
-                k_idx_pool_b<<<1, 128, 0, k.s>>>(k.gbuf2_b + oik, n_g, L.raw, L.pooled, L.ikn_w, st, h.kpool, h.n_rot, h.theta_scale, h.eps, nbp);
-                k_idx_score<<<dim3(56, MB), 256, 0, k.s>>>(k.iqn_b, h.n_ih, L.pooled, st, 1.f / sqrtf((float) h.idx_dim), k.scores_b,
-                                                           h.n_ih * h.idx_dim, (size_t) nblk, nbp);
-                k_idx_select<<<MB, 1024, 0, k.s>>>(k.scores_b, st, c, C, h.kpool, h.top_k / h.kpool, k.slots_b, k.nslots_b, (size_t) nblk, SC, nbp);
-                const int G = h.n_head / h.n_kv;
-                const dim3 grid(kChunksB, h.n_kv, MB);
-                const float scale = 1.f / sqrtf((float) h.hd);
-                if (G == 8)
-                    attn_qsa_partial<8, 4><<<grid, 256, 0, k.s>>>(L.K, L.V, k.qn_b, st, c, k.slots_b, k.nslots_b, h.n_kv, scale, k.apart_b, nq, SC,
-                                                                  (size_t) lpart, nbp);
-                else if (G == 12)
-                    attn_qsa_partial<12, 6><<<grid, 256, 0, k.s>>>(L.K, L.V, k.qn_b, st, c, k.slots_b, k.nslots_b, h.n_kv, scale, k.apart_b, nq, SC,
-                                                                   (size_t) lpart, nbp);
-                else { std::fprintf(stderr, "no attention kernel for %d query heads per KV head\n", G); std::exit(1); }
-                attn_reduce_partial<<<dim3(h.n_head, MB), 256, 0, k.s>>>(k.apart_b, kChunksB, h.n_head, k.mine_b, (size_t) lpart, (size_t) lmine, nbp);
-                ab_publish<<<56, 256, 0, k.s>>>(k.mine_b, ab, slot_n, c, lmine, nbp, k.epoch_b, k.ab_cnt);
-                ab_attn_combine<<<dim3(L.hn, MB), 256, 0, k.s>>>(ab, slot_n, C, c, h.n_head, L.h0, k.mine_b, nbp, k.epoch_b, k.att_b);
-                ab_next<<<1, 1, 0, k.s>>>(k.epoch_b);
-                const int nqo = L.hn * h.hd;
-                k_attn_gate<<<dim3((nqo + 255) / 256, MB), 256, 0, k.s>>>(k.att_b, k.gbuf2_b + oq + (size_t) L.h0 * 2 * h.hd, h.hd, k.gated_b, nqo, n_g, nbp);
-                gemm(L.ao, k.gated_b, nqo, k.part_b, E, nbp, MB, k.s);
-                ul(k, L, LT_O, k.gated_b, nqo, k.part_b, E, MB, nbp);
-                lora_part(k, l, pass, 0, k.mixed_b, k.part_b, st, nbp, MB, k.ltmp_b);
-                arb(k, k.part_b, E, k.blk_b, nullptr);
-            }
-            pend = PendB{inj_a.inj, inj_a.ld, k.blk_b};
-            // the MoE
-            const PendB inj_f = hc_mix_b(k, L.hcf, k.mixed_b, k.lo2_b, k.inj2_b, pend);
             int* ids = k.ids_b + si * MB * K;
-            gemm(L.router, k.mixed_b, E, k.rlog_b, nr, nbp, MB, k.s);
-            ul(k, L, LT_ROUTER, k.mixed_b, E, k.rlog_b, nr, MB, nbp);
+            const PendB inj_f = batch_front(k, l, pass, pend);
             k_route<<<MB, 256, 0, k.s>>>(k.rlog_b, h.n_expert, K, ids, k.wts_b, L.place, c, k.lids_b, k.cpu_need_b, nr, nbp);
             if (cpu_active) {
                 k_any<<<1, 256, 0, k.s>>>(k.cpu_need_b, nbp, k.cpu_any);
@@ -2272,13 +2689,7 @@ struct Engine {
                     k_publish_ffn_b_go<<<1, 1, 0, k.s>>>(finb, l, k.epoch_b, k.cpu_any, nbp);
                 }
             }
-            const int fn = (int) L.shg.rows;
-            gemm(L.shg, k.mixed_b, E, k.shg_y_b, fn, nbp, MB, k.s);
-            gemm(L.shu, k.mixed_b, E, k.shu_y_b, fn, nbp, MB, k.s);
-            ul(k, L, LT_SHG, k.mixed_b, E, k.shg_y_b, fn, MB, nbp);
-            ul(k, L, LT_SHU, k.mixed_b, E, k.shu_y_b, fn, MB, nbp);
-            gemm(L.shd, k.shg_y_b, fn, k.ysh_b, E, nbp, MB, k.s, k.shu_y_b);
-            ul(k, L, LT_SHD, k.shg_y_b, fn, k.ysh_b, E, MB, nbp, k.shu_y_b);
+            batch_shared(k, L);
             if (L.n_loc > 0) {
                 if (L.n_loc > 1024) { std::fprintf(stderr, "layer %d: %d experts on card %d (the batch handles 1024)\n", l, L.n_loc, c); std::exit(1); }
                 k_moe_lists<<<1, 256, (size_t) MB * K * 4, k.s>>>(k.lids_b, K, nbp, L.n_loc, k.lcnt, k.loff, k.list);
@@ -2292,16 +2703,8 @@ struct Engine {
             pend = PendB{inj_f.inj, inj_f.ld, k.blk_b};
             loop_after(l, pass, k.res_b, k.mpv_b, combb, copyb);
         }
-        if (HR > 0) k_h_ring<<<dim3(HC, MB), 256, 0, k.s>>>(k.res_b, k.blk_b, pend.inj, pend.ld, E, HC, k.b_st, nbp, 0, 0, k.hring, HR);
         if (c == 0) CK(cudaMemcpyAsync(ids_b_h, k.ids_b, sc.size() * MB * K * 4, cudaMemcpyDeviceToHost, k.s));
-        if (head) {
-            // the last token's streams and pending block into the one-token buffers, then the head as in capture()
-            k_pick_last<<<32, 256, 0, k.s>>>(k.res_b, k.blk_b, pend.inj, pend.ld, HD, E, HC, nbp, k.res, k.blk, k.inj_last);
-            Pend p1{k.inj_last, k.blk};
-            hc_mix(k, k.hch, k.mixed, k.lo_raw, k.inj_raw, p1);
-            gemv(k.out, k.mixed, k.logits, 1, nullptr, 0, 0, k.s);
-            CK(cudaMemcpyAsync(logits_h + k.r0_out, k.logits, (size_t) k.out.rows * 4, cudaMemcpyDeviceToHost, k.s));
-        }
+        batch_tail(k, pend, head);
         CK(cudaStreamEndCapture(k.s, &g));
         cudaGraphExec_t& gx = head ? k.gb_full[cmode] : k.gb_nohead[cmode];
         if (gx) CK(cudaGraphExecDestroy(gx));
@@ -2571,8 +2974,7 @@ struct Engine {
                     for (int j = 0; j < h.k; ++j) {
                         const int e = ids_b_h[(si * MB + t) * h.k + j];
                         if (e < 0 || e >= h.n_expert) continue;
-                        ++counts[l][e];
-                        recent[l][e] += 1.f;
+                        note_pick(l, e, 1);
                         ++picks;
                         cpu_picks += owner[l][e] == 3;
                         ++own_picks[owner[l][e]];
@@ -2584,7 +2986,7 @@ struct Engine {
         for (size_t i = 0; i < v_runs.size(); ++i) {
             select(v_runs[i].seq);
             pos += n_keep[i];
-            recent_tokens += n_keep[i];
+            note_tokens(n_keep[i]);
             history.resize(pos);
         }
         v_runs.clear();
@@ -2641,8 +3043,7 @@ struct Engine {
                     for (int j = 0; j < h.k; ++j) {
                         const int e = ids_b_h[(si * MB + t) * h.k + j];
                         if (e < 0 || e >= h.n_expert) continue;
-                        ++counts[l][e];
-                        recent[l][e] += 1.f;
+                        note_pick(l, e, 1);
                         ++picks;
                         cpu_picks += owner[l][e] == 3;
                         ++own_picks[owner[l][e]];
@@ -2650,7 +3051,7 @@ struct Engine {
             pos += nb;
             i += nb;
             prefill_done.store((int) i, std::memory_order_relaxed);
-            recent_tokens += nb;
+            note_tokens(nb);
             // a line every 16,384 tokens on long prompts
             if (toks.size() >= 32768 && (i / MB) % std::max(1, 16384 / MB) == 0 && i < toks.size())
                 std::fprintf(stderr, "prefill: %zu of %zu tokens, %.0f s\n", i, toks.size(), (now_ms() - t_start) / 1000.0);
@@ -2834,14 +3235,13 @@ struct Engine {
             for (int j = 0, l = S[si].first; j < h.k; ++j) {
                 const int e = ids_h[si * h.k + j];
                 if (e < 0 || e >= h.n_expert) continue;
-                ++counts[l][e];
-                recent[l][e] += 1.f;
+                note_pick(l, e, 1);
                 ++picks;
                 cpu_picks += owner[l][e] == 3;
                     ++own_picks[owner[l][e]];
             }
         ++pos;
-        recent_tokens += 1;
+        note_tokens(1);
     }
 
     // the current sequence takes sequence `from`'s first n positions: their KV, the indexer's keys of their blocks, the
@@ -2892,286 +3292,6 @@ struct Engine {
                 if (v.ring) CK(cudaMemset(v.ring, 0, (size_t) (h.conv_k - 1) * L.ch * 4));
             });
         }
-    }
-};
-
-// ---- sampling ---------------------------------------------------------------------------------------------------
-
-struct Sampler {
-    float temp = 0.f, top_p = 0.95f, min_p = 0.f;
-    int top_k = 20;
-    // penalties over the tokens generated so far (note()): OpenAI's presence and frequency penalties, the
-    // multiplicative repetition penalty (> 1 discourages); a bias added to given tokens' logits
-    float presence = 0.f, frequency = 0.f, repetition = 1.f;
-    std::vector<std::pair<int, float>> bias;
-    std::unordered_map<int, int> seen;
-    std::mt19937_64 rng{42};
-    // a request's seed: the k-th token of the answer is then drawn by Gumbel noise hashed from (seed, k, token), the
-    // most likely of log p + noise, and a draft (the most likely of log q + the same noise) stays when it is that
-    // token. So the same seed gives the same answer with drafts or without, whatever state the draft model is in
-    // (a prompt from the cache, a conversation's next turn). Without a seed drafts are verified by min(1, p / q),
-    // which keeps more of them. at: the index in the answer of the token being drawn (the generator sets it)
-    bool seeded = false;
-    uint64_t seed = 0;
-    long long at = 0;
-    void set_seed(uint64_t s) { seeded = true; seed = s; rng.seed(s); }
-    // no seed: the system's random numbers start the generator, so no two answers are drawn alike
-    void set_random() {
-        std::random_device d;
-        std::seed_seq q{d(), d(), d(), d(), d(), d(), d(), d()};
-        seeded = false;
-        rng.seed(q);
-    }
-    // a seed as written: a whole number up to 2^64 - 1, or a negative one for none (a random one each time)
-    struct Seed { bool ok = false, given = false; uint64_t v = 0; };
-    static Seed read_seed(const std::string& t) {
-        Seed r;
-        const bool neg = !t.empty() && t[0] == '-';
-        const std::string d = t.substr(neg ? 1 : 0);
-        if (d.empty() || d.size() > 20 || d.find_first_not_of("0123456789") != std::string::npos) return r;
-        errno = 0;
-        r.v = std::strtoull(d.c_str(), nullptr, 10);
-        r.ok = errno == 0;
-        r.given = !neg;
-        return r;
-    }
-    static uint64_t mix64(uint64_t x) {
-        x += 0x9E3779B97F4A7C15ull;
-        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-        return x ^ (x >> 31);
-    }
-    double gumbel(int tok) const {
-        const uint64_t h = mix64(seed ^ mix64((uint64_t) at * 0x100000001B3ull + (uint64_t) (uint32_t) tok));
-        const double u = ((double) (h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-        return -std::log(-std::log(u));
-    }
-    // the most likely of log w + noise among the candidates with a weight
-    int draw_g(const std::vector<std::pair<float, int>>& c, const std::vector<double>& w) const {
-        int best = c[0].second;
-        double bv = -INFINITY;
-        for (size_t i = 0; i < c.size(); ++i)
-            if (w[i] > 0) { const double v = std::log(w[i]) + gumbel(c[i].second); if (v > bv) { bv = v; best = c[i].second; } }
-        return best;
-    }
-    bool adjusts() const { return presence != 0.f || frequency != 0.f || repetition != 1.f || !bias.empty(); }
-    // forced tokens (the start of a tool call a request requires): once the token `force_after` is noted (-1: from the
-    // first token on), the next tokens are force_seq's whatever the logits say; a draft stays only if it is the forced one
-    // After them, with one_of: the next tokens must spell one of those strings (a tool's name and ">\n"), each token
-    // the likeliest that keeps the text on one of them (pieces: every token's bytes).
-    std::vector<int> force_seq;
-    int force_after = -1, force_at = -1;   // force_at: the next forced token's index once armed, -1 before
-    std::vector<std::string> one_of;
-    const std::vector<std::string>* pieces = nullptr;
-    std::string typed;
-    bool choosing = false;
-    void force(std::vector<int> seq, int after, std::vector<std::string> choices = {}) {
-        force_seq = std::move(seq);
-        force_after = after;
-        one_of = std::move(choices);
-        force_at = after < 0 && !force_seq.empty() ? 0 : -1;
-    }
-    // a thinking budget (reasoning_budget_tokens): after `budget` tokens of thinking, at a clean point (a whole
-    // character, no part of "</think>" held), the wrap-up (its own </think> included) is forced, then the answer
-    int budget = 0, thought = 0, think_end = -1;
-    bool thinking = false, wrapped = false;
-    std::vector<int> wrap_seq;
-    int wrap_at = -1;
-    std::string tail;
-    void set_budget(int n, int end_id, std::vector<int> wrap) {
-        budget = n;
-        think_end = end_id;
-        wrap_seq = std::move(wrap);
-        thinking = n > 0;
-        thought = 0;
-        wrapped = false;
-        wrap_at = -1;
-        tail.clear();
-    }
-    int forced() const {
-        if (wrap_at >= 0 && wrap_at < (int) wrap_seq.size()) return wrap_seq[wrap_at];
-        return force_at >= 0 && force_at < (int) force_seq.size() ? force_seq[force_at] : -1;
-    }
-    void watch_budget(int tok) {
-        if (tok == think_end) { thinking = false; return; }
-        if (!pieces || tok < 0 || tok >= (int) pieces->size()) return;
-        tail += (*pieces)[tok];
-        if (tail.find("</think>") != std::string::npos) { thinking = false; return; }
-        if (tail.size() > 16) tail.erase(0, tail.size() - 16);
-        if (++thought < budget) return;
-        // clean: no character cut at the end, no start of "</think>" at the end
-        size_t i = tail.size(), back = 0;
-        while (i > 0 && back < 4 && ((unsigned char) tail[i - 1] & 0xC0) == 0x80) { --i; ++back; }
-        if (i > 0) {
-            const unsigned char c = (unsigned char) tail[i - 1];
-            const size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-            if (tail.size() - (i - 1) < need) return;
-        }
-        static const std::string te = "</think>";
-        for (size_t k = std::min(te.size() - 1, tail.size()); k > 0; --k)
-            if (tail.compare(tail.size() - k, k, te, 0, k) == 0) return;
-        thinking = false;
-        wrapped = true;
-        wrap_at = 0;
-    }
-    void note(int tok) {
-        if (wrap_at >= 0 && wrap_at < (int) wrap_seq.size()) {
-            ++wrap_at;
-            if (force_at < 0 && !force_seq.empty() && tok == force_after) force_at = 0;   // a required call after it
-        } else if (forced() >= 0) {
-            if (++force_at == (int) force_seq.size() && !one_of.empty() && pieces) { choosing = true; typed.clear(); }
-        } else if (choosing) {
-            typed += (*pieces)[tok];
-            for (const auto& c : one_of) if (typed == c) choosing = false;   // a whole one (the mask keeps it on them)
-        } else {
-            if (force_at < 0 && !force_seq.empty() && tok == force_after) force_at = 0;
-            if (thinking) watch_budget(tok);
-        }
-        if (presence != 0.f || frequency != 0.f || repetition != 1.f) ++seen[tok];
-    }
-    // the choice's mask: a token stays if its bytes continue the text typed so far along one of the strings
-    void mask(float* logits, int n) const {
-        const int nv = std::min(n, (int) pieces->size());
-        for (int i = 0; i < n; ++i) {
-            bool ok = false;
-            if (i < nv) {
-                const std::string& p = (*pieces)[i];
-                if (!p.empty())
-                    for (const auto& c : one_of)
-                        if (typed.size() + p.size() <= c.size() && c.compare(0, typed.size(), typed) == 0 && c.compare(typed.size(), p.size(), p) == 0) { ok = true; break; }
-            }
-            if (!ok) logits[i] = -INFINITY;
-        }
-    }
-    void apply(float* logits, int n) const {
-        for (const auto& [id, c] : seen) {
-            if (id < 0 || id >= n) continue;
-            float& l = logits[id];
-            if (repetition != 1.f) l = l > 0 ? l / repetition : l * repetition;
-            l -= frequency * (float) c + (c > 0 ? presence : 0.f);
-        }
-        for (const auto& [id, b] : bias) if (id >= 0 && id < n) logits[id] += b;
-    }
-    // the tokens that can be drawn (top k, then top p, then min p) and their weights (unnormalised), most likely first
-    void cands(const float* logits, int n, std::vector<std::pair<float, int>>& c, std::vector<double>& p) {
-        auto cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; };
-        c.clear();
-        if (top_k > 0 && top_k <= 4096) {
-            const int kk = std::min(top_k, n);
-            c.reserve(kk);
-            for (int i = 0; i < n; ++i) {
-                if ((int) c.size() < kk) { c.push_back({logits[i], i}); std::push_heap(c.begin(), c.end(), cmp); }
-                else if (logits[i] > c.front().first) { std::pop_heap(c.begin(), c.end(), cmp); c.back() = {logits[i], i}; std::push_heap(c.begin(), c.end(), cmp); }
-            }
-        } else {
-            // no top k (or a large one): every token whose weight is above e^-30 of the best one's (the rest hold
-            // less than 1e-8 of the mass in all), then the top k of those
-            float mx = logits[0];
-            for (int i = 1; i < n; ++i) mx = std::max(mx, logits[i]);
-            const float cut = mx - 30.f * std::max(temp, 1e-3f);
-            for (int i = 0; i < n; ++i) if (logits[i] >= cut) c.push_back({logits[i], i});
-            if (top_k > 0 && (int) c.size() > top_k) { std::partial_sort(c.begin(), c.begin() + top_k, c.end(), cmp); c.resize(top_k); }
-        }
-        std::sort(c.begin(), c.end(), cmp);
-        shape(c, p);
-    }
-    // candidates sorted most likely first: their weights at the temperature, cut by top p, then min p
-    void shape(std::vector<std::pair<float, int>>& c, std::vector<double>& p) const {
-        const float mx = c[0].first;
-        double sum = 0;
-        p.assign(c.size(), 0.0);
-        for (size_t i = 0; i < c.size(); ++i) { p[i] = std::exp((c[i].first - mx) / temp); sum += p[i]; }
-        double acc = 0;
-        size_t keep = c.size();
-        for (size_t i = 0; i < c.size(); ++i) { acc += p[i] / sum; if (acc >= top_p) { keep = i + 1; break; } }
-        if (min_p > 0.f) {
-            size_t m = 1;
-            while (m < keep && p[m] >= min_p * p[0]) ++m;
-            keep = m;
-        }
-        c.resize(keep);
-        p.resize(keep);
-    }
-    int draw(const std::vector<std::pair<float, int>>& c, const std::vector<double>& p) {
-        if (seeded) return draw_g(c, p);
-        double s2 = 0;
-        for (double v : p) s2 += v;
-        double r = std::uniform_real_distribution<double>(0, s2)(rng);
-        for (size_t i = 0; i < p.size(); ++i) { if (p[i] <= 0) continue; r -= p[i]; if (r <= 0) return c[i].second; }
-        for (size_t i = p.size(); i-- > 0;) if (p[i] > 0) return c[i].second;
-        return c[0].second;
-    }
-    int operator()(float* logits, int n) {
-        if (adjusts()) apply(logits, n);
-        if (const int f = forced(); f >= 0) return f;
-        if (choosing) mask(logits, n);
-        int best = 0;
-        for (int i = 1; i < n; ++i) if (logits[i] > logits[best]) best = i;
-        if (temp <= 0.f) return best;
-        std::vector<std::pair<float, int>> c;
-        std::vector<double> p;
-        cands(logits, n, c, p);
-        return draw(c, p);
-    }
-    // a draft drawn from the draft head's most likely tokens (logits, most likely first) shaped as this sampler
-    // shapes the model's (top k, temperature, top p, min p): the token, and q its distribution (token, probability)
-    int draw_q(const std::vector<std::pair<float, int>>& top, std::vector<std::pair<int, double>>& q) {
-        std::vector<std::pair<float, int>> c(top.begin(), top.begin() + std::min<size_t>(top.size(), top_k > 0 ? (size_t) top_k : top.size()));
-        std::vector<double> p;
-        shape(c, p);
-        double sum = 0;
-        for (double v : p) sum += v;
-        q.clear();
-        for (size_t i = 0; i < c.size(); ++i) q.push_back({c[i].second, p[i] / sum});
-        return draw(c, p);   // seeded: the most likely under q with the noise of the token's index
-    }
-    // speculative decoding (draft < 0: none). Greedy: the draft stays when it is the most likely token. Sampling, a
-    // draft that is the draft model's most likely token (q null): it stays with the probability the distribution
-    // gives it, else the token is drawn from the distribution without it; a draft drawn from q (draw_q): it stays with
-    // min(1, p / q), else the token is drawn from max(0, p - q). Either way the tokens are drawn as without drafts.
-    int spec(float* logits, int n, int draft, bool& ok, const std::vector<std::pair<int, double>>* q = nullptr) {
-        ok = false;
-        if (adjusts()) apply(logits, n);
-        if (const int f = forced(); f >= 0) { ok = draft == f; return f; }
-        if (choosing) mask(logits, n);
-        if (temp <= 0.f) {
-            int best = 0;
-            for (int i = 1; i < n; ++i) if (logits[i] > logits[best]) best = i;
-            ok = draft >= 0 && best == draft;
-            return best;
-        }
-        std::vector<std::pair<float, int>> c;
-        std::vector<double> p;
-        cands(logits, n, c, p);
-        if (seeded) {   // the token is the noise's draw from p whatever the draft; the draft stays when it is that token
-            const int t = draw_g(c, p);
-            ok = draft >= 0 && draft == t;
-            return t;
-        }
-        if (draft >= 0 && q) {
-            double s2 = 0;
-            for (double v : p) s2 += v;
-            auto qof = [&](int id) { for (const auto& [t, w] : *q) if (t == id) return w; return 0.0; };
-            double pd = 0;
-            for (size_t i = 0; i < c.size(); ++i) if (c[i].second == draft) { pd = p[i] / s2; break; }
-            const double qd = qof(draft);
-            if (qd > 0 && std::uniform_real_distribution<double>(0, 1)(rng) * qd < pd) { ok = true; return draft; }
-            std::vector<double> r(p.size());
-            double rs = 0;
-            for (size_t i = 0; i < c.size(); ++i) { r[i] = std::max(0.0, p[i] / s2 - qof(c[i].second)); rs += r[i]; }
-            return rs > 0 ? draw(c, r) : draw(c, p);   // rs 0: p and q the same up to rounding
-        }
-        if (draft >= 0) {
-            double s2 = 0;
-            for (double v : p) s2 += v;
-            for (size_t i = 0; i < c.size(); ++i)
-                if (c[i].second == draft) {
-                    if (std::uniform_real_distribution<double>(0, 1)(rng) < p[i] / s2) { ok = true; return draft; }
-                    p[i] = 0;
-                    break;
-                }
-        }
-        return draw(c, p);
     }
 };
 

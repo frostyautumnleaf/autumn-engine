@@ -120,8 +120,15 @@ RAM bandwidth too. The cards hold about 6,000 of its 24,576 routed experts (5,96
 without); the other 77 GiB are copied into RAM, half of every expert's rows on each socket.
 Loading reads the 173 GB file from the SSD every time (5.5 to 6.5 minutes): it does not fit in the page cache beside
 the copies.
-That model is bound by the RAM bandwidth of the two sockets (the CPU reads an expert in about 137 us). No Strata
-figure was measured for it.
+The CPU computes an expert of that model in 52 us (integer products, `src/cpu_dot.h`; 137 us with the float ones before
+them): 86 of the 100 GB/s its threads can read from both sockets' RAM (`tests/cpu_rows_bench.cpp`). The threads (15 a
+socket, `src/crew.h`) fetch runs of 32 to 128 rows as they become free, so another program on one of their cores does not
+hold up a layer; runs of 16 rows took 1.4 times as long, since every start of a run loses the memory's read-ahead. With
+eight chats at the same time that, a copy of the inputs for each thread and the sums made by all of them took a step from
+179 to about 145 ms (the CPU's part from 125 to 78). A thread that keeps losing its core to another program steps aside
+for a tenth of a second, then longer, up to three (at most 11 of 20 threads at a time; `AE_CPU_ASIDE` is how many may, 0:
+none): with seven busy programs on the cores of the first socket, a round of small pieces took 121 instead of 210 us
+(`tests/crew_test.cpp`).
 
 ## Speculative decoding with the MTP block
 
@@ -133,6 +140,11 @@ first one the head gives less than P (default 0.3, the best measured). `--ngram 
 three tokens occurred earlier in the prompt or the answer and what followed them starts with the MTP's own first
 draft, that continuation is drafted instead of the MTP's chain (on the 4,433-token code prompt 45 of 101 rounds took
 it, 87% of those drafts kept: 104-106 against 97-102 tok/s; on the CSV prompt it changes about nothing).
+
+A draft that is lost costs its row, and what a row costs depends on where the experts are: next to nothing with all of them
+on the cards, much with many on the CPU, most with some on the SSD. So the engine learns from its own rounds what a row
+takes (`src/round_cost.h`) and sends a draft only when its chance to be kept is worth more than that time
+(`AE_DRAFT_WORTH=0`: always as many as `--draft` and `--draft-min-p` allow).
 
 How a round runs:
 
@@ -211,8 +223,8 @@ Options: `--host`, `--port`, `-c N`, `--parallel N` / `-np N` (below), `--alias 
 `AE_API_KEY`: `Authorization: Bearer` required), `--mtp auto|model|off|FILE`, `--draft D`, `--draft-min-p P`,
 `--draft-sampling D` and `--draft-min-p-sampling P` (the same for sampled requests, 2 and 0.1), `--ngram
 N`, `--effort E` (the default reasoning effort, `high`), `--temp` / `--top-p` / `--top-k` / `--min-p` (defaults: Qwen's
-recommendation for the mode), `--seed N` (below), `--snapshots N` (4), `--rebalance N` (64) / `--no-rebalance` (below), `--profile FILE`,
-`--offload-ngram-table` (below), `--loop-adapter FILE` / `--loop-passes N` / `--loop-coda NAME` (next section), `--reasoning-budget N` (the default
+recommendation for the mode), `--seed N` (below), `--snapshots N` (4), `--rebalance 1|0` / `--no-rebalance` (below), `--profile FILE`,
+`--offload-ngram-table` and `--load-mode MODE` / `--ram-budget GIB` (below), `--loop-adapter FILE` / `--loop-passes N` / `--loop-coda NAME` (next section), `--reasoning-budget N` (the default
 thinking budget, 0: none), `--lora FILE` / `--lora-scaled FILE SCALE` (LoRA adapters, below), `--kv-initial N` (the
 KV's first size, default 65,536: it grows with the sequence, below).
 
@@ -295,8 +307,8 @@ keys and a snapshot.
 
 The slots that are answering share the verify batches: every round has a row for each chat's last token, and the
 rows left (8 a batch) go to the MTP and n-gram drafts most likely to be kept, of any chat, while a larger batch brings
-more tokens a second. More than eight chats take turns in batches of eight, and chats in different Loop modes in
-batches of their own. A row's result does not depend on the other rows, so a chat's answer is token for token the one
+more tokens a second. With more than eight chats the eight that have waited longest make up the next batch, so every
+batch is full; chats in different Loop modes are never in one batch. A row's result does not depend on the other rows, so a chat's answer is token for token the one
 it gets alone (`--no-rebalance`: experts that move between the cards and the CPU change last bits). While others are
 answering, a prompt is read in pieces (8,192 tokens and up in the layer-split prefill), with rounds in between. A
 client that goes away frees its slot; the others do not notice. `tests/parallel_test.py` checks all of this.
@@ -606,33 +618,37 @@ probabilities after the growth within 9e-5 (another placement: 8e-5).
 Code and prose pick largely different experts. At `-c 65536` with MTP the cards hold 7,635 of Swift's 10,240 routed
 experts, placed at the start by the routing profile of earlier runs; with a profile built mostly on code, a story takes
 22 to 30% of its expert picks from the CPU, against 0.3% with a profile built on prose (its MTP decode: 70 against 90
-tok/s). So the engine keeps a second count of each expert's picks, halved every 2,048 tokens, and `rebalance` swaps a
-CPU expert picked at least 3 times lately with a card's least-picked expert when the CPU's is picked at least twice as
-often plus one, on the card with the least recent load. A layer the layer-split prefill runs on a card keeps that
-card's experts (the prefill streams the others). A swap: 12 threads turn the incoming expert's rows from the file into
-the cards' form (int8 + fp16 scales) in pinned staging and copy the outgoing expert's rows into the CPU's record where
-the incoming one was; each card uploads on its own stream; then the layer's placement table is re-uploaded on every
-card and the layer-split prefill's tables are rebuilt. About 0.55 ms an expert (0.35 on the host, 0.17 uploading).
+tok/s). So the engine keeps a second count of each expert's picks that forgets quickly (a pick counts half after 64
+tokens), and an expert beside the cards takes a card's place when it was picked at least three times as often lately as
+the card's least picked one of the same layer (on the card with the least recent load; a layer the layer-split prefill
+runs on a card keeps that card's experts). There are two ways:
 
-The server moves up to 24 experts after the 16th token of an answer and every 64 tokens after that (`--rebalance N`),
-and between requests while none is waiting, for up to 3 s. Five answers in a row from a code-heavy profile (MTP,
-greedy, two runs each, `tests/turns.py`):
+**While an answer is written** (`src/follow.cuh`). Everything that takes time runs next to the rounds, on two threads and on
+copy streams of its own: the incoming expert is turned into the cards' form (int8 + fp16 scales) and goes up to a stage
+on the card; the outgoing one comes down and is written to a spare place in RAM in the file's form. Between two rounds
+only the stage is copied into the slot (on the card, about 30 us) and the layer's placement table is renewed on every
+card. Up to four experts a card are under way (`AE_FOLLOW_ITEMS`). A round pays less than a
+millisecond for it.
 
-| answer, in order | moved only between requests (`--rebalance 0`) | also during the answer (default) |
+**Between requests**, while none is waiting, `rebalance` moves experts in bulk for up to 3 s (about 0.55 ms each).
+
+`--rebalance 0` leaves only the second way, `--no-rebalance` neither: then an answer can be repeated bit for bit (an
+expert's sums on a card and on the CPU differ in their last bits).
+
+Qwen3.8-Flash-Next Q6 (4,744 of 24,576 experts on the cards, MTP, greedy, 400 tokens each), eight questions on eight
+subjects in a row, the whole row twice, moves during the answers in turns with none:
+
+| | mean speed | picks the CPU computes, by answer |
 |---|---|---|
-| a story | 66.9 tok/s, CPU 30.2% of the picks | **72.1**, 20.5% |
-| French Revolution | 84.0, 12.2% | 83.8, 5.9% |
-| a letter | 78.7, 2.3% | 78.2, 0.9% |
-| CSV function (code after prose) | 96.9, 28.3% | **104.8**, 19.2% |
-| hash map in C | 102.7, 13.4% | **105.3**, 8.5% |
+| `--rebalance 0` | 40.5 tok/s (34.3 to 46.8) | 27 to 70% |
+| default | **43.6 tok/s** (40.5 to 46.4) | 22 to 41% |
 
-Between the requests the server moved 727, 417, 14, 404 and 133 experts (each in 9 to 390 ms, while nothing waited).
-Moving more during an answer does not pay: with up to 96 or 256 a time the story's CPU share fell to 9.5% and 6.2% but
-its decode stayed at 75 tok/s (24 a time: 74.3, 18.9%). A 4-row verify makes 32 expert picks a layer, so while even a
-few percent of the picks are the CPU's nearly every layer still waits for it once; the gain comes only near 0% (the
-prose profile: 90 tok/s), which the moves between requests reach for a run of answers of one kind.
-Checked: the CSV prompt's greedy text with experts moved during it is the same as without; after 2,000 moves the
-layer-split prefill's check (`AE_LP_CHECK=1`) finds every card's decode experts intact, and the server tests pass.
+It evens out the slow answers more than it speeds up the fast ones: a layer waits for the CPU once however few of its
+picks are there. Moving more does not pay: up to eight a card brought the CPU's share down to 20 to 35% and the speed to
+42.8, since the moves use the RAM's and the busses' bandwidth too. `tests/place_sim.cpp` tries such rules on a log of real picks
+(`AE_ALL_PICKS=FILE`).
+Checked: after moves every expert's bytes on its card and in RAM are the file's (`AE_CHECK_PLACES=1`, in the modes with a
+RAM budget and with mapped files too).
 
 ## Same input, same output
 
@@ -725,20 +741,81 @@ empty cache, so the attention and indexer read 250,000 positions' worth of cache
 the CPU, which the layer-split path never uses (it streams every expert a card lacks from its copy in RAM). RAM
 available to the rest of the PC stayed above 99 GB, swap did not move.
 
-## RAM and the SSD
+## RAM and the SSD: `--load-mode`
 
-The engine shares the PC with other services, so it pins (mlock) RAM only within a budget: all of the RAM but
-`AE_RAM_RESERVE_GIB` (default 56 GiB). First the CPU's copies of its experts (5 GiB for Swift at a 4K context, 10 GiB
-at 256K; Qwen3.8 much more), then the tables read every token (the token embedding and the PLE hash table: read from
-the SSD instead, a token's PLE rows cost milliseconds). Every other weight is let go of once it is on a card or copied.
-When the file and the CPU's copies together would not fit in the budget (Qwen3.8: 173 GB on disk), the engine also
-drops the file's pages from the page cache as it reads them ("lean"), so loading does not push other programs into
-swap; Swift's file stays in the cache, so the next start reads it from RAM. During the Qwen3.8 checks (76.7 GiB of
-expert copies and the 51 GiB of lookup tables pinned) the RAM available to everything else never fell below 34 GB and swap use
-moved by 0.14 GB.
+The cards take as many routed experts as fit; where the rest are kept is `--load-mode MODE` (or `-lm`; serve and run).
+The names are llama.cpp's where they mean the same:
 
-The SSD (a SATA drive, 94% full) normally reads about 400 MB/s; once during this work it read at 35 MB/s for about half
-an hour (a cold Swift load took 20 minutes), then recovered.
+| mode | the experts beside the cards |
+|---|---|
+| `auto` (default) | as `mlock` when they fit in the free RAM next to a reserve for other programs, else as `dio` |
+| `mlock` | in RAM, locked there (never swapped); refused, with the numbers, when they do not fit |
+| `none` | in RAM, not locked |
+| `dio` | the most used ones in RAM, as many as fit or as `--ram-budget GIB` allows, the others read from the SSD when a token picks them |
+| `mmap` | read through the mapped files: the page cache holds what the system lets it hold |
+| `mmap+mlock` | the same, with the pages locked |
+
+The start prints which one was taken and why. The reserve is a tenth of the RAM, 4 to 16 GiB (`AE_RAM_RESERVE_GIB`).
+`--offload-ngram-table` is a separate choice and goes with every mode.
+
+How `dio` differs from mapping the files (`src/shelf.h`):
+
+- What the cards hold is never in RAM as well, and the files are read past the page cache, so the RAM an expert takes is
+  its own size and nothing else.
+- The places in RAM go to the experts used most: at the start by the routing profile, later by what the last tokens
+  picked (a use counts half after 1,024 tokens). An expert that is read from the SSD takes the place of the least used one.
+- **It answers before everything is read** (`auto`, `mlock`, `none` and `dio`): once the cards are loaded the server is ready, and
+  the experts that go to RAM are read while it answers, the most used first. One that a token picks before it is there is
+  read before all others. The start prints `the RAM is filled` when the last one has come; `AE_LOAD_ALL=1` reads
+  them all before the first answer (for measurements).
+- Experts that are missing are asked for together, in pieces, by eight threads with direct reads, and computed as they
+  arrive while the ones in RAM are computed. A page fault would read 4 KB at a time in one thread's order.
+- With `auto` and `dio` the engine watches the free RAM: when other programs need it, it gives the least used experts
+  back and reads them again when they are picked; when RAM is free again it takes it, a GiB at a time.
+- Where an expert is kept changes nothing in the answer: with Qwen3.8-Flash-Next `auto`, `dio` with 40 GiB and `mmap` gave the
+  same six answers word for word (`tests/table_test.py`; every start with `--no-rebalance` and the same routing profile).
+
+**Qwen3.8-Flash-Next Q6** (102 GiB of experts, 82 GiB of them beside the cards; `-c 16384`, MTP, greedy, fp16 KV; the remote PC, a
+SATA SSD of 0.5 GB/s; only the model's own files put out of the page cache before each start). Strata is
+strata-autumn-edition with the same three cards, its resident experts or its `--mmap-experts`. The table's times are from
+the moment on when the RAM is filled:
+
+| | ready after | code / prose / code | the same code again | first word of a 90 / 650 / 1,900-token prompt | RAM |
+|---|---|---|---|---|---|
+| `auto` (chose `mlock`) | **73 s** | **40.4 / 44.2 / 45.0 tok/s** | **47.0** | **0.95 / 2.9 / 5.8 s** | **88 GiB** |
+| Strata, experts resident | 252 s | 40.1 / 35.9 / 39.2 | 40.4 | 3.0 / 5.8 / 10.2 s | 110 GiB |
+| `dio --ram-budget 50` (both engines held to 60 GiB) | **72 s** | **11.6 / 7.6 / 7.2** | **6.3** | **14 / 40 / 63 s** | 55 GiB |
+| Strata, `--resident-budget-gib 40`, 60 GiB | 240 s | 2.5 / 1.7 / 2.9 | 2.3 | 27 / 61 / 109 s | 55 GiB |
+| `mmap` | **92 s** | **6.9 / 11.5 / 21.5** | **33.5** | **56 / 16 / 18 s** | page cache |
+| Strata, `--mmap-experts` | 116 s | 4.2 / 8.3 / 12.7 | 21.2 | 58 / 18 / 32 s | page cache |
+| `none` | 73 s | 46.9 / 43.9 / 45.8 | 49.5 | 1.1 / 2.9 / 5.8 s | 87 GiB |
+| `mmap+mlock` | 416 s | 38.1 / 37.3 / 39.3 | 40.3 | 1.7 / 3.3 / 6.3 s | 102 GiB |
+
+(The mapped files start with nothing in RAM, so their first answers are the slowest and every one is faster than the one before;
+`mmap+mlock` reads everything first. The two lines without a counterpart have none in Strata.) `mlock` or `none` is the
+fastest way to run a model that fits; `mmap` needs no reading before the first answer but stays behind them, since the page
+cache holds what the cards hold as well and an expert's rows lie on one socket.
+
+`auto` answers while the RAM is still being filled (done 263 s after the start): a first question right at the start had its
+first word after 59 s and 5.7 tok/s, a 579-token prompt after it 28 s. With a RAM budget the SSD is the limit: what a new
+text picks and RAM does not hold is read at 0.5 GB/s, 17 experts a token here, so an NVMe drive would gain much.
+
+**Qwen4-35B-A3B Swift Q8** (its Loop adapter on, `-c 65536`; nearly all of its experts fit on the cards, 9 GiB are beside them).
+Only this engine's modes were measured here, not Strata's:
+
+| | ready after | code / prose / code | the same code again | first word of a 60 / 640 / 9,000-token prompt | RAM |
+|---|---|---|---|---|---|
+| `auto` (chose `mlock`) | 112 s | 68.5 / 68.5 / 75.5 tok/s | 71.5 | 0.2 / 1.9 / 6.2 s | 76 GiB |
+| `mmap` | 94 s | 60.8 / 59.8 / 66.7 | 70.9 | 0.5 / 2.1 / 18 s | 27 GiB and page cache |
+| `dio --ram-budget 5` | 73 s | 32.0 / 25.3 / 16.6 | 25.1 | 2.4 / 15 / 65 s | **7.6 GiB** |
+
+(`auto` also holds the experts that long prompts stream to the cards, which is most of its RAM.)
+
+Every other weight is let go of once it is on a card. When the file and the experts in RAM together would not fit
+(Qwen3.8-Flash-Next: 173 GB on disk) the file is read past the page cache, so that loading does not push other programs
+into swap; Swift's file stays in the cache, and the next start reads it from RAM.
+
+The SSD (a SATA drive, 87% full) reads about 470 MB/s; while something else writes to it, it can fall below 50.
 
 ## Build and run (on the remote PC)
 
@@ -771,7 +848,8 @@ the others are found by name.
 Switches for measuring: `AE_SKIP_CPU=1` (the CPU's experts left out: timing only, the output is wrong),
 `AE_START_POS=n` (timing only, as above), `AE_VRAM_MARGIN_MIB` (VRAM each card keeps free, default 600),
 `AE_CARD_WEIGHTS=a,b,c` (relative speed of the cards for the expert placement), `AE_RAM_RESERVE_GIB`, `AE_LEAN=1`,
-`AE_CPU_THREADS`, `AE_BATCH` (prefill batch, default 128, 1 to 512), `AE_GG_NT` (tokens a pass in the batch's expert
+`AE_CPU_THREADS` (threads a socket for the CPU's experts, default 15), `AE_CORES0` and `AE_CORES1` (their cores on either
+socket, as `1-7,33-39`), `AE_BATCH` (prefill batch, default 128, 1 to 512), `AE_GG_NT` (tokens a pass in the batch's expert
 kernel: 4, 8 or 16; default 4). Speculative decoding: `AE_MTP_WINDOW` (the MTP attention's positions, default 2,048),
 `AE_MTP_VOCAB` (the draft head's ids, default 65,536; 0 all), `AE_MTP_CATCHUP` (prompt positions, default 256),
 `AE_SPEC_D` (drafts a round, forced: timing), `AE_DRAFT_SAMPLE=0` (sampled requests draft the head's most likely
@@ -913,6 +991,31 @@ activation quantisation.
 An all-reduce in the low-latency form (each 8-byte word carries its own epoch, as NCCL's LL protocol, so a reader
 polls the data and needs no flag) is in `kernels.cuh` and measured by `arbench`: 6.2 against 8.3 us for 2,048 floats,
 but slower from about 10,000 floats; it is not used yet (about 0.1 ms a token to gain).
+
+## How a long prompt runs when the experts do not fit (streamed prefill)
+
+The layer-split prefill needs a second copy of all the experts in RAM and Q8_0 experts. For a model without room for that
+(Qwen3.8-Flash-Next), or with 6-bit experts, or with a RAM budget, prompts of 48 tokens or more (`AE_STREAM_MIN`) go
+through `src/stream.cuh`:
+
+- 4,096 tokens (`AE_STREAM_CHUNK`) go through a layer before the next layer starts, so an expert is fetched once for all
+  the tokens that picked it, not once for every 128.
+- Attention, DeltaNet and the router run as in the batched path, 128 tokens at a time, over the three cards.
+- An expert on a card is that card's work. The ones beside the cards are copied into a small pinned ring and streamed over
+  the three busses, eight at a time, while the group before is computed (tensor-core GEMMs; Q6_K is unpacked to
+  integers with fp16 scales on the card). Those that only a few tokens picked are not worth the trip: the CPU computes
+  them meanwhile. The split is made from the counts alone, so it, and with it the result, is the same in every load mode.
+- It takes 0.57 GiB of each card and 0.5 GiB of pinned RAM. `AE_STREAM=0` turns it off, `AE_STREAM_VERBOSE=1` prints
+  where the time went. `run --compare 140,1000,1000+3000` reads a prompt's first tokens by both paths and prints how far
+  the logits are apart (`~1000`: how far the batched path is from itself when its inputs are rounded to fp16).
+  `run --score FILE` prints how likely texts are (two lines of token ids each, the beginning and the end): with a trainer's
+  adapter and texts that is the trainer's loss.
+  `run --rows-check --spec 3 --force IDS` checks that a token's logits are the same bits whether 1, 2, 3 or 4 tokens are
+  verified together, on the cards and beside them: only then is a drafted answer the plain one, word for word.
+
+Qwen3.8-Flash-Next Q6 with 82 GiB of experts beside the cards, tokens a second for the whole prompt, batched and streamed: 140
+tokens 65-79 and 111-114; 600 tokens 98 and 210; 1,164 tokens 92-99 and 262; 4,528 tokens 104 and 342; 3,000 tokens after 1,000
+others 101 and 343. The most likely next token was the same in all 13 comparisons.
 
 ## Earlier measurements of the parts (before the layer math)
 

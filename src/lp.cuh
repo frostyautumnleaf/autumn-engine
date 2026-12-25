@@ -2113,7 +2113,9 @@ struct Lp {
         if (!ready || (lm && GL.empty()) || (B > 0 && !offset_on) || toks.empty() || (int) toks.size() < min_tokens) return false;
         if (B + (int) toks.size() <= e.ctx_max) e.ensure_kv(B + (int) toks.size());
         if (!e.lp_ok) return false;
+        e.hold_still();
         e.flush();
+        e.placed();
         settle();
         const double t0 = now_ms();
         const int P = (int) toks.size(), E = h.E, HD = h.HD, T = B + P;
@@ -2486,20 +2488,21 @@ struct Lp {
             }
         // the routing profile
         std::vector<unsigned> pr((size_t) h.n_layer * h.n_expert);
+        e.note_prompt(P);
         for (auto& dd : D) {
             CK(cudaSetDevice(dd.dev));
             CK(cudaMemcpy(pr.data(), dd.prof, pr.size() * 4, cudaMemcpyDeviceToHost));
             for (int l : dd.layers)
                 for (int x = 0; x < h.n_expert; ++x) {
                     const unsigned v = pr[(size_t) l * h.n_expert + x];
-                    e.counts[l][x] += v;
-                    e.recent[l][x] += (float) v;
+                    e.note_pick(l, x, v);
                     e.picks += v;
                     e.cpu_picks += e.owner[l][x] == 3 ? v : 0;
                 }
         }
         e.pos = T;
-        e.recent_tokens += P;
+        e.note_tokens(P);
+        e.note_prompt(0);
         ms_handover = now_ms() - t1;
         if (std::getenv("AE_LP_VERBOSE"))
             std::fprintf(stderr, "layer-split prefill: %d tokens after %d, chunks of %d, batches of %d: layers %.0f ms (take-over %.0f ms, carve %.0f ms, first input %.0f ms), hand-over, head and the experts back %.0f ms (back: %.0f ms at the end)\n",

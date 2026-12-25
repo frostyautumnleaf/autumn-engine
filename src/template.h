@@ -61,7 +61,7 @@ public:
             P.static_end = c != std::string::npos && c > 0 ? c : n >= 512 ? n : 0;   // the first turn has it all, or there is none
         }
         for (const auto& r : P.tmpl)
-            for (size_t p = P.text.find(PLACE, r.first); p != std::string::npos && p + sizeof PLACE - 1 <= r.second; p = P.text.find(PLACE, p + 1)) ++P.images;
+            for (size_t p = P.text.find(place_, r.first); p != std::string::npos && p + place_.size() <= r.second; p = P.text.find(place_, p + 1)) ++P.images;
         P.mark_pictures();
         if (!pictures_) P.images = (int) P.image_urls.size();
         if (P.images != (int) P.image_urls.size())
@@ -73,15 +73,17 @@ public:
     }
 
     // how a call to `name` begins, for tool_choice: in front of the name, and behind it.  between: what stands between
-    // </think> and the call.  known: the template writes calls in <tool_call> tags, so that the server can read them
+    // </think> and the call.  known: the template writes calls in <tool_call> tags or DeepSeek's, so that the server can
+    // read them
     struct Call { bool known = false; std::string between, before, after; } call;
+    CallTags tags;
     bool uses_tools() const { return t_.uses("tools"); }
     bool takes_pictures() const { return pictures_; }
     const std::string& source() const { return src_; }
     std::string trouble;       // what a short conversation without anything special says, when it fails
 
 private:
-    static constexpr char PLACE[] = "<|vision_start|><|image_pad|><|vision_end|>";
+    std::string place_ = "<|vision_start|><|image_pad|><|vision_end|>";   // what a picture's part becomes
     const ae::Tokenizer& tk_;
     std::string src_;
     jinja::Template t_;
@@ -140,7 +142,10 @@ private:
         if (off) {   // no reasoning: the template's own word for it, when it has one
             for (const std::string& w : {low, std::string("off"), std::string("none")})
                 if (src_.find("'" + w + "'") != std::string::npos || src_.find("\"" + w + "\"") != std::string::npos) { v.set("reasoning_effort", w); break; }
-        } else if (!a.effort.empty()) v.set("reasoning_effort", a.effort);
+        } else if (!a.effort.empty()) {
+            const bool number = a.effort.size() < 6 && a.effort.find_first_not_of("0123456789") == std::string::npos;
+            v.set("reasoning_effort", number ? js::Value(std::atoi(a.effort.c_str())) : js::Value(a.effort));
+        }
         if (a.kwargs && a.kwargs->is_obj())
             for (const auto& kv : a.kwargs->o)
                 if (kv.first != "messages" && kv.first != "enable_thinking" && kv.first != "reasoning_effort") v.set(kv.first, kv.second);
@@ -252,10 +257,12 @@ private:
                 p.push(picture_part(url));
                 const auto x = attempt(with({message("user", p)}));
                 if (!x) continue;
-                const size_t f = x->s.find(PLACE);
-                bool own = false;
-                for (const auto& r : x->own) own |= f != std::string::npos && r.first <= f && r.second >= f + sizeof PLACE - 1;
-                if (own) { pictures_ = true; url_part_ = url; break; }
+                for (const std::string& w : {std::string("<|vision_start|><|image_pad|><|vision_end|>"), std::string("<｜deepseek_image｜>")}) {
+                    const size_t f = x->s.find(w);
+                    for (const auto& r : x->own)
+                        if (f != std::string::npos && r.first <= f && r.second >= f + w.size()) { pictures_ = true; url_part_ = url; place_ = w; }
+                }
+                if (pictures_) break;
             }
 
         // a call: {"Qzkey": "Qzval"} to Qzcall, after a reasoning
@@ -297,12 +304,16 @@ private:
         if (has(x, "Qzval")) {
             const auto z = attempt(turn(js::Value(), args_text_));
             null_ok_ = z && z->s == x->s;
-            const size_t at = x->s.rfind("Qzcall"), tag = x->s.rfind("<tool_call>", at);
+            const size_t at = x->s.rfind("Qzcall");
+            size_t tag = x->s.rfind(tags.open, at);
+            const CallTags ds = dsml_tags();
+            if (const size_t t = x->s.rfind(ds.open, at); t != std::string::npos && (tag == std::string::npos || t > tag)) { tag = t; tags = ds; }
             const size_t user = x->s.rfind(N), key = x->s.find("Qzkey", at);
             if (tag != std::string::npos && user != std::string::npos && tag > user && key != std::string::npos) {
                 call.before = x->s.substr(tag, at - tag);
                 const std::string behind = x->s.substr(at + 6, key - at - 6);
-                const size_t cut = behind[0] == '>' ? behind.find_first_not_of(" \t\r\n", 1) : behind.find('{');
+                const size_t gt = tags.dsml ? behind.find('>') : behind[0] == '>' ? 0 : std::string::npos;
+                const size_t cut = gt != std::string::npos ? behind.find_first_not_of(" \t\r\n", gt + 1) : behind.find('{');
                 call.after = behind.substr(0, cut);
                 while (!call.after.empty() && call.after.back() == ' ') call.after.pop_back();   // the model's next token has it
                 call.known = !call.after.empty();

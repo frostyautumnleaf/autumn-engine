@@ -1352,7 +1352,7 @@ __global__ void abv_fused(const float* __restrict__ own, ArBig* sh, size_t slot_
 // ---- all-gather of a batch's rows: each card computed some ranges of every token's row (its segments) -----------
 // A card publishes only its segments, packed (w[card] floats a token), and copies in the others' segments.  Offsets
 // and lengths are multiples of 4, as is the row's ld.
-constexpr int AG_MAXSEG = 24;
+constexpr int AG_MAXSEG = 32;
 struct AgSegs {
     int n[4], w[4];
     int off[4][AG_MAXSEG], len[4][AG_MAXSEG], coff[4][AG_MAXSEG];

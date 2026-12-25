@@ -4,10 +4,16 @@
 // full timings.  The prompt cache: every slot keeps its last conversation; a new request continues it where its tokens
 // match, or restarts from a snapshot of the recurrent state (taken at each prompt's end and after a long system part),
 // its own slot's or, for a beginning that chats share, another one's.
+//
+// What it runs is a kit K (kit_qwen.cuh, kit_ds.cuh): the engine, its drafter, the picture reader, and how a prompt is
+// read, with the same names for the same things.
 #pragma once
+#include "base.cuh"
 #include "chat.h"
+#include "image.cuh"
+#include "rowfile.h"
+#include "sampler.h"
 #include "template.h"
-#include "gen.cuh"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -21,10 +27,16 @@
 #include <fstream>
 #include <iterator>
 
+#include <atomic>
 #include <condition_variable>
 #include <ctime>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace srv {
 
@@ -311,14 +323,17 @@ struct Job {
 
 // the recurrent state of a chat on every card (DeltaNet states and conv rings, the indexer's open block, the PLE ring),
 // copied to pinned host memory at given positions; with the KV cache (position-indexed) that is the whole sequence
-// state.  All on the engine's current sequence but where a sequence is named.
+// state.  All on the engine's current sequence but where a sequence is named.  An engine that finds what it keeps by the
+// position can go on up to K::BACK tokens in front of a snapshot's end (K::BACK_LIVE in front of a sequence's own).
+template <class K>
 struct Snapshots {
-    eng::Engine& e;
-    struct Region { uint8_t* dev; size_t bytes, off; };   // dev: sequence 0's; sequence i's is i * bytes further
-    std::vector<std::vector<Region>> regions;   // per card
+    using Engine = typename K::Engine;
+    Engine& e;
+    int pos() const { return e.pos_of(e.cur); }
+    typename K::State state;
     std::vector<size_t> bytes;                  // per card
     struct Snap {
-        int pos = -1;
+        int pos = -1, good = -1;   // good: its sequence still has the tokens before that position
         uint64_t owners = 0;   // the sequences that begin with the pos tokens it was taken after (0: free)
         bool has_logits = false;
         std::vector<float> logits;
@@ -328,19 +343,10 @@ struct Snapshots {
     std::vector<Snap> snaps;
     long long tick = 0;
 
-    explicit Snapshots(eng::Engine& en) : e(en) {}
+    explicit Snapshots(Engine& en) : e(en) {}
     void init(int n) {
-        const auto& h = e.h;
-        regions.assign(e.C, {});
-        bytes.assign(e.C, 0);
-        for (int c = 0; c < e.C; ++c)
-            e.each_layer(e.cards[c], [&](eng::LayerC& L, int l) {
-                auto add = [&](void* p, size_t b) { if (p && b) { regions[c].push_back({(uint8_t*) p, b, bytes[c]}); bytes[c] += (b + 255) / 256 * 256; } };
-                add(L.state, (size_t) L.nv_l * h.sd * h.sd * 4);
-                add(L.ring, (size_t) (h.conv_k - 1) * L.ch * 4);
-                add(L.raw, (size_t) h.kpool * h.idx_dim * 2);
-                if (&L == &e.cards[c].L[l]) add(L.pring, (size_t) (h.ple_k - 1) * h.ngram * h.HD * 4);   // (an extra pass's copy shares the PLE ring)
-            });
+        state.init(e);
+        for (int c = 0; c < e.C; ++c) bytes.push_back(state.bytes(c));
         snaps.resize(n);
         for (int i = 0; i < std::min(n, 4); ++i) alloc(snaps[i]);   // the rest when they are first used
     }
@@ -354,18 +360,26 @@ struct Snapshots {
     }
     size_t total() const { size_t t = 0; for (auto b : bytes) t += b; return t; }
     static uint64_t bit(int seq) { return (uint64_t) 1 << seq; }
-    void disown(Snap& s, int seq) { s.owners &= ~bit(seq); if (!s.owners) { s.pos = -1; s.has_logits = false; } }
+    void disown(Snap& s, int seq) { s.owners &= ~bit(seq); if (!s.owners) { s.pos = s.good = -1; s.has_logits = false; } }
     // the current sequence lost its tokens from position p on
-    void drop_above(int p) { for (auto& s : snaps) if ((s.owners & bit(e.cur)) && s.pos > p) disown(s, e.cur); }
-    bool has(int p) const { for (auto& s : snaps) if ((s.owners & bit(e.cur)) && s.pos == p) return true; return false; }
-    // the latest usable snapshot of sequence seq for a prompt of n tokens that matches it for k: before the prompt's
-    // end, or at it with the logits
-    Snap* best(int seq, int k, int n) {
+    void drop_above(int p) {
+        for (auto& s : snaps)
+            if ((s.owners & bit(e.cur)) && s.good > p) {
+                if (s.owners == bit(e.cur) && s.pos - p <= K::BACK) s.good = p;
+                else disown(s, e.cur);
+            }
+    }
+    bool has(int p) const { for (auto& s : snaps) if ((s.owners & bit(e.cur)) && s.pos == p && s.good == p) return true; return false; }
+    // the latest usable snapshot of sequence seq for a prompt of n tokens that matches it for k, and the position to go
+    // on from: before the prompt's end, or at it with the logits
+    Snap* best(int seq, int k, int n, int& at) {
         Snap* b = nullptr;
         for (auto& s : snaps) {
-            if (!(s.owners & bit(seq)) || s.pos > k || s.pos > e.pos_of(seq) || s.pos > n) continue;
-            if (s.pos == n && !s.has_logits) continue;
-            if (!b || s.pos > b->pos) b = &s;
+            if (!(s.owners & bit(seq))) continue;
+            const int most = std::min(k, e.pos_of(seq));   // the tokens its KV still has and the prompt begins with
+            const int p = s.pos == n && s.good == n && most >= n && s.has_logits ? n : std::min({s.good, most, n - 1});
+            if (p <= 0 || s.pos - p > K::BACK) continue;
+            if (!b || p > at) { b = &s; at = p; }
         }
         return b;
     }
@@ -373,36 +387,36 @@ struct Snapshots {
     void save(bool with_logits) {
         if (snaps.empty()) return;
         Snap* s = nullptr;
-        for (auto& x : snaps) if ((x.owners & bit(e.cur)) && x.pos == e.pos) s = &x;
+        for (auto& x : snaps) if ((x.owners & bit(e.cur)) && x.pos == pos() && x.good == x.pos) s = &x;
         if (!s) for (auto& x : snaps) if (!x.owners) { s = &x; break; }
         if (!s) { s = &snaps[0]; for (auto& x : snaps) if (x.used < s->used) s = &x; }
         alloc(*s);
         for (int c = 0; c < e.C; ++c) {
             CK(cudaSetDevice(c));
-            for (auto& r : regions[c]) CK(cudaMemcpyAsync(s->host[c] + r.off, r.dev + (size_t) e.cur * r.bytes, r.bytes, cudaMemcpyDeviceToHost, e.cards[c].s));
+            state.copy(e, c, e.cur, pos(), s->host[c], true);
         }
         for (int c = 0; c < e.C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(e.cards[c].s)); }
-        if (s->pos != e.pos || !(s->owners & bit(e.cur))) s->owners = bit(e.cur);
-        s->pos = e.pos;
+        if (s->pos != pos() || s->good != s->pos || !(s->owners & bit(e.cur))) s->owners = bit(e.cur);
+        s->pos = s->good = pos();
         s->has_logits = with_logits;
         if (with_logits) s->logits.assign(e.logits_h, e.logits_h + e.h.vocab);
         s->used = ++tick;
     }
-    // into the current sequence, whose KV and history hold at least the snapshot's positions
-    void restore(Snap& s) {
+    // into the current sequence, whose KV and history hold at least the first `at` positions
+    void restore(Snap& s, int at) {
         for (int c = 0; c < e.C; ++c) {
             CK(cudaSetDevice(c));
-            for (auto& r : regions[c]) CK(cudaMemcpyAsync(r.dev + (size_t) e.cur * r.bytes, s.host[c] + r.off, r.bytes, cudaMemcpyHostToDevice, e.cards[c].s));
+            state.copy(e, c, e.cur, s.pos, s.host[c], false);
         }
         for (int c = 0; c < e.C; ++c) { CK(cudaSetDevice(c)); CK(cudaStreamSynchronize(e.cards[c].s)); }
-        e.pos = s.pos;
-        e.history.resize(s.pos);
-        e.trim_spans(s.pos);
-        e.h_lo = s.pos;   // the h ring holds nothing of this sequence's end
-        s.owners |= bit(e.cur);
+        e.back_to(at);
+        if (at == s.good) s.owners |= bit(e.cur);
         s.used = ++tick;
     }
 };
+
+// how the model's makers would have it sampled
+struct Defaults { float temp, top_p; int top_k; };
 
 struct Metrics {
     std::atomic<long long> requests{0}, errors{0}, prompt_tokens{0}, cached_tokens{0}, gen_tokens{0}, drafted{0}, accepted{0};
@@ -410,17 +424,23 @@ struct Metrics {
     std::atomic<int> busy{0};
 };
 
+template <class K>
 struct Server {
+    using Model = ae::Model;
+    using Snaps = Snapshots<K>;
+    using Gen = typename K::Generator;
+    static constexpr int MOST = K::ROWS;   // rows of a verify batch
     const Model& m;
-    eng::Engine* e = nullptr;
-    eng::Mtp* mtp = nullptr;
-    eng::Lp* lp = nullptr;
-    vis::Tower* vision = nullptr;   // the picture reader, with --mmproj
+    typename K::Engine* e = nullptr;
+    typename K::Drafter* mtp = nullptr;
+    typename K::Prompt* lp = nullptr;      // the fast way to read long prompts
+    typename K::Tower* vision = nullptr;   // the picture reader, with --mmproj
     bool allow_files = false;       // --allow-files: image URLs may name a local file
     std::string vision_desc;
     const ae::Tokenizer& tok;
     chat::Fmt fmt;
     std::unique_ptr<chat::Custom> custom;   // --chat-template, --chat-template-file: in place of fmt's own
+    bool own_template = false;              // ... given by the user, not the model's own
     bool effort_given = false;              // --effort was
     std::string model_name, mtp_desc = "off", api_key, effort = "high", host = "127.0.0.1";
     int port = 8080, draft = 3, ngram = 3, max_queue = 64, n_snap = 4;
@@ -430,20 +450,20 @@ struct Server {
     std::string loop_desc = "off";
     std::vector<std::pair<std::string, float>> loras;   // the LoRA adapters loaded (file, scale)
     std::vector<int> wrap_toks;   // what closes the thinking when the budget is spent
-    // moving experts the requests pick from the CPU to the cards: every rb_every tokens of an answer (0: never) at most
-    // rb_swaps, and between requests while none waits
-    int rb_every = 64, rb_swaps = 24;
+    // the experts that the text picks move from RAM to the cards: during the answers (rb_every above 0), and between
+    // requests while none waits
+    int rb_every = 1;
     bool rb_idle = true;
     float draft_min_p = 0.3f;
     int draft_s = 2;               // the same when sampling (eng::Generator)
     float draft_min_p_s = 0.1f;
-    // sampling defaults (negative: the Qwen recommendation for the mode)
+    // sampling defaults (negative: what the model's makers recommend for the mode)
     float d_temp = -1, d_top_p = -1, d_min_p = 0;
     int d_top_k = -1;
     eng::Sampler::Seed d_seed;     // --seed, for the requests that name none (not given: a random one for each answer)
     int eos = -1, im_end = -1, eot = -1;
     std::vector<std::string> pieces;   // every token's bytes (a required tool call's name is spelled from them)
-    std::unique_ptr<Snapshots> snaps;
+    std::unique_ptr<Snaps> snaps;
     int parallel = 1;              // --parallel: the chats answered at the same time
     std::deque<std::shared_ptr<Job>> q;
     mutable std::mutex qm;
@@ -454,7 +474,7 @@ struct Server {
 
     Server(const Model& model, const ae::Tokenizer& t) : m(model), tok(t), fmt(chat::detect(model.s("tokenizer.chat_template"))) {
         eos = tok.eos;
-        im_end = tok.id_of("<|im_end|>");
+        im_end = tok.id_of(K::TURN_END);
         pieces.resize(tok.n_vocab());
         for (int i = 0; i < tok.n_vocab(); ++i) pieces[i] = tok.piece(i);
         eot = tok.id_of("<|endoftext|>");
@@ -529,13 +549,10 @@ struct Server {
         }
     }
 
+    // the prompt's tokens a to b; how
     const char* prefill(const std::vector<int>& T, int a, int b, bool want) {
         std::vector<int> part(T.begin() + a, T.begin() + b);
-        if (lp && e->pos == a && (int) part.size() >= 2) {
-            if (eng::lp_run(lp, part, want)) return "layer-split";
-        }
-        e->prefill(part, want);
-        return "batched";
+        return K::read(*e, lp, part, want);
     }
 
     Value logprob_entry(const float* row, int tk, int top) {
@@ -581,7 +598,7 @@ struct Server {
         int id = 0;
         int phase = 0;                  // 0 idle, 1 its prompt is read, 2 it answers
         std::shared_ptr<Job> job;
-        std::unique_ptr<eng::Generator> G;
+        std::unique_ptr<Gen> G;
         int n = 0, start = 0, at = 0, n_max = 0;   // the prompt: its tokens, where the cache ended, how far it is read
         size_t pic = 0;                 // the next picture to read
         std::vector<float> logits;      // the prompt's logits when all of it was in the cache
@@ -591,8 +608,10 @@ struct Server {
         std::deque<double> recent;      // when the tokens of the last seconds came
         Value lp_cur;
         long long used = 0;
+        long long served = 0;           // the last round it had a row in
     };
     std::vector<std::unique_ptr<Slot>> slots;
+    long long round_no = 0;
     long long slot_tick = 0;
     // what /slots and /metrics show (under info_m)
     struct Info { bool busy = false; int n_past = 0, n_prompt = 0, n_done = 0, n_gen = 0; std::string task; };
@@ -629,8 +648,8 @@ struct Server {
 
     // how many of the prompt's first tokens sequence i has (its pictures the same ones)
     int common(const Job& j, int i) const {
-        const std::vector<int>& hi = i == e->cur ? e->history : e->seqs[i].history;
-        const auto& sp = i == e->cur ? e->spans : e->seqs[i].spans;
+        const std::vector<int>& hi = e->history_of(i);
+        const auto& sp = e->spans_of(i);
         const int lim = std::min({(int) hi.size(), e->pos_of(i), (int) j.prompt.size()});
         size_t pi = 0, si = 0;   // the prompt's and the sequence's picture at or after k
         int k = 0;
@@ -646,7 +665,7 @@ struct Server {
     }
     // where a prompt would start in slot i: from its live end, a snapshot of its own, or one of another slot's chat
     // that begins the same (its KV is copied then)
-    struct Start { int pos = 0, from = -1; Snapshots::Snap* sn = nullptr; };
+    struct Start { int pos = 0, from = -1; typename Snaps::Snap* sn = nullptr; };
     Start start_in(const Job& j, int i, const std::vector<int>& k) const {
         const int n = (int) j.prompt.size();
         Start r;
@@ -656,14 +675,15 @@ struct Server {
             for (const Pic& pc : j.pics) if (pc.p0 < p && pc.p0 + pc.n > p) return false;
             return true;
         };
-        const auto mode = [&](int s) { return s == e->cur ? e->lmode : e->seqs[s].lmode; };
-        const bool same = !e->loop || mode(i) == j.lmode;   // a sequence is computed in one mode (the Loop's passes or not)
-        if (same && e->pos_of(i) <= k[i] && e->pos_of(i) < n && whole(e->pos_of(i))) r.pos = e->pos_of(i);
+        const bool same = !e->loop || e->mode_of(i) == j.lmode;   // a sequence is computed in one mode (the Loop's passes or not)
+        const int live = std::min({e->pos_of(i), k[i], n - 1});
+        if (same && live > 0 && e->pos_of(i) - live <= K::BACK_LIVE && whole(live)) r.pos = live;
         for (int s = 0; s < e->NS; ++s) {
-            if (e->loop && mode(s) != j.lmode) continue;
-            Snapshots::Snap* b = snaps->best(s, k[s], n);
-            if (!b || !whole(b->pos)) continue;
-            if (s == i ? b->pos > r.pos : b->pos > r.pos + (r.from == i ? 256 : 0)) { r.pos = b->pos; r.sn = b; r.from = s; }
+            if (e->loop && e->mode_of(s) != j.lmode) continue;
+            int at = 0;
+            typename Snaps::Snap* b = snaps->best(s, k[s], n, at);
+            if (!b || !whole(at)) continue;
+            if (s == i ? at > r.pos : at > r.pos + (r.from == i ? 256 : 0)) { r.pos = at; r.sn = b; r.from = s; }
         }
         return r;
     }
@@ -738,8 +758,9 @@ struct Server {
             snaps->drop_above(0);
             e->copy_prefix(st.from, st.pos);
         }
-        if (st.sn) snaps->restore(*st.sn);
+        if (st.sn) snaps->restore(*st.sn, st.pos);
         else if (st.pos == 0) e->reset();
+        else if (st.pos < e->pos_of(sl.id)) e->back_to(st.pos);
         if (e->loop) e->lmode = j.lmode;
         snaps->drop_above(st.pos);
         e->trim_spans(st.pos);
@@ -765,10 +786,10 @@ struct Server {
             int nx = 0, ny = 0;
             std::string err;
             reading(sl.job, sl.at, sl.at, (int) sl.pic + 1, (int) j.pics.size());
-            if (!vision || !vision->encode_file(pc.bytes.data(), pc.bytes.size(), nx, ny, err)) return drop(sl, 400, "picture " + std::to_string(sl.pic + 1) + ": " + (vision ? err : "no picture reader"));
+            if (!vision || !K::see(*e, *vision, pc.bytes, nx, ny, err)) return drop(sl, 400, "picture " + std::to_string(sl.pic + 1) + ": " + (vision ? err : "no picture reader"));
             if (nx != pc.nx || ny != pc.ny) return drop(sl, 500, "picture reader: unexpected token grid");
             pc.emb.assign(vision->out_h, vision->out_h + (size_t) pc.n * e->h.E);
-            e->spans.push_back({pc.p0, pc.n, nx, ny, pc.key, pc.emb.data()});
+            e->spans_of(sl.id).push_back({pc.p0, pc.n, nx, ny, pc.key, pc.emb.data()});
             ++sl.pic;
             read_done(sl.job, sl.at, (int) sl.pic, (int) j.pics.size());
             std::lock_guard<std::mutex> lk(j.mu);
@@ -788,8 +809,8 @@ struct Server {
             const bool to_static = j.cache_prompt && sp >= sl.start + 512 && sp < sl.n && a < sp && !snaps->has(sp);
             if (to_static) b = sp;
             if (others) {
-                const bool big = lp && e->lp_ok && b - a >= lp->min_tokens;
-                const int most = big ? std::max(8192, (8192 + a / 4) / 4096 * 4096) : 256;
+                const bool big = K::fast(*e, lp, b - a);
+                const int most = big ? K::piece(*lp, a) : 256;
                 if (b - a > most + (big ? lp->min_tokens : 0)) b = a + most;
             }
             reading(sl.job, a, b, 0, (int) j.pics.size());
@@ -826,8 +847,8 @@ struct Server {
         met.prompt_us += (long long) (s.prefill_ms * 1000);
         sl.pk0 = e->picks;
         sl.cp0 = e->cpu_picks;
-        sl.G = std::make_unique<eng::Generator>(*e, mtp, j.smp);
-        eng::Generator& G = *sl.G;
+        sl.G = std::make_unique<Gen>(*e, mtp, j.smp);
+        Gen& G = *sl.G;
         G.slot = sl.id;
         G.draft = draft;
         G.min_p = draft_min_p;
@@ -853,7 +874,7 @@ struct Server {
     bool token(Slot& sl, int tk) {
         Job& j = *sl.job;
         Stats& s = j.s;
-        const eng::GenStats& gs = sl.G->st;
+        const auto& gs = sl.G->st;
         const double t = now_ms();
         const bool stop_tok = tk == eos || tk == im_end || tk == eot;
         if (!stop_tok) j.parser.feed(tok.piece(tk));
@@ -885,7 +906,7 @@ struct Server {
     // the slot free again, its conversation kept for the next request
     void release(Slot& sl) {
         e->select(sl.id);
-        for (auto& sp : e->spans) sp.emb = nullptr;   // the rows were only needed for the prompt (and MTP's catch-up)
+        for (auto& sp : e->spans_of(sl.id)) sp.emb = nullptr;   // the rows were only needed for the prompt (and MTP's catch-up)
         sl.phase = 0;
         sl.G.reset();
         sl.job.reset();
@@ -896,7 +917,7 @@ struct Server {
     double tab_ms = 0;
     void drop(Slot& sl, int status, const std::string& msg) {
         const std::shared_ptr<Job> j = sl.job;
-        e->trim_spans(e->pos);
+        e->trim_spans(e->pos_of(sl.id));
         release(sl);
         fail(*j, status, msg);
     }
@@ -905,7 +926,7 @@ struct Server {
         Job& j = *jp;
         Stats& s = j.s;
         e->select(sl.id);
-        if (sl.phase == 1) e->trim_spans(e->pos);   // ended while its prompt was read
+        if (sl.phase == 1) e->trim_spans(e->pos_of(sl.id));   // ended while its prompt was read
         // cut off by its limit or stopped, not ended by the model: a call being written stays as far as it came
         j.parser.finish(j.finish == "cancelled" || (j.finish.empty() && s.n_gen >= sl.n_max));
         chat::Delta d = j.parser.take();
@@ -918,7 +939,7 @@ struct Server {
             j.content = j.parser.full_content;
             j.calls = j.parser.calls;
             if (sl.G) {
-                const eng::GenStats& gs = sl.G->st;
+                const auto& gs = sl.G->st;
                 s.rounds = gs.rounds; s.drafted = gs.drafted; s.accepted = gs.accepted; s.ngram_rounds = gs.ngram_rounds;
                 s.cpu_share = e->picks > sl.pk0 ? (double) (e->cpu_picks - sl.cp0) / (double) (e->picks - sl.pk0) : 0;
             }
@@ -940,9 +961,9 @@ struct Server {
         if (s.pictures) std::fprintf(stderr, ", %d picture%s read (%d tokens) in %.0f ms", s.pictures, s.pictures > 1 ? "s" : "", s.picture_tokens, s.picture_ms);
         if (s.drafted) std::fprintf(stderr, ", drafts %lld/%lld kept (%.0f%%)", s.accepted, s.drafted, 100.0 * s.accepted / s.drafted);
         if (s.swaps) std::fprintf(stderr, ", %d experts moved to the cards", s.swaps);
-        if (e->ple_file) {   // since the last answer that ended
-            std::fprintf(stderr, ", n-gram table: %lld rows read from the SSD, %.0f ms waited while writing", e->ple_file->reads - tab_reads, e->table_ms - tab_ms);
-            tab_reads = e->ple_file->reads;
+        if (const ae::RowFile* f = K::table(*e)) {   // since the last answer that ended
+            std::fprintf(stderr, ", n-gram table: %lld rows read from the SSD, %.0f ms waited while writing", f->reads - tab_reads, e->table_ms - tab_ms);
+            tab_reads = f->reads;
             tab_ms = e->table_ms;
         }
         if (e->loop) std::fprintf(stderr, ", %d pass%s", s.passes, s.passes > 1 ? "es" : "");
@@ -951,19 +972,18 @@ struct Server {
         release(sl);
     }
 
-    // What a verify batch of n rows takes against one of another size: the shape measured on the 35B model, corrected by
+    // What a verify batch of n rows takes against one of another size: the shape measured before (K::shape), corrected by
     // the rounds since.  How long all of them take follows the text (the share of the experts the CPU computes), so a
     // time is compared with the going rate (vt_rate) and only what is left is put down to its size; a single slow round
     // (the first of a graph) moves neither far, and a size that is not used returns to the measured shape.
-    double vt_rate = 1, vt_fix[MT_MAX + 1] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
+    double vt_rate = 1, vt_fix[9] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
     double batch_ms(int n) const {
-        static const double shape[9] = {0, 14.1, 19.4, 22.0, 24.5, 31.3, 34.4, 44.1, 47.0};
-        return shape[std::min(n, 8)] * vt_fix[n];
+        return K::shape(std::min(n, 8)) * vt_fix[n];
     }
     void batch_took(int n, double ms) {
         const double r = std::min(2.0, std::max(0.5, ms / (vt_rate * batch_ms(n))));
         vt_rate *= std::pow(r, 0.1);
-        for (int i = 1; i <= MT_MAX; ++i) vt_fix[i] = i == n ? std::min(1.6, std::max(0.6, vt_fix[i] * std::pow(r, 0.02))) : vt_fix[i] + 0.002 * (1 - vt_fix[i]);
+        for (int i = 1; i <= MOST; ++i) vt_fix[i] = i == n ? std::min(1.6, std::max(0.6, vt_fix[i] * std::pow(r, 0.02))) : vt_fix[i] + 0.002 * (1 - vt_fix[i]);
     }
 
     // One round of the answers in A (all in one Loop mode, at most MV of them) in one verify batch: a row each for the
@@ -988,7 +1008,7 @@ struct Server {
             if (expect / batch_ms(m) > best) { best = expect / batch_ms(m); best_n = take_n; n = m; }
         }
         take_n = best_n;
-        std::vector<eng::Engine::Run> runs(L);
+        std::vector<typename K::Engine::Run> runs(L);
         for (int i = 0; i < L; ++i) {
             A[i]->G->trim(take_n[i]);
             const std::vector<int>& t = A[i]->G->rows();
@@ -1005,32 +1025,24 @@ struct Server {
         // each one's share of the next batch's rows for drafts
         for (int i = 0; i < L; ++i) { A[i]->G->cap = (MV - 1) / L; A[i]->G->advance(runs[i].r0); }
     }
-    long long rb_tokens = 0, rb_next = 16;   // tokens answered since the server started, and when to move experts next
     void rounds(std::vector<Slot*>& A) {
-        long long before = 0, after = 0;
-        for (Slot* s : A) before += s->G->produced;
-        if (rb_every > 0 && rb_tokens >= rb_next) {   // between rounds (the engine idle)
-            rb_next = rb_tokens + rb_every;
-            const int moved = e->rebalance(rb_swaps, 40);
+        if (rb_every > 0) {   // between rounds
+            const int moved = e->follow();
             for (Slot* s : A) s->job->s.swaps += moved;
         }
         if (A.size() == 1) {
-            A[0]->G->cap = MT_MAX;
+            A[0]->G->cap = MOST;
             A[0]->G->round();
-        } else
-            for (int mode = 0; mode < 2; ++mode) {
-                std::vector<Slot*> B;
-                for (Slot* s : A) if (s->job->lmode == mode || (!e->loop && mode == 0)) B.push_back(s);
-                for (size_t i = 0; i < B.size(); i += e->MV) {
-                    std::vector<Slot*> part(B.begin() + i, B.begin() + std::min(B.size(), i + (size_t) e->MV));
-                    round_of(part);
-                }
-            }
-        for (Slot* s : A) {
-            after += s->G->produced;
-            show(*s);
+        } else {   // those that have waited longest, as many as a batch has rows, all in the first one's Loop mode
+            std::vector<Slot*> B(A);
+            std::stable_sort(B.begin(), B.end(), [](const Slot* a, const Slot* b) { return a->served < b->served; });
+            if (e->loop) { const int mode = B[0]->job->lmode; B.erase(std::remove_if(B.begin(), B.end(), [&](const Slot* s) { return s->job->lmode != mode; }), B.end()); }
+            if ((int) B.size() > e->MV) B.resize(e->MV);
+            ++round_no;
+            for (Slot* s : B) s->served = round_no;
+            round_of(B);
         }
-        rb_tokens += after - before;
+        for (Slot* s : A) show(*s);
         for (Slot* s : A) if (!s->G->go) finish(*s);
     }
 
@@ -1073,9 +1085,9 @@ struct Server {
                 std::lock_guard<std::mutex> lk(qm);
                 if (!q.empty() || g_stop) break;
             }
-            const int n = e->rebalance(32, 60);
+            const int n = e->rebalance_idle(32, 60);
             moved += n;
-            if (n == 0 || now_ms() - t0 > 3000) break;
+            if ((n == 0 && !e->moving()) || now_ms() - t0 > 3000) break;
         }
         if (moved) std::fprintf(stderr, "moved %d experts to the cards in %.0f ms (%lld in all)\n", moved, now_ms() - t0, e->n_swaps);
     }
@@ -1092,9 +1104,10 @@ struct Server {
 
     void sampling(const Value& b, Job& j, bool thinking) {
         eng::Sampler& p = j.smp;
-        p.temp = d_temp >= 0 ? d_temp : thinking ? 0.6f : 0.7f;
-        p.top_p = d_top_p >= 0 ? d_top_p : thinking ? 0.95f : 0.8f;
-        p.top_k = d_top_k >= 0 ? d_top_k : 20;
+        const Defaults df = K::defaults(thinking);
+        p.temp = d_temp >= 0 ? d_temp : df.temp;
+        p.top_p = d_top_p >= 0 ? d_top_p : df.top_p;
+        p.top_k = d_top_k >= 0 ? d_top_k : df.top_k;
         p.min_p = d_min_p;
         if (b["temperature"].is_num()) p.temp = (float) std::max(0.0, b["temperature"].num());
         if (b["top_p"].is_num()) p.top_p = (float) std::min(1.0, std::max(0.0, b["top_p"].num()));
@@ -1156,15 +1169,17 @@ struct Server {
     // the prompt for each placeholder (n from the picture's size, as the reader will make them)
     void add_pictures(const chat::Prompt& P, Job& j) {
         if (!vision) throw chat::Error("image input is not supported: start the server with --mmproj (the model's picture reader)");
-        const int pad = tok.id_of("<|image_pad|>"), vs = tok.id_of("<|vision_start|>"), ve = tok.id_of("<|vision_end|>");
-        if (pad < 0 || vs < 0 || ve < 0) throw chat::Error("the model's tokenizer has no vision tokens");
+        // a picture's place: one token between its marks, or alone
+        const char* const* pt = K::picture();
+        const int pad = tok.id_of(pt[0]), vs = pt[1] ? tok.id_of(pt[1]) : -1, ve = pt[2] ? tok.id_of(pt[2]) : -1;
+        if (pad < 0 || (pt[1] && vs < 0) || (pt[2] && ve < 0)) throw chat::Error("the model's tokenizer has no vision tokens");
         const int img_id = e && e->h.img_tok >= 0 ? e->h.img_tok : pad;
         std::vector<int> out;
         out.reserve(j.prompt.size() + 4096 * P.image_urls.size());
         size_t pi = 0;
         for (size_t i = 0; i < j.prompt.size(); ++i) {
             out.push_back(j.prompt[i]);
-            if (!(j.prompt[i] == pad && i > 0 && j.prompt[i - 1] == vs && i + 1 < j.prompt.size() && j.prompt[i + 1] == ve)) continue;
+            if (j.prompt[i] != pad || (pt[1] && !(i > 0 && j.prompt[i - 1] == vs)) || (pt[2] && !(i + 1 < j.prompt.size() && j.prompt[i + 1] == ve))) continue;
             if (pi >= P.image_urls.size()) throw chat::Error("an image placeholder in the text has no picture");
             out.pop_back();
             Pic pc;
@@ -1172,7 +1187,7 @@ struct Server {
             if (url.compare(0, 5, "data:") == 0) {
                 const size_t comma = url.find(',');
                 if (comma == std::string::npos || url.find(";base64") > comma) throw chat::Error("image " + std::to_string(pi + 1) + ": only base64 data URIs are supported");
-                if (!img::b64decode(url.data() + comma + 1, url.size() - comma - 1, pc.bytes)) throw chat::Error("image " + std::to_string(pi + 1) + ": bad base64");
+                if (!ae::img::b64decode(url.data() + comma + 1, url.size() - comma - 1, pc.bytes)) throw chat::Error("image " + std::to_string(pi + 1) + ": bad base64");
             } else if (allow_files && (url.compare(0, 7, "file://") == 0 || (!url.empty() && url[0] == '/'))) {
                 const std::string path = url.compare(0, 7, "file://") == 0 ? url.substr(7) : url;
                 std::ifstream f(path, std::ios::binary);
@@ -1182,11 +1197,7 @@ struct Server {
             int w = 0, h = 0;
             if (!pic_size(pc.bytes.data(), pc.bytes.size(), w, h)) throw chat::Error("image " + std::to_string(pi + 1) + ": not a PNG or JPEG file");
             if (w > 16384 || h > 16384) throw chat::Error("image " + std::to_string(pi + 1) + ": larger than 16384 pixels");
-            int tw = 0, th = 0;
-            vision->target(w, h, tw, th);
-            pc.nx = tw / 32;
-            pc.ny = th / 32;
-            pc.n = pc.nx * pc.ny;
+            pc.n = vision->tokens(w, h, pc.nx, pc.ny);
             pc.p0 = (int) out.size();
             pc.key = pic_hash(pc.bytes);
             out.insert(out.end(), pc.n, img_id);
@@ -1230,7 +1241,8 @@ struct Server {
             j.parser.reasoning = o.open;
             j.parser.may_think = !o.open && !o.closed;
             thinking = o.open || (j.parser.may_think && et != 0);
-            if (must && !custom->call.known) throw chat::Error("tool_choice: the chat template shows no tool call in <tool_call> tags that the server could begin");
+            if (must && !custom->call.known) throw chat::Error("tool_choice: the chat template shows no tool call in tags that the server could begin");
+            j.parser.tag = custom->tags;
             head = (o.open ? custom->call.between : "") + custom->call.before;
             tail = custom->call.after;
         } else {
@@ -1296,6 +1308,14 @@ struct Server {
         const int bos = (int) m.i("tokenizer.ggml.bos_token_id", -1);
         try { custom = std::make_unique<chat::Custom>(text, tok, bos >= 0 ? tok.piece(bos) : "", tok.eos >= 0 ? tok.piece(tok.eos) : ""); }
         catch (const jinja::Error& e) { throw chat::Error(from + ": " + e.what()); }
+    }
+
+    // the model's own template, for the models whose format is not built in; false (said on stderr) when it cannot be used
+    bool model_template() {
+        if (K::OWN_FORMAT) return true;
+        try { set_template(m.s("tokenizer.chat_template"), "the model's chat template"); }
+        catch (const chat::Error& ex) { std::fprintf(stderr, "%s\n", ex.what()); return false; }
+        return true;
     }
 
     void build_text(const Value& b, Job& j) {
@@ -1606,7 +1626,7 @@ struct Server {
         o.set("model", model_name);
         o.set("model_path", m.paths.empty() ? "" : m.paths[0]);
         o.set("arch", m.arch);
-        o.set("chat_format", custom ? "custom" : fmt == chat::Fmt::Qwen4 ? "qwen4" : "qwen3.5/3.8");
+        o.set("chat_format", custom ? (own_template ? "custom" : "model") : fmt == chat::Fmt::Qwen4 ? "qwen4" : "qwen3.5/3.8");
         o.set("chat_template", custom ? custom->source() : m.s("tokenizer.chat_template"));
         o.set("n_ctx", e ? e->ctx_max : 0);   // of each chat
         o.set("total_slots", parallel);
@@ -1643,9 +1663,15 @@ struct Server {
             o.set("kv", kv);
         }
         Value d = Value::object();
-        d.set("temperature", d_temp >= 0 ? Value::fixed(d_temp, 3) : Value("0.6 thinking, 0.7 otherwise"));
-        d.set("top_p", d_top_p >= 0 ? Value::fixed(d_top_p, 3) : Value("0.95 thinking, 0.8 otherwise"));
-        d.set("top_k", d_top_k >= 0 ? d_top_k : 20);
+        const Defaults th = K::defaults(true), no = K::defaults(false);
+        auto both = [](float a, float b) {
+            char t[64];
+            std::snprintf(t, sizeof t, "%g thinking, %g otherwise", a, b);
+            return a == b ? Value::fixed(a, 3) : Value(t);
+        };
+        d.set("temperature", d_temp >= 0 ? Value::fixed(d_temp, 3) : both(th.temp, no.temp));
+        d.set("top_p", d_top_p >= 0 ? Value::fixed(d_top_p, 3) : both(th.top_p, no.top_p));
+        d.set("top_k", d_top_k >= 0 ? d_top_k : th.top_k);
         d.set("min_p", Value::fixed(d_min_p, 3));
         d.set("seed", d_seed.given ? Value((unsigned long long) d_seed.v) : Value(-1));
         o.set("default_generation_settings", d);
@@ -1702,6 +1728,7 @@ struct Server {
         }
         line("sequence_position", "tokens in the cached sequences", "gauge", (double) held);
         line("slots", "chats answered at the same time", "gauge", parallel);
+        if (e && g_state == 1) K::metrics(*e, line);
         return o;
     }
 
